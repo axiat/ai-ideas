@@ -18,6 +18,7 @@ from autoresearch.colab_bridge import (
     discover_local_google_drives,
     ensure_rc_importable,
     resolve_drive_dataset_dest,
+    resolve_drive_mount_root,
 )
 from autoresearch.harnesses import normalize_backend
 from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
@@ -56,11 +57,15 @@ def discover_local_robomme_proxy_tar(
                 home=home,
             )
         )
+    strict_hint = bool((account_hint or "").strip())
     candidates.extend(
         drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
-        for drive in discover_local_google_drives(home=home, account_hint=account_hint)
+        for drive in discover_local_google_drives(
+            home=home, account_hint=account_hint, strict_hint=strict_hint
+        )
     )
-    candidates.append(ROOT / "tmp" / "robomme-proxy.tar.gz")
+    if not strict_hint and not (raw_drive and raw_drive.lower() != "auto"):
+        candidates.append(ROOT / "tmp" / "robomme-proxy.tar.gz")
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
@@ -718,6 +723,7 @@ class RobommeHarnessPlugin(HarnessPlugin):
             dest=dest_path,
             drive_root=drive_root,
             account_hint=account_hint,
+            strict=True,
         )
         return export_robomme_proxy_slice(
             dest_tar_gz=dest,
@@ -733,21 +739,62 @@ class RobommeHarnessPlugin(HarnessPlugin):
         seal_ok, seal_msg = prepare_eval.verify_seal()
         norm_backend = normalize_backend(backend)
         if norm_backend != "ssh3":
-            cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
-            drive_root = getattr(cd_cfg, "drive_root", None) if norm_backend == "colab_drive" else None
-            local_tar = discover_local_robomme_proxy_tar(drive_root=drive_root)
             unpacked_ok = (DEFAULT_LOCAL_EXTRACTED_DIR / "PatternLock" / "train").is_dir()
+            if norm_backend == "colab_drive":
+                cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
+                drive_root = getattr(cd_cfg, "drive_root", "") or ""
+                mount = (
+                    resolve_drive_mount_root(drive_root)
+                    if drive_root
+                    else None
+                )
+                drive_tar: pathlib.Path | None = None
+                drive_unpacked = False
+                if mount is not None and mount.is_dir():
+                    for rel_tar in (
+                        pathlib.Path("autoresearch/datasets/robomme-proxy.tar.gz"),
+                        pathlib.Path("datasets/robomme-proxy.tar.gz"),
+                    ):
+                        cand_t = mount / rel_tar
+                        if cand_t.is_file():
+                            drive_tar = cand_t.resolve()
+                            break
+                    for rel_ds in (
+                        pathlib.Path("autoresearch/datasets/robomme-tttrm-all/PatternLock/train"),
+                        pathlib.Path("datasets/robomme-tttrm-all/PatternLock/train"),
+                    ):
+                        if (mount / rel_ds).is_dir():
+                            drive_unpacked = True
+                            break
+                staged_ok = (drive_tar is not None) or drive_unpacked
+                local_tar = drive_tar
+            elif norm_backend == "colab_cli":
+                cc_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_cli", None)
+                boot_uploads = getattr(cc_cfg, "bootstrap_uploads", ()) or ()
+                configured_tar: pathlib.Path | None = None
+                for entry in boot_uploads:
+                    if len(entry) >= 2 and entry[1] == "/content/datasets/robomme-proxy.tar.gz":
+                        raw_s = str(entry[0]).lstrip("?").strip()
+                        p_s = pathlib.Path(raw_s).expanduser()
+                        if p_s.is_file():
+                            configured_tar = p_s.resolve()
+                            break
+                local_tar = configured_tar or discover_local_robomme_proxy_tar()
+                staged_ok = local_tar is not None
+            else:
+                local_tar = discover_local_robomme_proxy_tar()
+                staged_ok = (local_tar is not None) or unpacked_ok
             return {
                 "harness_ok": seal_ok,
                 "local_seal_ok": seal_ok,
                 "local_seal_detail": seal_msg,
                 "bundled_mode": True,
-                "local_proxy_dataset_staged": local_tar is not None or unpacked_ok,
+                "local_proxy_dataset_staged": staged_ok,
                 "local_proxy_dataset_tar": str(local_tar) if local_tar is not None else "",
                 "local_proxy_dataset_unpacked": unpacked_ok,
                 "dataset_stage_hint": (
                     ""
-                    if (local_tar is not None or unpacked_ok)
+                    if staged_ok
                     else "Run `python3 -m autoresearch.loop_controller colab export-robomme-proxy` once before real Colab runs."
                 ),
             }

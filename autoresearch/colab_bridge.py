@@ -75,6 +75,7 @@ def discover_local_google_drives(
     home: pathlib.Path | None = None,
     *,
     account_hint: str = "",
+    strict_hint: bool = False,
 ) -> list[pathlib.Path]:
     """Discover deduplicated local Google Drive for Desktop `My Drive` mount directories."""
     base_home = pathlib.Path(home) if home is not None else pathlib.Path.home()
@@ -118,6 +119,11 @@ def discover_local_google_drives(
 
     if hint and found:
         prioritized = [p for p in found if hint in str(p).lower()]
+        if strict_hint:
+            if prioritized:
+                return prioritized
+            has_named_accounts = any("googledrive-" in str(p).lower() for p in found)
+            return [] if has_named_accounts else found
         others = [p for p in found if hint not in str(p).lower()]
         return prioritized + others
     return found
@@ -140,7 +146,10 @@ def resolve_drive_mount_root(
     )
     if not raw or raw.lower() == "auto" or is_email_hint:
         eff_hint = raw if is_email_hint else account_hint
-        drives = discover_local_google_drives(home=home, account_hint=eff_hint)
+        strict = bool(is_email_hint or (account_hint or "").strip())
+        drives = discover_local_google_drives(
+            home=home, account_hint=eff_hint, strict_hint=strict
+        )
         return drives[0].resolve() if drives else None
 
     expanded = pathlib.Path(raw).expanduser()
@@ -156,6 +165,9 @@ def resolve_drive_mount_root(
             sub_dir = resolved / sub
             if sub_dir.is_dir():
                 return sub_dir.resolve()
+    for anc in resolved.parents:
+        if anc.name in ("My Drive", "MyDrive"):
+            return anc
     for mount in discover_local_google_drives(home=home, account_hint=account_hint):
         m_real = mount.resolve()
         try:
@@ -183,7 +195,10 @@ def normalize_colab_drive_queue_dir(
     )
     if not raw or raw.lower() == "auto" or is_email_hint:
         eff_hint = raw if is_email_hint else account_hint
-        drives = discover_local_google_drives(home=home, account_hint=eff_hint)
+        strict = bool(is_email_hint or (account_hint or "").strip())
+        drives = discover_local_google_drives(
+            home=home, account_hint=eff_hint, strict_hint=strict
+        )
         if not drives:
             return None
         return drives[0].resolve() / "autoresearch" / "colab_queue"
@@ -211,17 +226,26 @@ def resolve_drive_dataset_dest(
     drive_root: str | pathlib.Path | None = None,
     account_hint: str = "",
     home: pathlib.Path | None = None,
+    strict: bool = False,
 ) -> pathlib.Path:
     """Resolve destination path for a staged dataset archive across `--dest`, `--drive-root`, or Google Drive."""
     if dest is not None:
         return pathlib.Path(dest).expanduser().resolve()
+    raw_dr = str(drive_root or "").strip()
+    explicit_drive_req = bool(
+        (raw_dr and raw_dr.lower() != "auto") or (account_hint or "").strip()
+    )
     mount = resolve_drive_mount_root(
         drive_root, home=home, account_hint=account_hint
     )
-    if mount is not None:
+    if mount is not None and (not strict or not explicit_drive_req or mount.exists()):
         if mount.name in ("My Drive", "MyDrive"):
             return mount / "autoresearch" / "datasets" / filename
         return mount / "datasets" / filename
+    if strict and explicit_drive_req:
+        raise FileNotFoundError(
+            f"No local Google Drive mount matching drive_root={drive_root!r} account_hint={account_hint!r}"
+        )
     return (ROOT / "tmp" / filename).resolve()
 
 
@@ -232,6 +256,16 @@ def infer_colab_mounted_drive_path(
 ) -> str:
     """Map a local Google Drive path onto Colab's `/content/drive/MyDrive/...` mount path."""
     target = pathlib.Path(local_dir).expanduser().resolve()
+    if target.name in ("My Drive", "MyDrive"):
+        return "/content/drive/MyDrive"
+    for anc in target.parents:
+        if anc.name in ("My Drive", "MyDrive"):
+            rel_posix = target.relative_to(anc).as_posix()
+            return (
+                "/content/drive/MyDrive"
+                if rel_posix in ("", ".")
+                else f"/content/drive/MyDrive/{rel_posix}"
+            )
     for drive_root in discover_local_google_drives(home=home):
         try:
             rel = target.relative_to(drive_root.resolve())

@@ -461,7 +461,9 @@ def search_memory(
         }
         emp_by_id: dict[str, list[dict[str, Any]]] = {}
         for erow in conn.execute(
-            f"SELECT * FROM empirical_runs WHERE item_id IN ({placeholders}) ORDER BY created_at DESC",
+            f"SELECT * FROM empirical_runs WHERE item_id IN ({placeholders}) "
+            "AND UPPER(COALESCE(stage15_decision, '')) != 'ERROR' "
+            "ORDER BY created_at DESC",
             chosen_ids,
         ):
             pm_key = erow["primary_metric_key"] or "proxy_score"

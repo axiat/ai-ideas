@@ -120,6 +120,10 @@ _INFRA_SANDBOX_TOKENS = (
     "colab bootstrap upload",
     "colab package install failed",
     "colab setup_script failed",
+    "setup.sh failed",
+    "setup.sh timed out",
+    "setup.sh error",
+    "not yet authenticated",
     "colab execution exceeded outer timeout",
     "colab session recovery exhausted retries",
     "colab worker did not complete task",
@@ -133,6 +137,8 @@ _INFRA_SANDBOX_TOKENS = (
     "ssh connection",
     "connection refused",
     "connection timed out",
+    "broken pipe",
+    "host key verification failed",
     "permission denied (publickey",
     "could not resolve hostname",
     "no route to host",
@@ -150,7 +156,7 @@ def _classify_sandbox_failure(sb_res: Any) -> str:
     if any(tok in combined for tok in _INFRA_SANDBOX_TOKENS):
         return "infra"
     rc = int(getattr(sb_res, "returncode", 0))
-    if rc in (-1, 97):
+    if rc in (-1, 97, 255):
         return "infra"
     return "candidate"
 
@@ -932,14 +938,22 @@ def evaluate_brief_with_autoresearchclaw(
                 file=sys.stderr,
                 flush=True,
             )
-            if sandbox is None:
-                sandbox = create_sandbox(rc_cfg.experiment, local_work / "staging")
+            try:
+                if sandbox is None:
+                    sandbox = create_sandbox(rc_cfg.experiment, local_work / "staging")
 
-            sb_res = sandbox.run_project(
-                iter_proj,
-                entry_point=str(stage_info.get("entry_point") or "main.py"),
-                timeout_sec=exec_timeout,
-            )
+                sb_res = sandbox.run_project(
+                    iter_proj,
+                    entry_point=str(stage_info.get("entry_point") or "main.py"),
+                    timeout_sec=exec_timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                had_infra_error = True
+                last_failure_kind = "infra"
+                history_notes.append(
+                    f"Iteration {iteration} sandbox infrastructure error on {norm_backend}: {exc}"
+                )
+                break
             (iter_proj / "sandbox_result.json").write_text(
                 json.dumps(
                     {
@@ -957,13 +971,14 @@ def evaluate_brief_with_autoresearchclaw(
 
             if sb_res.returncode != 0:
                 fkind = _classify_sandbox_failure(sb_res)
-                if fkind == "infra":
-                    had_infra_error = True
                 last_failure_kind = fkind
                 err_snip = (sb_res.stderr or sb_res.stdout)[-500:]
                 history_notes.append(
                     f"Iteration {iteration} execution failed on {norm_backend} (rc={sb_res.returncode}): {err_snip}"
                 )
+                if fkind == "infra":
+                    had_infra_error = True
+                    break
                 continue
 
             iter_verdict = plugin.score_iteration(iteration, sb_res.metrics)
@@ -1287,7 +1302,7 @@ def run_cycle(
             and norm_backend == "colab_cli"
             and len(selected) > 1
             and not colab_session
-            and not colab_keep_alive
+            and colab_keep_alive is None
         ):
             round_shared_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
             eff_colab_session = round_shared_colab_session

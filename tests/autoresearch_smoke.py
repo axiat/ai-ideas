@@ -1253,8 +1253,14 @@ def get_harness(): return MiniLm()
             self.assertIn("0.94500", prefs)
             self.assertNotIn("0.90100", prefs)
             self.assertNotIn("SSH timed out", prefs)
+            retry_hits = search_memory("Retryable Hypothesis", db_path=db, top_k=2)
+            self.assertEqual(len(retry_hits), 1)
+            self.assertNotIn(
+                "ERROR",
+                [er["stage15_decision"] for er in retry_hits[0]["empirical_runs"]],
+            )
 
-            # Candidate invariant errors classify as 'candidate', while timeouts/missing-ds classify as 'infra'
+            # Candidate invariant errors classify as 'candidate', while timeouts/missing-ds/setup.sh/SSH-255 classify as 'infra'
             class _StubRes:
                 def __init__(self, rc: int, stderr: str, timed_out: bool = False) -> None:
                     self.returncode = rc
@@ -1272,6 +1278,14 @@ def get_harness(): return MiniLm()
             )
             self.assertEqual(
                 _classify_sandbox_failure(_StubRes(-1, "SSH timed out", timed_out=True)),
+                "infra",
+            )
+            self.assertEqual(
+                _classify_sandbox_failure(_StubRes(2, "setup.sh failed (exit 2):\ntar: unexpected EOF")),
+                "infra",
+            )
+            self.assertEqual(
+                _classify_sandbox_failure(_StubRes(255, "kex_exchange_identification: read: Connection reset")),
                 "infra",
             )
 
@@ -1293,6 +1307,36 @@ def get_harness(): return MiniLm()
                     home=fake_home,
                 ),
                 usc_md.resolve() / "autoresearch" / "datasets" / "robomme-proxy.tar.gz",
+            )
+            with self.assertRaises(FileNotFoundError):
+                resolve_drive_dataset_dest(
+                    "robomme-proxy.tar.gz",
+                    account_hint="unmounted@example.com",
+                    home=fake_home,
+                    strict=True,
+                )
+            self.assertIsNone(
+                normalize_colab_drive_queue_dir(
+                    "auto", home=fake_home, account_hint="unmounted@example.com"
+                )
+            )
+            # Backend-specific `doctor_check`: staging only in gmail Drive must NOT mark usc `colab_drive` staged
+            (gmail_md / "autoresearch" / "datasets").mkdir(parents=True, exist_ok=True)
+            (gmail_md / "autoresearch" / "datasets" / "robomme-proxy.tar.gz").write_bytes(b"tar")
+            robo_p = load_harness("robomme")
+
+            class _FakeExp:
+                def __init__(self, dr: str) -> None:
+                    self.colab_drive = type("CD", (), {"drive_root": dr})()
+
+            fake_rc_usc = type("RC", (), {"experiment": _FakeExp(str(usc_md / "autoresearch" / "colab_queue"))})()
+            self.assertFalse(
+                robo_p.doctor_check("colab_drive", fake_rc_usc)["local_proxy_dataset_staged"]
+            )
+            (usc_md / "autoresearch" / "datasets").mkdir(parents=True, exist_ok=True)
+            (usc_md / "autoresearch" / "datasets" / "robomme-proxy.tar.gz").write_bytes(b"tar")
+            self.assertTrue(
+                robo_p.doctor_check("colab_drive", fake_rc_usc)["local_proxy_dataset_staged"]
             )
             wp = write_colab_drive_worker(gmail_md, home=fake_home)
             self.assertEqual(wp.parent, gmail_md.resolve() / "autoresearch" / "colab_queue")
@@ -1484,6 +1528,73 @@ def get_harness(): return MiniLm()
             self.assertAlmostEqual(float(res_cd["metrics"]["lat_ms"]), 0.42, places=4)
             # Also verified unified cosci_db resolution updated `s_cd` / `h_shared` in `custom_cosci_dir/co_scientist.db`!
             self.assertEqual(res_cd["coscientist_writeback"]["new_state"], "pinned")
+
+            # 8. Multi-iteration (`max_iterations=2`) sandbox infra error on iter 1 MUST abort immediately
+            # as `ERROR` instead of letting iter 2 LLM prose/validation failure poison the hypothesis as `PIVOT`!
+            cconn2 = sqlite3.connect(str(resolved_db))
+            with cconn2:
+                cconn2.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h_multi_infra', 's_cd', '2026-12-05T00:00:45Z', 'generation', 'literature', '[]', 'MultiIter Infra Guard', 'Summary', 'Body', '', 1260.0, 2, 'in_tournament')"
+                )
+            cconn2.close()
+            (custom_pdir / "plugin.py").write_text(
+                (custom_pdir / "plugin.py")
+                .read_text(encoding="utf-8")
+                .replace(
+                    "def validate_candidate_code(self, c): return True, 'ok'",
+                    "def validate_candidate_code(self, c): return ('X =' in c), 'missing X'",
+                )
+                .replace(
+                    "(d / 'main.py').write_text(\"print('lat_ms: 0.42')\\n\", encoding='utf-8')",
+                    "(d / 'main.py').write_text(\"raise FileNotFoundError('RoboMME proxy dataset not found')\\n\", encoding='utf-8')",
+                ),
+                encoding="utf-8",
+            )
+            c_plugin_infra = load_harness(str(custom_pdir))
+            turn_fp = root / "acp_turns.txt"
+            turn_fp.write_text("0", encoding="utf-8")
+            fake_agy_cd.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"tf = pathlib.Path({str(turn_fp)!r})\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        n = int(tf.read_text()) + 1\n"
+                "        tf.write_text(str(n))\n"
+                "        reply = '```python\\nX = 2\\n```' if n == 1 else 'Plain text explaining dataset is missing'\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            b_multi = [
+                b for b in export_from_coscientist(cosci_db=resolved_db, harness=c_plugin_infra)
+                if b["item_id"] == "cosci:h_multi_infra"
+            ][0]
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ):
+                res_multi = eval_brief_fn(
+                    b_multi,
+                    harness=c_plugin_infra,
+                    backend="local",
+                    max_iterations=2,
+                    db_path=db,
+                    output_dir=root / "cd_eval_multi_infra",
+                )
+            self.assertEqual(res_multi["decision"], "ERROR", res_multi)
+            self.assertEqual(int(turn_fp.read_text(encoding="utf-8")), 1)
+            self.assertEqual(res_multi["coscientist_writeback"]["new_state"], "in_tournament")
 
 
 if __name__ == "__main__":

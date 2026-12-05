@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..021cc41 100644
+index eec6ad7..c925c18 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -211,7 +211,7 @@ index eec6ad7..021cc41 100644
  import shutil
  import time
  import uuid
-@@ -42,7 +43,14 @@ from google.colab import drive
+@@ -42,7 +43,18 @@ from google.colab import drive
  
  drive.mount("/content/drive")
  
@@ -221,13 +221,17 @@ index eec6ad7..021cc41 100644
 +if os.environ.get("RC_COLAB_DRIVE_ROOT"):
 +    DRIVE_ROOT = Path(os.environ["RC_COLAB_DRIVE_ROOT"])
 +elif _FILE_PARENT is not None and str(_FILE_PARENT).startswith("/content/drive/"):
-+    DRIVE_ROOT = _FILE_PARENT
++    DRIVE_ROOT = (
++        _FILE_PARENT / "autoresearch" / "colab_queue"
++        if _FILE_PARENT.name in ("MyDrive", "My Drive")
++        else _FILE_PARENT
++    )
 +else:
 +    DRIVE_ROOT = Path(_CONFIGURED_DRIVE_ROOT)
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -57,37 +65,95 @@ while True:
+@@ -57,37 +69,95 @@ while True:
      for task_dir in sorted(PENDING.iterdir()):
          if not task_dir.is_dir():
              continue
@@ -332,7 +336,7 @@ index eec6ad7..021cc41 100644
                  )
                  result = {
                      "returncode": cp.returncode,
-@@ -95,10 +161,11 @@ while True:
+@@ -95,10 +165,11 @@ while True:
                      "stderr": cp.stderr,
                  }
              except subprocess.TimeoutExpired as e:
@@ -346,7 +350,7 @@ index eec6ad7..021cc41 100644
                      "timed_out": True,
                  }
              except Exception:
-@@ -108,29 +175,153 @@ while True:
+@@ -108,29 +179,162 @@ while True:
                      "stderr": traceback.format_exc(),
                  }
  
@@ -372,6 +376,7 @@ index eec6ad7..021cc41 100644
 +    home: Path | None = None,
 +    *,
 +    account_hint: str = "",
++    strict_hint: bool = False,
 +) -> list[Path]:
 +    base_home = Path(home) if home is not None else Path.home()
 +    found: list[Path] = []
@@ -412,7 +417,7 @@ index eec6ad7..021cc41 100644
 +            from researchclaw.config import ColabCliConfig
 +            from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
 +
-+            who = ColabCliSandbox.query_whoami(ColabCliConfig())
++            who = ColabCliSandbox.query_whoami(ColabCliConfig(), use_cache=True)
 +            email = str(who.get("email") or "").strip().lower()
 +            if email:
 +                hint = email
@@ -421,6 +426,11 @@ index eec6ad7..021cc41 100644
 +
 +    if hint and found:
 +        prioritized = [p for p in found if hint in str(p).lower()]
++        if strict_hint:
++            if prioritized:
++                return prioritized
++            has_named_accounts = any("googledrive-" in str(p).lower() for p in found)
++            return [] if has_named_accounts else found
 +        others = [p for p in found if hint not in str(p).lower()]
 +        return prioritized + others
 +    return found
@@ -448,7 +458,10 @@ index eec6ad7..021cc41 100644
 +    )
 +    if not raw or raw.lower() == "auto" or is_email_hint:
 +        eff_hint = raw if is_email_hint else account_hint
-+        drives = _discover_drive_mounts(home=home, account_hint=eff_hint)
++        strict = bool(is_email_hint or (account_hint or "").strip())
++        drives = _discover_drive_mounts(
++            home=home, account_hint=eff_hint, strict_hint=strict
++        )
 +        if not drives:
 +            return None, None
 +        mount = drives[0].resolve()
@@ -505,7 +518,7 @@ index eec6ad7..021cc41 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +340,7 @@ class ColabDriveSandbox:
+@@ -149,6 +353,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -513,7 +526,7 @@ index eec6ad7..021cc41 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +397,19 @@ class ColabDriveSandbox:
+@@ -205,8 +410,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -533,7 +546,7 @@ index eec6ad7..021cc41 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +417,82 @@ class ColabDriveSandbox:
+@@ -214,26 +430,82 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -624,7 +637,7 @@ index eec6ad7..021cc41 100644
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -252,6 +511,28 @@ class ColabDriveSandbox:
+@@ -252,6 +524,28 @@ class ColabDriveSandbox:
                  encoding="utf-8",
              )
  
@@ -653,7 +666,7 @@ index eec6ad7..021cc41 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -271,15 +552,20 @@ class ColabDriveSandbox:
+@@ -271,15 +565,20 @@ class ColabDriveSandbox:
          configurable poll_interval_sec. If the worker never picks up the task,
          the pending directory is cleaned up on timeout.
          """
@@ -672,14 +685,23 @@ index eec6ad7..021cc41 100644
 -        shutil.copytree(staging, task_pending)
 +        for d in (task_stage_drive, task_pending):
 +            if d.exists():
-+                shutil.rmtree(d)
++                shutil.rmtree(d, ignore_errors=True)
 +        shutil.copytree(staging, task_stage_drive)
 +        (task_stage_drive / "_READY").write_text("1\n", encoding="utf-8")
 +        task_stage_drive.rename(task_pending)
          logger.info("Task %s submitted to %s", task_id, self.pending_dir)
  
          # Poll done/ for result
-@@ -313,46 +599,79 @@ class ColabDriveSandbox:
+@@ -296,7 +595,7 @@ class ColabDriveSandbox:
+         # Timeout — clean up pending task if still there
+         elapsed = time.monotonic() - start
+         if task_pending.exists():
+-            shutil.rmtree(task_pending)
++            shutil.rmtree(task_pending, ignore_errors=True)
+         return SandboxResult(
+             returncode=-1,
+             stdout="",
+@@ -313,46 +612,79 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:

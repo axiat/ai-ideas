@@ -116,6 +116,8 @@ def test_agy_routing_preserves_thinking_budget_and_schema_sanitizer() -> None:
             },
             "properties": {
                 "schema_version": {"type": "integer", "enum": [1], "default": 1},
+                "literal_int": {"const": 3},
+                "literal_str": {"const": "fixed_mode"},
                 "choice": {
                     "anyOf": [
                         {"$ref": "#/$defs/NestedItem"},
@@ -138,6 +140,15 @@ def test_agy_routing_preserves_thinking_budget_and_schema_sanitizer() -> None:
         "type": "integer",
         "minimum": 1,
         "maximum": 1,
+    }
+    assert cleaned["properties"]["literal_int"] == {
+        "type": "integer",
+        "minimum": 3,
+        "maximum": 3,
+    }
+    assert cleaned["properties"]["literal_str"] == {
+        "type": "string",
+        "enum": ["fixed_mode"],
     }
     nested_def = cleaned["$defs"]["NestedItem"]
     assert "additionalProperties" not in nested_def

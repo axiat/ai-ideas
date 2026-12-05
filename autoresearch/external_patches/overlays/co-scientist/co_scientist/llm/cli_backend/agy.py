@@ -247,6 +247,16 @@ def _clean_node(node: Any) -> Any:
     for k, v in node.items():
         if k in ("$schema", "default", "additionalProperties", "title"):
             continue
+        if k == "const":
+            if isinstance(v, int) and not isinstance(v, bool):
+                out["minimum"] = v
+                out["maximum"] = v
+                out.setdefault("type", "integer")
+                continue
+            if isinstance(v, str):
+                out["enum"] = [v]
+                out.setdefault("type", "string")
+                continue
         if (
             k == "enum"
             and isinstance(v, list)

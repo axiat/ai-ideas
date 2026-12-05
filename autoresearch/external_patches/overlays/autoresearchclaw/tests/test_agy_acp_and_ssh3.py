@@ -824,7 +824,11 @@ if sub == "new":
         sys.exit(1)
     if gpu == "H100" and not hm:
         (VM.parent / "leaked_orphan.flag").write_text("1", encoding="utf-8")
-        sys.stderr.write("[colab] Allocation request for H100 timed out (412 capacity unavailable).\\n")
+        sys.stderr.write(
+            "[colab] Allocation request for H100 timed out. "
+            "Run `colab sessions` to check if an assignment succeeded on the server, "
+            "or set COLAB_CLI_REQUEST_TIMEOUT to allow a longer wait.\\n"
+        )
         sys.exit(1)
     if gpu == "A100":
         (VM.parent / "shared_alive.flag").write_text("1", encoding="utf-8")
@@ -1007,3 +1011,172 @@ def test_colab_drive_worker_catch22_my_drive_guard_and_error_cleanup(
     err_res = sb._collect_result(broken_done, 0.2)
     assert err_res.returncode == -1
     assert not broken_done.exists()
+
+    # 4. Explicit non-matching email hint must NOT silently route into another Google account's Drive
+    q_miss, m_miss = resolve_colab_drive_queue_root(
+        "auto", home=tmp_path, account_hint="unmounted@usc.edu"
+    )
+    assert q_miss is None and m_miss is None
+    ok_miss, _ = ColabDriveSandbox.check_drive_available(
+        ColabDriveConfig(drive_root="unmounted@usc.edu")
+    )
+    assert not ok_miss
+
+
+def test_colab_cli_orphan_snapshot_failure_never_stops_preexisting_vms_and_attached_dead_reprovision(
+    tmp_path: Path,
+) -> None:
+    # Part 1: Failed pre-snapshot (`colab sessions` rc=1) followed by `colab new` timeout
+    # MUST NOT kill pre-existing `[?]` browser/external Colab VMs!
+    log1 = tmp_path / "snap_fail_calls.jsonl"
+    sess_cnt = tmp_path / "sess_cnt.txt"
+    sess_cnt.write_text("0", encoding="utf-8")
+    fake1_py = tmp_path / "fake_snap_fail.py"
+    fake1_py.write_text(
+        f"""
+import json, pathlib, sys
+LOG = pathlib.Path({str(log1)!r})
+CNT = pathlib.Path({str(sess_cnt)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+if sub == "sessions":
+    n = int(CNT.read_text(encoding="utf-8"))
+    CNT.write_text(str(n + 1), encoding="utf-8")
+    if n == 0:
+        sys.stderr.write("proxy transient 502\\n")
+        sys.exit(1)
+    sys.stdout.write("[?] m-s-user-browser-10hr | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    sys.stderr.write("[colab] Allocation request for A100 timed out.\\n")
+    sys.exit(1)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin1 = tmp_path / "colab_snap"
+    bin1.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake1_py}" "$@"\n', encoding="utf-8"
+    )
+    bin1.chmod(0o755)
+
+    sb1 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin1),
+            gpu="A100",
+            gpu_fallbacks=(),
+            high_mem=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w1",
+    )
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.91')\n", encoding="utf-8")
+    try:
+        r_fail = sb1.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_fail.returncode == -1
+    finally:
+        sb1.close()
+    calls1 = [json.loads(ln) for ln in log1.read_text(encoding="utf-8").splitlines()]
+    assert not any("stop" in c for c in calls1), calls1
+
+    # Part 2: Attached default-store session `my-warm` failing with 404 while still listed
+    # in `colab sessions` MUST NOT re-attach to dead `my-warm` or stop `my-warm`; it must
+    # allocate an isolated ephemeral `rc-*` session and clean up only that replacement VM!
+    vm_ephem = tmp_path / "ephem_vm" / "content"
+    vm_ephem.mkdir(parents=True)
+    log2 = tmp_path / "reprov_calls.jsonl"
+    fake2_py = tmp_path / "fake_reprov.py"
+    fake2_py.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_ephem)!r})
+LOG = pathlib.Path({str(log2)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    if "--config" not in args:
+        # Stale `my-warm` still lingers on server list_assignments
+        sys.stdout.write("[my-warm] ep-stale | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    else:
+        sys.stdout.write("[colab] No active sessions found on server.\\n")
+    sys.exit(0)
+if sub == "new":
+    assert sess != "my-warm" and sess.startswith("rc-"), sess
+    assert "--config" in args
+    sys.exit(0)
+if sub == "upload":
+    if sess == "my-warm":
+        sys.stderr.write("[colab] Upload failed: 404 Client Error for runtime proxy\\n")
+        sys.exit(1)
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    assert sess != "my-warm"
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin2 = tmp_path / "colab_reprov"
+    bin2.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake2_py}" "$@"\n', encoding="utf-8"
+    )
+    bin2.chmod(0o755)
+
+    sb2 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin2),
+            session_name="my-warm",
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w2",
+    )
+    try:
+        r_ok = sb2.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_ok.returncode == 0, r_ok.stderr
+        assert pytest.approx(r_ok.metrics["proxy_score"], rel=1e-5) == 0.91
+    finally:
+        sb2.close()
+    calls2 = [json.loads(ln) for ln in log2.read_text(encoding="utf-8").splitlines()]
+    stop_targets = [c[c.index("-s") + 1] for c in calls2 if "stop" in c and "-s" in c]
+    assert "my-warm" not in stop_targets
+    assert len(stop_targets) == 1 and stop_targets[0].startswith("rc-")

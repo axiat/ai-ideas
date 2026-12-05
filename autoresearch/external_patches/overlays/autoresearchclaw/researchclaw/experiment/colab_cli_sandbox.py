@@ -62,6 +62,8 @@ _CAPACITY_ERR_TOKENS = (
     "quota",
     "entitlement",
     "capacity",
+    "timed out",
+    "timeout",
 )
 _HIGH_MEM_RETRY_ERR_TOKENS = (
     "400",
@@ -71,6 +73,8 @@ _HIGH_MEM_RETRY_ERR_TOKENS = (
     "503",
     "504",
     "omit --high-mem",
+    "timed out",
+    "timeout",
 )
 _AUTH_PROMPT_TOKENS = (
     "to authorize colab-cli",
@@ -151,6 +155,7 @@ def _is_session_lost_upload(sess_name: str, diag_lower: str) -> bool:
 
 _CACHED_AUTO_PROXY: str | None = None
 _AUTO_PROXY_PROBED: bool = False
+_WHOAMI_CACHE: dict[tuple[str, str, str, bool | None], dict[str, object]] = {}
 
 
 def resolve_colab_binary(binary: str = "colab") -> str | None:
@@ -379,6 +384,7 @@ class ColabCliSandbox:
         self._owns_session: bool = False
         self._session_setup_done: bool = False
         self._allocated_hardware: str = ""
+        self._invalidated_attached_sessions: set[str] = set()
 
         ColabCliSandbox._live_instances = [
             r for r in ColabCliSandbox._live_instances if r() is not None
@@ -530,12 +536,28 @@ class ColabCliSandbox:
         }
 
     @classmethod
-    def query_whoami(cls, config: ColabCliConfig) -> dict[str, object]:
+    def query_whoami(
+        cls, config: ColabCliConfig, *, use_cache: bool = False
+    ) -> dict[str, object]:
         """Non-interactively query `colab whoami` for authenticated Google account email."""
         colab_bin = resolve_colab_binary(config.colab_binary)
         if not colab_bin:
             return {"ok": False, "email": "", "error": f"Colab CLI binary not found: {config.colab_binary!r}"}
         env = build_colab_cli_env(config)
+        proxy_eff = (
+            env.get("HTTPS_PROXY")
+            or env.get("https_proxy")
+            or env.get("HTTP_PROXY")
+            or ""
+        )
+        cache_key = (
+            colab_bin,
+            (config.auth or "oauth2").strip().lower(),
+            proxy_eff,
+            config.public_api,
+        )
+        if use_cache and cache_key in _WHOAMI_CACHE:
+            return dict(_WHOAMI_CACHE[cache_key])
         cmd = [*cls._base_global_args(colab_bin, config), "whoami"]
         try:
             cp = subprocess.run(
@@ -550,23 +572,29 @@ class ColabCliSandbox:
                 check=False,
             )
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "email": "", "error": str(exc)}
+            res_err: dict[str, object] = {"ok": False, "email": "", "error": str(exc)}
+            _WHOAMI_CACHE[cache_key] = res_err
+            return dict(res_err)
         clean_out, _ = _clean_colab_stdout(cp.stdout)
         if cp.returncode != 0:
-            return {
+            res_fail: dict[str, object] = {
                 "ok": False,
                 "email": "",
                 "returncode": cp.returncode,
                 "error": (cp.stderr or clean_out).strip()[-300:],
             }
+            _WHOAMI_CACHE[cache_key] = res_fail
+            return dict(res_fail)
         email_match = re.search(r"(?m)^Email:\s*(.+)$", clean_out)
         raw_email = email_match.group(1).strip() if email_match else ""
         email = raw_email if ("@" in raw_email and not raw_email.startswith("<")) else ""
-        return {
+        res_ok: dict[str, object] = {
             "ok": True,
             "email": email,
             "whoami_text": clean_out.strip(),
         }
+        _WHOAMI_CACHE[cache_key] = res_ok
+        return dict(res_ok)
 
     @classmethod
     def stop_named_session(cls, config: ColabCliConfig, session_name: str) -> bool:
@@ -699,6 +727,8 @@ class ColabCliSandbox:
         self._owns_session = False
         self._session_setup_done = False
         self._allocated_hardware = ""
+        if stale and not was_owned:
+            self._invalidated_attached_sessions.add(stale)
         if stale and self._colab_bin:
             if was_owned and not self.config.keep_alive:
                 try:
@@ -763,18 +793,22 @@ class ColabCliSandbox:
             check=False,
         )
 
-    def _list_orphan_endpoints(self) -> set[str]:
+    def _list_orphan_endpoints(self) -> set[str] | None:
         try:
             cp = self._run_colab(["sessions"], timeout_sec=20.0)
             if cp.returncode != 0:
-                return set()
+                return None
             clean_out, _ = _clean_colab_stdout(cp.stdout)
             return _parse_orphan_endpoints(clean_out)
         except Exception:  # noqa: BLE001
-            return set()
+            return None
 
-    def _cleanup_new_orphan_endpoints(self, pre_orphans: set[str]) -> None:
+    def _cleanup_new_orphan_endpoints(self, pre_orphans: set[str] | None) -> None:
+        if pre_orphans is None:
+            return
         post_orphans = self._list_orphan_endpoints()
+        if post_orphans is None:
+            return
         for ep in sorted(post_orphans - pre_orphans):
             try:
                 logger.warning("Stopping timed-out orphan Colab assignment endpoint %s", ep)
@@ -813,7 +847,10 @@ class ColabCliSandbox:
             return self._active_session
 
         # Attach to an existing user-managed or round-shared session if present
-        if self.config.session_name:
+        if (
+            self.config.session_name
+            and self.config.session_name not in self._invalidated_attached_sessions
+        ):
             validate_colab_session_name(self.config.session_name)
             explicit_state = (getattr(self.config, "state_file", "") or "").strip()
             if explicit_state:
@@ -851,7 +888,15 @@ class ColabCliSandbox:
                     self._run_session_bootstrap_once(self._active_session)
                     return self._active_session
 
-        sess_name = self.config.session_name or f"rc-{uuid.uuid4().hex[:8]}"
+        sess_name = (
+            f"rc-{uuid.uuid4().hex[:8]}"
+            if (
+                self.config.session_name
+                and self.config.session_name in self._invalidated_attached_sessions
+                and self._ephemeral_state_file
+            )
+            else (self.config.session_name or f"rc-{uuid.uuid4().hex[:8]}")
+        )
         validate_colab_session_name(sess_name)
         candidates = self._hardware_candidates()
         errors: list[str] = []
@@ -882,7 +927,10 @@ class ColabCliSandbox:
                 except subprocess.TimeoutExpired:
                     self._cleanup_new_orphan_endpoints(pre_orphans)
                     last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
-                    errors.append(f"{hw_kind}={hw_val or 'CPU'}: {last_detail}")
+                    shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
+                    errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
+                    if shape_idx == 0 and len(shape_attempts) > 1:
+                        continue
                     break
 
                 if cp_new.returncode == 0:
