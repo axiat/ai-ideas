@@ -1,8 +1,16 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..d09d080 100644
+index 04bd730..863702b 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
-@@ -151,6 +151,7 @@ class RuntimeConfig:
+@@ -101,6 +101,7 @@ EXPERIMENT_MODES = {
+     "docker",
+     "ssh_remote",
+     "colab_drive",
++    "colab_cli",
+     "agentic",
+     "collider_agent",  # Physics: ColliderAgent via Claude Code + Magnus
+     "biology_agent",   # Biology: Biology-Agent (FBA / pFBA / FVA via COBRApy + BIGG) via Claude Code
+@@ -151,6 +152,7 @@ class RuntimeConfig:
      max_parallel_tasks: int = 1
      approval_timeout_hours: int = 12
      retry_limit: int = 0
@@ -10,7 +18,7 @@ index 04bd730..d09d080 100644
  
  
  @dataclass(frozen=True)
-@@ -189,6 +190,10 @@ class AcpConfig:
+@@ -189,6 +191,10 @@ class AcpConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800
      max_turns: int = 1
@@ -21,7 +29,7 @@ index 04bd730..d09d080 100644
  
  
  @dataclass(frozen=True)
-@@ -285,6 +290,9 @@ class SshRemoteConfig:
+@@ -285,6 +291,9 @@ class SshRemoteConfig:
      timeout_sec: int = 600  # default 10 min for experiment execution
      scp_timeout_sec: int = 300  # default 5 min for file uploads
      setup_timeout_sec: int = 300  # default 5 min for setup commands
@@ -31,7 +39,47 @@ index 04bd730..d09d080 100644
  
  
  @dataclass(frozen=True)
-@@ -969,6 +977,7 @@ class RCConfig:
+@@ -295,6 +304,31 @@ class ColabDriveConfig:
+     poll_interval_sec: int = 30
+     timeout_sec: int = 3600
+     setup_script: str = ""  # commands to run before experiment, written to setup.sh
++    env_vars: tuple[tuple[str, str], ...] = ()
++
++
++@dataclass(frozen=True)
++class ColabCliConfig:
++    """Configuration for headless Google Colab CLI (`google-colab-cli`) execution."""
++
++    colab_binary: str = "colab"
++    auth: str = "oauth2"  # "oauth2" | "adc"
++    gpu: str = "A100"  # "" (CPU) | "T4" | "L4" | "G4" | "A100" | "H100"
++    gpu_fallbacks: tuple[str, ...] = ("L4", "T4")
++    tpu: str = ""  # "" | "V5E1" | "V6E1"
++    high_mem: bool = True
++    reuse_session: bool = True
++    session_name: str = ""
++    keep_alive: bool = False
++    proxy_url: str = ""
++    auto_proxy: bool = True
++    public_api: bool | None = None
++    remote_workdir: str = "/content/autoresearch_runs"
++    setup_script: str = ""
++    packages: tuple[str, ...] = ()
++    timeout_sec: int = 1200
++    idle_timeout_sec: float = 0.0
++    env_vars: tuple[tuple[str, str], ...] = ()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -597,6 +631,7 @@ class ExperimentConfig:
+     stat_agent: StatAgentConfig = field(default_factory=StatAgentConfig)
+     ssh_remote: SshRemoteConfig = field(default_factory=SshRemoteConfig)
+     colab_drive: ColabDriveConfig = field(default_factory=ColabDriveConfig)
++    colab_cli: ColabCliConfig = field(default_factory=ColabCliConfig)
+     code_agent: CodeAgentConfig = field(default_factory=CodeAgentConfig)
+     opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
+     benchmark_agent: BenchmarkAgentConfig = field(default_factory=BenchmarkAgentConfig)
+@@ -969,6 +1004,7 @@ class RCConfig:
                  max_parallel_tasks=int(runtime.get("max_parallel_tasks", 1)),
                  approval_timeout_hours=int(runtime.get("approval_timeout_hours", 12)),
                  retry_limit=int(runtime.get("retry_limit", 0)),
@@ -39,7 +87,7 @@ index 04bd730..d09d080 100644
              ),
              notifications=NotificationsConfig(
                  channel=notifications["channel"],
-@@ -1207,6 +1216,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
+@@ -1207,6 +1243,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
              session_name=acp_data.get("session_name", "researchclaw"),
              timeout_sec=int(acp_data.get("timeout_sec", 1800)),
              max_turns=_safe_int(acp_data.get("max_turns"), 1),
@@ -50,7 +98,15 @@ index 04bd730..d09d080 100644
          ),
      )
  
-@@ -1394,6 +1407,13 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1341,6 +1381,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+     docker_data = data.get("docker") or {}
+     ssh_data = data.get("ssh_remote") or {}
+     colab_data = data.get("colab_drive") or {}
++    colab_cli_data = data.get("colab_cli") or {}
+     return ExperimentConfig(
+         mode=data.get("mode", "simulated"),
+         time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
+@@ -1394,12 +1435,67 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
              setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
@@ -64,6 +120,281 @@ index 04bd730..d09d080 100644
          ),
          colab_drive=ColabDriveConfig(
              drive_root=colab_data.get("drive_root", ""),
+             poll_interval_sec=_safe_int(colab_data.get("poll_interval_sec"), 30),
+             timeout_sec=_safe_int(colab_data.get("timeout_sec"), 3600),
+             setup_script=colab_data.get("setup_script", ""),
++            env_vars=tuple(
++                (str(k), str(v))
++                for k, v in (colab_data.get("env_vars") or {}).items()
++                if str(k).strip()
++            ),
++        ),
++        colab_cli=ColabCliConfig(
++            colab_binary=str(colab_cli_data.get("colab_binary", "colab") or "colab"),
++            auth=str(colab_cli_data.get("auth", "oauth2") or "oauth2").lower(),
++            gpu=str(colab_cli_data.get("gpu", "A100") if "gpu" in colab_cli_data else "A100"),
++            gpu_fallbacks=tuple(
++                str(g).strip()
++                for g in (
++                    colab_cli_data["gpu_fallbacks"]
++                    if "gpu_fallbacks" in colab_cli_data
++                    else ("L4", "T4")
++                )
++                if str(g).strip()
++            ),
++            tpu=str(colab_cli_data.get("tpu", "") or ""),
++            high_mem=bool(colab_cli_data.get("high_mem", True)),
++            reuse_session=bool(colab_cli_data.get("reuse_session", True)),
++            session_name=str(colab_cli_data.get("session_name", "") or ""),
++            keep_alive=bool(colab_cli_data.get("keep_alive", False)),
++            proxy_url=str(colab_cli_data.get("proxy_url", "") or ""),
++            auto_proxy=bool(colab_cli_data.get("auto_proxy", True)),
++            public_api=(
++                bool(colab_cli_data["public_api"])
++                if colab_cli_data.get("public_api") is not None
++                else None
++            ),
++            remote_workdir=str(
++                colab_cli_data.get("remote_workdir", "/content/autoresearch_runs")
++                or "/content/autoresearch_runs"
++            ),
++            setup_script=str(colab_cli_data.get("setup_script", "") or ""),
++            packages=tuple(
++                str(p).strip()
++                for p in (colab_cli_data.get("packages") or ())
++                if str(p).strip()
++            ),
++            timeout_sec=_safe_int(colab_cli_data.get("timeout_sec"), 1200),
++            idle_timeout_sec=_safe_float(colab_cli_data.get("idle_timeout_sec"), 0.0),
++            env_vars=tuple(
++                (str(k), str(v))
++                for k, v in (colab_cli_data.get("env_vars") or {}).items()
++                if str(k).strip()
++            ),
+         ),
+         agentic=_parse_agentic_config(data.get("agentic") or {}),
+         collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
+diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
+index eec6ad7..8291f62 100644
+--- a/researchclaw/experiment/colab_sandbox.py
++++ b/researchclaw/experiment/colab_sandbox.py
+@@ -57,37 +57,61 @@ while True:
+     for task_dir in sorted(PENDING.iterdir()):
+         if not task_dir.is_dir():
+             continue
++        if not (task_dir / "_READY").is_file():
++            continue
+ 
+         task_id = task_dir.name
+         run_dir = RUNNING / task_id
+         done_dir = DONE / task_id
++        if run_dir.exists():
++            import shutil as _sh
++            _sh.rmtree(run_dir, ignore_errors=True)
+ 
+         # Move to running
+         task_dir.rename(run_dir)
+         print(f"[{task_id}] Running...")
+ 
++        spec = {}
++        spec_file = run_dir / "_rc_task_spec.json"
++        if spec_file.is_file():
++            try:
++                spec = json.loads(spec_file.read_text(encoding="utf-8"))
++            except Exception:
++                spec = {}
++
++        child_env = os.environ.copy()
++        for k, v in (spec.get("env_vars") or {}).items():
++            child_env[str(k)] = str(v)
++
+         # Run setup.sh if present
+         setup_sh = run_dir / "setup.sh"
+         if setup_sh.exists():
+             subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
+-                           capture_output=True, timeout=300)
++                           env=child_env, capture_output=True, timeout=300)
+ 
+         # Find entry point
+-        entry = run_dir / "main.py"
++        ep_rel = str(spec.get("entry_point") or "main.py")
++        entry = run_dir / ep_rel
+         if not entry.exists():
+             # Try first .py file
+-            py_files = sorted(run_dir.glob("*.py"))
++            py_files = [
++                p for p in sorted(run_dir.glob("*.py"))
++                if p.name != "experiment_harness.py"
++            ]
+             entry = py_files[0] if py_files else None
+ 
+         result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
++        extra_args = [str(a) for a in (spec.get("args") or [])]
++        exec_timeout = int(spec.get("timeout_sec") or 1800)
+ 
+         if entry:
+             try:
+                 cp = subprocess.run(
+-                    ["python3", "-u", str(entry)],
++                    ["python3", "-u", str(entry), *extra_args],
+                     cwd=str(run_dir),
++                    env=child_env,
+                     capture_output=True, text=True,
+-                    timeout=1800,  # 30 min max per experiment
++                    timeout=exec_timeout,
+                 )
+                 result = {
+                     "returncode": cp.returncode,
+@@ -95,10 +119,11 @@ while True:
+                     "stderr": cp.stderr,
+                 }
+             except subprocess.TimeoutExpired as e:
++                out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                 result = {
+                     "returncode": -1,
+-                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace"),
+-                    "stderr": "Timed out after 1800s",
++                    "stdout": out_txt,
++                    "stderr": f"Timed out after {exec_timeout}s",
+                     "timed_out": True,
+                 }
+             except Exception:
+@@ -108,12 +133,16 @@ while True:
+                     "stderr": traceback.format_exc(),
+                 }
+ 
+-        # Write result and move to done
+-        (run_dir / "result.json").write_text(json.dumps(result))
++        # Write result + _DONE_READY sentinel before atomic rename to done
++        (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
++        (run_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
++        if done_dir.exists():
++            import shutil as _sh2
++            _sh2.rmtree(done_dir, ignore_errors=True)
+         run_dir.rename(done_dir)
+         print(f"[{task_id}] Done (exit {result['returncode']})")
+ 
+-    time.sleep(10)
++    time.sleep(5)
+ '''
+ 
+ 
+@@ -149,6 +178,7 @@ class ColabDriveSandbox:
+ 
+         self._inject_harness(staging)
+         self._write_setup_script(staging)
++        self._write_task_spec(staging, entry_point="main.py", timeout_sec=timeout_sec, args=None, env_overrides=None)
+ 
+         return self._submit_and_wait(staging, task_id, timeout_sec)
+ 
+@@ -205,8 +235,19 @@ class ColabDriveSandbox:
+             )
+ 
+         self._write_setup_script(staging)
++        self._write_task_spec(
++            staging,
++            entry_point=entry_point,
++            timeout_sec=timeout_sec,
++            args=args,
++            env_overrides=env_overrides,
++        )
+         return self._submit_and_wait(staging, task_id, timeout_sec)
+ 
++    def close(self) -> None:
++        """No-op teardown hook for uniform Sandbox lifecycle handling."""
++        return None
++
+     # ------------------------------------------------------------------
+     # Static helpers
+     # ------------------------------------------------------------------
+@@ -252,6 +293,28 @@ class ColabDriveSandbox:
+                 encoding="utf-8",
+             )
+ 
++    def _write_task_spec(
++        self,
++        staging: Path,
++        *,
++        entry_point: str,
++        timeout_sec: int,
++        args: list[str] | None,
++        env_overrides: dict[str, str] | None,
++    ) -> None:
++        merged_env = dict(getattr(self.config, "env_vars", ()) or ())
++        if env_overrides:
++            merged_env.update({str(k): str(v) for k, v in env_overrides.items()})
++        spec = {
++            "entry_point": entry_point,
++            "timeout_sec": max(1, int(timeout_sec or self.config.timeout_sec)),
++            "args": [str(a) for a in (args or [])],
++            "env_vars": merged_env,
++        }
++        (staging / "_rc_task_spec.json").write_text(
++            json.dumps(spec, indent=2) + "\n", encoding="utf-8"
++        )
++
+     # ------------------------------------------------------------------
+     # Core: submit task and poll for result
+     # ------------------------------------------------------------------
+@@ -271,15 +334,20 @@ class ColabDriveSandbox:
+         configurable poll_interval_sec. If the worker never picks up the task,
+         the pending directory is cleaned up on timeout.
+         """
+-        # Ensure directories exist
++        # Ensure directories exist and stage atomically on Drive before setting _READY
++        staging_root = self.drive_root / "_staging"
++        staging_root.mkdir(parents=True, exist_ok=True)
+         self.pending_dir.mkdir(parents=True, exist_ok=True)
+         self.done_dir.mkdir(parents=True, exist_ok=True)
+ 
+-        # Copy task to pending/
++        task_stage_drive = staging_root / task_id
+         task_pending = self.pending_dir / task_id
+-        if task_pending.exists():
+-            shutil.rmtree(task_pending)
+-        shutil.copytree(staging, task_pending)
++        for d in (task_stage_drive, task_pending):
++            if d.exists():
++                shutil.rmtree(d)
++        shutil.copytree(staging, task_stage_drive)
++        (task_stage_drive / "_READY").write_text("1\n", encoding="utf-8")
++        task_stage_drive.rename(task_pending)
+         logger.info("Task %s submitted to %s", task_id, self.pending_dir)
+ 
+         # Poll done/ for result
+@@ -322,6 +390,10 @@ class ColabDriveSandbox:
+         format as the local and Docker sandboxes.
+         """
+         result_file = task_done / "result.json"
++        # Google Drive Desktop may sync directory creation moments before result.json lands
++        wait_deadline = time.monotonic() + 15.0
++        while not result_file.exists() and time.monotonic() < wait_deadline:
++            time.sleep(0.5)
+         if not result_file.exists():
+             return SandboxResult(
+                 returncode=-1, stdout="",
+diff --git a/researchclaw/experiment/factory.py b/researchclaw/experiment/factory.py
+index 08073bf..27ee57b 100644
+--- a/researchclaw/experiment/factory.py
++++ b/researchclaw/experiment/factory.py
+@@ -60,6 +60,17 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
+         logger.info("SSH remote sandbox: %s", msg)
+         return SshRemoteSandbox(ssh_cfg, workdir)
+ 
++    if config.mode == "colab_cli":
++        from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
++
++        colab_cli_cfg = config.colab_cli
++        ok, msg = ColabCliSandbox.check_colab_available(colab_cli_cfg)
++        if not ok:
++            raise RuntimeError(f"Colab CLI check failed: {msg}")
++
++        logger.info("Colab CLI sandbox: %s", msg)
++        return ColabCliSandbox(colab_cli_cfg, workdir)
++
+     if config.mode == "colab_drive":
+         from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
+ 
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
 index 768ad22..0218363 100644
 --- a/researchclaw/experiment/ssh_sandbox.py

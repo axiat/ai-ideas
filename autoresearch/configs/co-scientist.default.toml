@@ -1,5 +1,5 @@
-# Co-Scientist preset for Embodied AI / VLA hypothesis generation on local Mac `agy`
-# Runs 100% on local Mac subscription (`agy_cli`), keeping `ssh3` free of subscription auth.
+# Co-Scientist preset for multi-round tournament ideation on local Mac `agy`
+# Runs 100% on local Mac subscription (`agy_cli`), keeping remote workers free of subscription auth.
 # Fast high-volume roles use `gemini-4-neon-*`; deep synthesis/verification uses `neon-xhigh` / `carbon-high`.
 
 [run]
@@ -11,7 +11,7 @@ budget_tokens = 4_000_000
 budget_usd = 50.0
 
 [storage]
-data_dir = "../../tmp/coscientist_vla_data"
+data_dir = "../../tmp/coscientist_data"
 
 [embeddings]
 provider = "hash"

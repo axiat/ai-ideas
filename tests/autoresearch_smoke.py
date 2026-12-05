@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""Unit, regression, and end-to-end tests for domain-general `autoresearch`, pluggable harnesses, Google Colab (`colab_cli` / `colab_drive`) execution, meta-device invariants, and external patch reproducibility."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any
+
+try:
+    from autoresearch.bootstrap_external import (
+        apply_external_patches,
+        verify_external_tree,
+    )
+    from autoresearch.colab_bridge import (
+        discover_local_google_drives,
+        write_colab_drive_worker,
+    )
+    from autoresearch.export_experiment_brief import (
+        export_from_compact_memory,
+        export_from_coscientist,
+        list_untested_awr_candidates,
+    )
+    from autoresearch.harnesses import load_harness, normalize_backend
+    from autoresearch.harnesses.robomme import prepare_eval
+    from autoresearch.harnesses.robomme.plugin import (
+        build_remote_entry_script,
+        validate_robomme_candidate_ast,
+    )
+    from autoresearch.loop_controller import (
+        _parse_codex_audit_flags,
+        evaluate_brief_with_autoresearchclaw,
+        run_cycle,
+        update_coscientist_hypothesis_outcome,
+    )
+    from autoresearch.memory_index import (
+        build_compact_index,
+        open_db,
+        record_empirical_outcome,
+        search_memory,
+    )
+except ModuleNotFoundError:  # pragma: no cover - direct `python3 tests/autoresearch_smoke.py`
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from autoresearch.bootstrap_external import (
+        apply_external_patches,
+        verify_external_tree,
+    )
+    from autoresearch.colab_bridge import (
+        discover_local_google_drives,
+        write_colab_drive_worker,
+    )
+    from autoresearch.export_experiment_brief import (
+        export_from_compact_memory,
+        export_from_coscientist,
+        list_untested_awr_candidates,
+    )
+    from autoresearch.harnesses import load_harness, normalize_backend
+    from autoresearch.harnesses.robomme import prepare_eval
+    from autoresearch.harnesses.robomme.plugin import (
+        build_remote_entry_script,
+        validate_robomme_candidate_ast,
+    )
+    from autoresearch.loop_controller import (
+        _parse_codex_audit_flags,
+        evaluate_brief_with_autoresearchclaw,
+        run_cycle,
+        update_coscientist_hypothesis_outcome,
+    )
+    from autoresearch.memory_index import (
+        build_compact_index,
+        open_db,
+        record_empirical_outcome,
+        search_memory,
+    )
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class AutoresearchSmoke(unittest.TestCase):
+    def test_compact_memory_build_search_and_domain_general_writeback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ledger = root / "ledger.tsv"
+            ledger.write_text(
+                "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory\n"
+                "2026-09-20\thunt\tVLA - Architecture\t"
+                "Episodic keyframe gating for occluded manipulation in GR00T VLA\t"
+                "accept-w-rev\tNeeds stronger uniform pooling baseline\tlow\tdesign-fixable\n"
+                "2026-09-21\thunt\tOptimization - Algorithms\t"
+                "Muon spectral norm preconditioning for transformer blocks\t"
+                "accept-w-rev\tNeeds wall-clock comparison\tlow\tdesign-fixable\n",
+                encoding="utf-8",
+            )
+            awr_dir = root / "awr"
+            awr_dir.mkdir()
+            (awr_dir / "r000002.md").write_text(
+                "# AwR Result r000002\n"
+                "Status: ready\n"
+                "Original Idea: Episodic keyframe gating for occluded manipulation in GR00T VLA\n\n"
+                "## Revised Idea\n"
+                "Use surprise-gated causal episodic slots over frozen SigLIP tokens.\n",
+                encoding="utf-8",
+            )
+            (awr_dir / "r000003.md").write_text(
+                "# AwR Result r000003\n"
+                "Status: ready\n"
+                "Original Idea: Muon spectral norm preconditioning for transformer blocks\n\n"
+                "## Revised Idea\n"
+                "Newton-Schulz 5-step orthogonalized momentum with adaptive layerwise trust ratio.\n",
+                encoding="utf-8",
+            )
+            # Standalone orphan AwR item with custom non-VLA Theme header
+            (awr_dir / "r000099.md").write_text(
+                "# AwR Result r000099\n"
+                "Status: ready\n"
+                "Theme: Compiler Systems\n"
+                "Original Idea: Polyhedral tile fusion for sparse kernels\n\n"
+                "## Revised Idea\n"
+                "Fuse gather-scatter tiles in shared SRAM.\n",
+                encoding="utf-8",
+            )
+
+            db = root / "compact.sqlite3"
+            stats = build_compact_index(db_path=db, ledger_path=ledger, awr_dir=awr_dir)
+            self.assertEqual(stats["ledger_indexed"], 2)
+            self.assertEqual(stats["awr_ready_total"], 3)
+
+            # Domain-filtered AwR lookup (`robomme` sees only VLA candidate)
+            vla_cands = list_untested_awr_candidates(db_path=db, limit=5, harness="robomme")
+            self.assertEqual([c["item_id"] for c in vla_cands], ["ledger:r000002"])
+
+            # Unconstrained `theme_keywords=()` sees all 3 untested AwR candidates across domains
+            all_cands = list_untested_awr_candidates(
+                db_path=db, limit=10, harness="robomme", theme_keywords=()
+            )
+            self.assertEqual(len(all_cands), 3)
+
+            # Record a non-VLA empirical run and ensure zero VLA/ssh3 hardcoding leaks in
+            rec_opt = record_empirical_outcome(
+                run_id="opt-colab-001",
+                item_id=None,
+                theme="Optimization - Algorithms",
+                domain="nano_lm",
+                backend="colab_cli",
+                primary_metric_key="val_bpb",
+                primary_metric_value=0.982,
+                hypothesis_title="Spectral Trust-Ratio Muon",
+                source_framework="co-scientist",
+                target_repo="colab_cli:nano-lm",
+                eval_mode="train-5min",
+                stage15_decision="PROCEED",
+                db_path=db,
+            )
+            self.assertTrue(rec_opt["ok"])
+            opt_hits = search_memory("Spectral Trust-Ratio Muon", db_path=db, top_k=2)
+            self.assertEqual(opt_hits[0]["theme"], "Optimization - Algorithms")
+            self.assertNotIn("VLA", opt_hits[0]["reason"])
+            self.assertNotIn("ssh3", opt_hits[0]["reason"])
+            self.assertEqual(opt_hits[0]["empirical_runs"][0]["primary_metric_key"], "val_bpb")
+            self.assertAlmostEqual(
+                opt_hits[0]["empirical_runs"][0]["primary_metric_value"], 0.982
+            )
+
+            # Record RoboMME VLA empirical run on ledger:r000002
+            rec_vla = record_empirical_outcome(
+                run_id="run-001",
+                item_id="ledger:r000002",
+                theme="VLA - Architecture",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.931,
+                hypothesis_title="Episodic keyframe gating",
+                source_framework="autoresearchclaw",
+                target_repo="ssh3:/home/qinning/code/robomme-policy",
+                eval_mode="feature-proxy",
+                proxy_score=0.931,
+                memory_gain_pct=26.4,
+                val_action_mse=0.074,
+                infer_ms=0.95,
+                peak_vram_mb=525.0,
+                stage15_decision="PROCEED",
+                failure_diagnosis="Beat uniform baseline across seeds",
+                db_path=db,
+            )
+            self.assertTrue(rec_vla["ok"])
+            self.assertEqual(
+                list_untested_awr_candidates(db_path=db, limit=5, harness="robomme"), []
+            )
+
+            briefs = export_from_compact_memory(
+                "episodic keyframe gating",
+                db_path=db,
+                only_awr_ready=True,
+                limit=1,
+                harness="robomme",
+                backend="colab",
+            )
+            self.assertEqual(len(briefs), 1)
+            self.assertIn("surprise-gated", briefs[0]["mechanism"])
+            self.assertTrue(briefs[0]["target_harness"].startswith("colab_cli:"))
+
+    def test_legacy_sqlite_schema_migration_preserves_existing_empirical_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = pathlib.Path(td) / "legacy_compact.sqlite3"
+            raw_conn = sqlite3.connect(str(db))
+            # Create pre-refactor schema WITHOUT domain/backend/primary_metric_* columns
+            raw_conn.executescript(
+                """
+                CREATE TABLE empirical_runs (
+                    run_id TEXT PRIMARY KEY,
+                    item_id TEXT,
+                    hypothesis_title TEXT NOT NULL,
+                    source_framework TEXT NOT NULL,
+                    target_repo TEXT NOT NULL,
+                    eval_mode TEXT NOT NULL,
+                    proxy_score REAL,
+                    memory_gain_pct REAL,
+                    val_action_mse REAL,
+                    infer_ms REAL,
+                    peak_vram_mb REAL,
+                    stage15_decision TEXT NOT NULL DEFAULT '',
+                    failure_diagnosis TEXT NOT NULL DEFAULT '',
+                    artifact_dir TEXT NOT NULL DEFAULT '',
+                    metrics_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO empirical_runs VALUES (
+                    'legacy-run-1', 'cosci:h1', 'Legacy Hypothesis', 'co-scientist',
+                    'ssh3:/repo', 'feature-proxy', 0.912, 18.5, 0.09, 1.1, 480.0,
+                    'PROCEED', 'Legacy pass', '', '{}', '2026-12-04T00:00:00Z'
+                );
+                """
+            )
+            raw_conn.close()
+
+            migrated = open_db(db)
+            cols = {
+                str(r["name"])
+                for r in migrated.execute("PRAGMA table_info(empirical_runs)")
+            }
+            row = migrated.execute(
+                "SELECT run_id, proxy_score, domain, primary_metric_key FROM empirical_runs"
+            ).fetchone()
+            migrated.close()
+            self.assertTrue(
+                {"domain", "backend", "primary_metric_key", "primary_metric_value"}.issubset(cols)
+            )
+            self.assertEqual(row["run_id"], "legacy-run-1")
+            self.assertAlmostEqual(row["proxy_score"], 0.912)
+
+    def test_custom_non_vla_harness_plugin_cycle_and_minimization_metric(self) -> None:
+        schema_sql = (
+            ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+        ).read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            plugin_dir = root / "toy_lm_harness"
+            plugin_dir.mkdir()
+            (plugin_dir / "editable_opt.py").write_text("LR = 1e-3\n", encoding="utf-8")
+            (plugin_dir / "co-sci.toml").write_text(
+                f'[storage]\ndata_dir = "{(root / "cosci_data").as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (plugin_dir / "plugin.py").write_text(
+                """
+import pathlib
+from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+class ToyLmPlugin(HarnessPlugin):
+    name = "toy_lm"
+    default_theme = "Language Modeling"
+    default_goal = "Minimize validation bits-per-byte on toy byte sequences."
+    default_query = "adaptive learning rate schedule byte transformer"
+    awr_theme_keywords = ("Language Modeling",)
+    editable_filename = "editable_opt.py"
+    primary_metric = "val_bpb"
+    metric_direction = "minimize"
+    eval_mode = "bpb-eval"
+
+    def baseline_candidate_path(self) -> pathlib.Path:
+        return HERE / "editable_opt.py"
+
+    def coscientist_config_path(self) -> pathlib.Path:
+        return HERE / "co-sci.toml"
+
+    def researchclaw_config_path(self, backend: str = "colab_cli") -> pathlib.Path:
+        return HERE / "rc.yaml"
+
+    def target_harness_label(self, backend: str = "colab_cli") -> str:
+        return f"{backend}:toy_lm/eval.py"
+
+    def target_repo_label(self, backend: str = "colab_cli") -> str:
+        return f"{backend}:toy_lm"
+
+    def build_synthesis_prompt(self, brief, baseline_code, feedback_block) -> str:
+        return f"Synthesize {brief['title']}"
+
+    def validate_candidate_code(self, code: str):
+        return ("LR" in code), "ok"
+
+    def stage_iteration_project(self, iter_dir, *, candidate_code, run_tag, backend, eval_options):
+        iter_dir.mkdir(parents=True, exist_ok=True)
+        (iter_dir / "editable_opt.py").write_text(candidate_code, encoding="utf-8")
+        (iter_dir / "main.py").write_text("print('val_bpb: 0.95')\\n", encoding="utf-8")
+        return {"entry_point": "main.py"}
+
+    def is_better_score(self, candidate: float, incumbent: float) -> bool:
+        return candidate < incumbent  # minimization!
+
+    def score_iteration(self, iteration: int, metrics: dict[str, float]) -> IterationVerdict:
+        bpb = float(metrics["val_bpb"])
+        return IterationVerdict(ok=True, primary_score=bpb, early_stop=(bpb < 1.0), history_note=f"bpb={bpb}")
+
+    def decide_outcome(self, best_metrics: dict[str, float]) -> OutcomeVerdict:
+        bpb = float(best_metrics["val_bpb"])
+        dec = "PROCEED" if bpb < 1.0 else "PIVOT"
+        return OutcomeVerdict(decision=dec, diagnosis=f"val_bpb={bpb:.4f}", primary_score=bpb)
+
+def get_harness():
+    return ToyLmPlugin()
+""",
+                encoding="utf-8",
+            )
+
+            plugin = load_harness(str(plugin_dir))
+            self.assertEqual(plugin.name, "toy_lm")
+            self.assertEqual(plugin.metric_direction, "minimize")
+
+            cosci_data = root / "cosci_data"
+            cosci_data.mkdir(parents=True)
+            cosci_db = cosci_data / "co_scientist.db"
+            compact_db = root / "compact.sqlite3"
+            conn = sqlite3.connect(str(cosci_db))
+            conn.executescript(schema_sql)
+            conn.close()
+
+            call_idx = {"n": 0}
+            observed_prefs: list[str] = []
+
+            def fake_ideate(
+                goal: str,
+                *,
+                harness: Any,
+                backend: str,
+                num_ideas: int = 1,
+                preferences_file: pathlib.Path | None = None,
+                cosci_db: pathlib.Path = cosci_db,
+                compact_db: pathlib.Path = compact_db,
+                only_untested: bool = True,
+                **_kw: Any,
+            ) -> list[dict[str, Any]]:
+                call_idx["n"] += 1
+                k = call_idx["n"]
+                observed_prefs.append(
+                    preferences_file.read_text(encoding="utf-8")
+                    if preferences_file is not None and preferences_file.is_file()
+                    else ""
+                )
+                iconn = sqlite3.connect(str(cosci_db))
+                with iconn:
+                    iconn.execute(
+                        """
+                        INSERT INTO sessions VALUES (
+                            ?, '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z',
+                            'done', ?, '{}', '{}', 10000, 1.0, NULL, NULL
+                        )
+                        """,
+                        (f"ses_{k}", goal),
+                    ) if len(iconn.execute("PRAGMA table_info(sessions)").fetchall()) == 11 else iconn.execute(
+                        """
+                        INSERT INTO sessions (
+                            id, created_at, updated_at, status, research_goal,
+                            research_plan, config_snapshot, budget_tokens, budget_usd
+                        ) VALUES (?, '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z',
+                                  'done', ?, '{}', '{}', 10000, 1.0)
+                        """,
+                        (f"ses_{k}", goal),
+                    )
+                    iconn.execute(
+                        """
+                        INSERT INTO hypotheses (
+                            id, session_id, created_at, created_by, strategy, parent_ids,
+                            title, summary, full_text, artifact_path, elo, matches_played, state
+                        ) VALUES (?, ?, '2026-12-05T00:00:30Z', 'generation', 'literature', '[]',
+                                  ?, 'Summary', 'Mechanism', '', 1220.0, 2, 'in_tournament')
+                        """,
+                        (f"lm_hyp_{k}", f"ses_{k}", f"LM Idea {k}"),
+                    )
+                iconn.close()
+                return export_from_coscientist(
+                    cosci_db=cosci_db,
+                    session_id=f"ses_{k}",
+                    limit=num_ideas,
+                    only_untested=only_untested,
+                    compact_db=compact_db,
+                    harness=harness,
+                    backend=backend,
+                )
+
+            def fake_eval(
+                brief: dict[str, Any],
+                *,
+                harness: Any,
+                backend: str,
+                db_path: pathlib.Path = compact_db,
+                cosci_db: pathlib.Path = cosci_db,
+                **_kw: Any,
+            ) -> dict[str, Any]:
+                # Round 1: high val_bpb 1.18 (PIVOT); Round 2: lower val_bpb 0.91 (PROCEED; lower is better!)
+                bpb = 1.18 if brief["item_id"].endswith("_1") else 0.91
+                dec = "PIVOT" if bpb >= 1.0 else "PROCEED"
+                run_id = f"run-{brief['item_id'].replace(':', '-')}"
+                rec = record_empirical_outcome(
+                    run_id=run_id,
+                    item_id=brief["item_id"],
+                    theme=brief["theme"],
+                    domain="toy_lm",
+                    backend=backend,
+                    primary_metric_key="val_bpb",
+                    primary_metric_value=bpb,
+                    hypothesis_title=brief["title"],
+                    source_framework="co-scientist",
+                    target_repo="colab_cli:toy_lm",
+                    eval_mode="bpb-eval",
+                    stage15_decision=dec,
+                    failure_diagnosis=f"val_bpb={bpb}",
+                    db_path=db_path,
+                )
+                wb = update_coscientist_hypothesis_outcome(
+                    cosci_db=cosci_db,
+                    item_id=brief["item_id"],
+                    run_id=run_id,
+                    hypothesis_title=brief["title"],
+                    domain="toy_lm",
+                    eval_mode="bpb-eval",
+                    decision=dec,
+                    diagnosis=f"val_bpb={bpb}",
+                    primary_metric_key="val_bpb",
+                    primary_score=bpb,
+                )
+                return {
+                    "run_id": run_id,
+                    "item_id": brief["item_id"],
+                    "decision": dec,
+                    "primary_metric_key": "val_bpb",
+                    "primary_score": bpb,
+                    "memory_writeback": rec,
+                    "coscientist_writeback": wb,
+                }
+
+            cyc = run_cycle(
+                harness=plugin,
+                backend="colab",
+                rounds=2,
+                ideas_per_round=1,
+                evals_per_round=1,
+                db_path=compact_db,
+                cosci_db=cosci_db,
+                cycle_output_dir=root / "lm_cycle",
+                ideate_fn=fake_ideate,
+                eval_fn=fake_eval,
+            )
+            self.assertEqual(cyc["domain"], "toy_lm")
+            self.assertEqual(cyc["backend"], "colab_cli")
+            # Lower val_bpb (0.91 < 1.18) must win `best_run` under metric_direction="minimize"
+            self.assertEqual(cyc["best_run"]["item_id"], "cosci:lm_hyp_2")
+            self.assertAlmostEqual(cyc["best_run"]["primary_score"], 0.91)
+            self.assertIn("val_bpb=1.18000", observed_prefs[1])
+
+    def test_end_to_end_colab_cli_evaluation_with_real_pytorch_harness_and_writeback(
+        self,
+    ) -> None:
+        torch_py = (
+            sys.executable
+            if importlib.util.find_spec("torch") is not None
+            else str(ROOT / "external" / "autoresearchclaw" / ".venv" / "bin" / "python")
+        )
+        schema_sql = (
+            ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+        ).read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            baseline_src = (
+                ROOT / "autoresearch" / "harnesses" / "robomme" / "editable_memory_module.py"
+            ).read_text(encoding="utf-8")
+
+            # Fake local `agy` ACP stdio server emitting the valid PyTorch CandidateMemoryPolicy
+            fake_agy_py = root / "fake_agy.py"
+            fake_agy_py.write_text(
+                f"""
+import json, sys
+CODE = "```python\\n" + {baseline_src!r} + "\\n```"
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}) + "\\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s1", "models": {{"currentModelId": "gemini-4-neon-high"}}}}}}) + "\\n")
+    elif m == "session/set_model":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    elif m == "session/prompt":
+        upd = {{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": CODE}}}}}}}}
+        sys.stdout.write(json.dumps(upd) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 10, "outputTokens": 20, "totalTokens": 30}}}}}}) + "\\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            fake_agy = root / "agy"
+            fake_agy.write_text(
+                f'#!/bin/sh\nexec "{torch_py}" "{fake_agy_py}" "$@"\n', encoding="utf-8"
+            )
+            fake_agy.chmod(0o755)
+
+            # Fake `colab` CLI executing the uploaded tarball + runner inside an isolated VM directory using `torch_py`
+            vm_root = root / "colab_vm"
+            vm_root.mkdir()
+            colab_log = root / "colab_calls.jsonl"
+            fake_colab_py = root / "fake_colab.py"
+            fake_colab_py.write_text(
+                f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_root)!r})
+LOG = pathlib.Path({str(colab_log)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api", "--logtostderr"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+if sub in ("sessions", "new", "stop", "install"):
+    sys.exit(0)
+if sub == "upload":
+    pos = []
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("-s", "--session"):
+            i += 2
+        else:
+            pos.append(rest[i])
+            i += 1
+    dst = VM / pos[1].lstrip("/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_path = ""
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("-s", "--session", "--timeout", "--output-image", "--env"):
+            i += 2
+        elif rest[i] in ("-f", "--file"):
+            f_path = rest[i + 1]
+            i += 2
+        else:
+            i += 1
+    cdir = VM / "content"
+    cdir.mkdir(parents=True, exist_ok=True)
+    patched = pathlib.Path(f_path).read_text(encoding="utf-8").replace("/content", str(cdir))
+    rfile = VM / "_run.py"
+    rfile.write_text(patched, encoding="utf-8")
+    cp = subprocess.run([{torch_py!r}, str(rfile)], cwd=str(cdir), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+sys.exit(2)
+""",
+                encoding="utf-8",
+            )
+            fake_colab = root / "colab"
+            fake_colab.write_text(
+                f'#!/bin/sh\nexec "{torch_py}" "{fake_colab_py}" "$@"\n', encoding="utf-8"
+            )
+            fake_colab.chmod(0o755)
+
+            cosci_db = root / "co_scientist.db"
+            conn = sqlite3.connect(str(cosci_db))
+            conn.executescript(schema_sql)
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        id, created_at, updated_at, status, research_goal,
+                        research_plan, config_snapshot, budget_tokens, budget_usd
+                    ) VALUES ('ses_c1', '2026-12-05T00:00:00Z', '2026-12-05T00:05:00Z',
+                              'done', 'Colab VLA', '{}', '{}', 100000, 5.0)
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO hypotheses (
+                        id, session_id, created_at, created_by, strategy, parent_ids,
+                        title, summary, full_text, artifact_path, elo, matches_played, state
+                    ) VALUES ('hyp_colab_1', 'ses_c1', '2026-12-05T00:02:00Z', 'generation',
+                              'literature', '[]', 'Colab Keyframe Gate', 'Summary', 'Mechanism',
+                              '', 1250.0, 3, 'in_tournament')
+                    """
+                )
+            conn.close()
+            compact_db = root / "compact.sqlite3"
+
+            # Run inside `torch_py` with PATH prefixed by `root` so `agy` and `colab` resolve to our fakes
+            runner_code = f"""
+import json, os, pathlib, sys
+sys.path.insert(0, {str(ROOT)!r})
+os.environ["PATH"] = {str(root)!r} + os.pathsep + os.environ.get("PATH", "")
+from autoresearch.export_experiment_brief import export_from_coscientist
+from autoresearch.loop_controller import evaluate_brief_with_autoresearchclaw
+
+cosci_db = pathlib.Path({str(cosci_db)!r})
+compact_db = pathlib.Path({str(compact_db)!r})
+brief = export_from_coscientist(cosci_db, limit=1, harness="robomme", backend="colab")[0]
+
+# 1. Fail-closed check when dataset is absent and allow_synthetic_dataset=False
+res_fail = evaluate_brief_with_autoresearchclaw(
+    brief,
+    harness="robomme",
+    backend="colab",
+    max_iterations=1,
+    epochs=1,
+    train_eps=2,
+    val_eps=2,
+    allow_synthetic_dataset=False,
+    colab_proxy_url="http://127.0.0.1:7897",
+    db_path=compact_db,
+    cosci_db=cosci_db,
+)
+assert res_fail["decision"] == "PIVOT", res_fail
+assert "RoboMME proxy dataset not found" in res_fail["diagnosis"], res_fail
+
+# 2. Full PyTorch execution on Colab sandbox when allow_synthetic_dataset=True
+res_ok = evaluate_brief_with_autoresearchclaw(
+    brief,
+    harness="robomme",
+    backend="colab",
+    colab_gpu="A100",
+    max_iterations=1,
+    epochs=3,
+    train_eps=3,
+    val_eps=2,
+    allow_synthetic_dataset=True,
+    colab_proxy_url="http://127.0.0.1:7897",
+    db_path=compact_db,
+    cosci_db=cosci_db,
+)
+print("E2E_COLAB_RESULT:" + json.dumps(res_ok))
+"""
+            cp = subprocess.run(
+                [torch_py, "-c", runner_code],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+            res_line = next(
+                ln for ln in cp.stdout.splitlines() if ln.startswith("E2E_COLAB_RESULT:")
+            )
+            res_ok = json.loads(res_line.removeprefix("E2E_COLAB_RESULT:"))
+            self.assertEqual(res_ok["domain"], "robomme")
+            self.assertEqual(res_ok["backend"], "colab_cli")
+            self.assertIn(res_ok["decision"], ("PROCEED", "REFINE", "PIVOT"))
+            self.assertIsNotNone(res_ok["primary_score"])
+            self.assertGreater(float(res_ok["primary_score"]), 0.0)
+
+            logged_calls = [
+                json.loads(ln)
+                for ln in colab_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertTrue(any("new" in c and "A100" in c for c in logged_calls))
+            self.assertTrue(any("stop" in c for c in logged_calls))
+
+    def test_prepare_eval_meta_device_invariant_catches_hardcoded_cpu_and_unregistered_buffer(
+        self,
+    ) -> None:
+        probe_script = """
+import pathlib, sys
+import torch
+import torch.nn as nn
+
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from autoresearch.harnesses.robomme import editable_memory_module, prepare_eval
+
+good_rep = prepare_eval.verify_candidate_invariants(editable_memory_module.CandidateMemoryPolicy)
+assert good_rep["meta_device_verified"] is True, good_rep
+
+class HardcodedCpuForwardPolicy(nn.Module):
+    def __init__(self, d_vis=2048, d_state=8, action_horizon=20, action_dim=8, d_model=64):
+        super().__init__()
+        self.proj = nn.Linear(d_vis + d_state, action_horizon * action_dim)
+
+    def forward(self, pooled_vis, states, demo_mask):
+        b, t, _ = pooled_vis.shape
+        cpu_mask = torch.zeros(b, t, 20, 8)
+        return self.proj(torch.cat([pooled_vis, states], dim=-1)).view(b, t, 20, 8) + cpu_mask
+
+class UnregisteredBufferInitPolicy(nn.Module):
+    def __init__(self, d_vis=2048, d_state=8, action_horizon=20, action_dim=8, d_model=64):
+        super().__init__()
+        self.proj = nn.Linear(d_vis + d_state, action_horizon * action_dim)
+        self.fixed_scale = torch.ones(1, 1, 20, 8)
+
+    def forward(self, pooled_vis, states, demo_mask):
+        b, t, _ = pooled_vis.shape
+        return self.proj(torch.cat([pooled_vis, states], dim=-1)).view(b, t, 20, 8) * self.fixed_scale
+
+class GatherCpuIndexPolicy(nn.Module):
+    def __init__(self, d_vis=2048, d_state=8, action_horizon=20, action_dim=8, d_model=64):
+        super().__init__()
+        self.proj = nn.Linear(d_vis + d_state, action_horizon * action_dim)
+
+    def forward(self, pooled_vis, states, demo_mask):
+        b, t, _ = pooled_vis.shape
+        h = self.proj(torch.cat([pooled_vis, states], dim=-1))
+        idx_cpu = torch.arange(t).view(1, t, 1).expand(b, t, 160)
+        return torch.gather(h, 1, idx_cpu).view(b, t, 20, 8)
+
+class HardcodedCudaPolicy(nn.Module):
+    def __init__(self, d_vis=2048, d_state=8, action_horizon=20, action_dim=8, d_model=64):
+        super().__init__()
+        self.proj = nn.Linear(d_vis + d_state, action_horizon * action_dim)
+
+    def forward(self, pooled_vis, states, demo_mask):
+        b, t, _ = pooled_vis.shape
+        cuda_bias = torch.zeros(b, t, 20, 8, device="cuda")
+        return self.proj(torch.cat([pooled_vis, states], dim=-1)).view(b, t, 20, 8) + cuda_bias
+
+class DataDependentBranchPolicy(nn.Module):
+    def __init__(self, d_vis=2048, d_state=8, action_horizon=20, action_dim=8, d_model=64):
+        super().__init__()
+        self.proj = nn.Linear(d_vis + d_state, action_horizon * action_dim)
+
+    def forward(self, pooled_vis, states, demo_mask):
+        b, t, _ = pooled_vis.shape
+        out = self.proj(torch.cat([pooled_vis, states], dim=-1)).view(b, t, 20, 8)
+        if demo_mask.any():
+            out = out * 1.1
+        return out
+
+for cls in (
+    HardcodedCpuForwardPolicy,
+    UnregisteredBufferInitPolicy,
+    GatherCpuIndexPolicy,
+    HardcodedCudaPolicy,
+):
+    caught = False
+    try:
+        prepare_eval.verify_candidate_invariants(cls)
+    except RuntimeError as exc:
+        assert "DEVICE_PLACEMENT_VIOLATION" in str(exc), str(exc)
+        caught = True
+    assert caught, f"{cls.__name__} was not rejected by verify_candidate_invariants"
+
+caught_branch = False
+try:
+    prepare_eval.verify_candidate_invariants(DataDependentBranchPolicy)
+except RuntimeError as exc:
+    assert "DATA_DEPENDENT_CONTROL_FLOW_VIOLATION" in str(exc), str(exc)
+    caught_branch = True
+assert caught_branch, "DataDependentBranchPolicy was not classified as DATA_DEPENDENT_CONTROL_FLOW_VIOLATION"
+print("META_DEVICE_REGRESSION_OK")
+"""
+        torch_py = (
+            sys.executable
+            if importlib.util.find_spec("torch") is not None
+            else str(ROOT / "external" / "autoresearchclaw" / ".venv" / "bin" / "python")
+        )
+        cp = subprocess.run(
+            [torch_py, "-c", probe_script, str(ROOT)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+        self.assertIn("META_DEVICE_REGRESSION_OK", cp.stdout)
+
+    def test_external_patches_verify_and_fresh_clone_idempotent_apply(self) -> None:
+        live_ver = verify_external_tree(target_root=ROOT)
+        self.assertTrue(live_ver["all_ok"], live_ver)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = pathlib.Path(td)
+            for name in ("co-scientist", "autoresearchclaw"):
+                src_repo = ROOT / "external" / name
+                dst_repo = tmp_root / "external" / name
+                dst_repo.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["git", "clone", "--quiet", "--no-hardlinks", str(src_repo), str(dst_repo)],
+                    check=True,
+                )
+                subprocess.run(["git", "-C", str(dst_repo), "checkout", "--", "."], check=True)
+                subprocess.run(["git", "-C", str(dst_repo), "clean", "-fd", "-q"], check=True)
+
+            pre_ver = verify_external_tree(target_root=tmp_root)
+            self.assertFalse(pre_ver["all_ok"])
+
+            first_apply = apply_external_patches(target_root=tmp_root)
+            self.assertTrue(first_apply["ok"])
+            self.assertEqual(first_apply["repos"]["co-scientist"]["patch_action"], "applied")
+            self.assertEqual(first_apply["repos"]["autoresearchclaw"]["patch_action"], "applied")
+            self.assertGreater(first_apply["repos"]["co-scientist"]["overlays_updated"], 0)
+            self.assertGreater(first_apply["repos"]["autoresearchclaw"]["overlays_updated"], 0)
+
+            second_apply = apply_external_patches(target_root=tmp_root)
+            self.assertTrue(second_apply["ok"])
+            self.assertEqual(
+                second_apply["repos"]["co-scientist"]["patch_action"], "already_applied"
+            )
+            self.assertEqual(
+                second_apply["repos"]["autoresearchclaw"]["patch_action"], "already_applied"
+            )
+            self.assertEqual(second_apply["repos"]["co-scientist"]["overlays_updated"], 0)
+            self.assertEqual(second_apply["repos"]["autoresearchclaw"]["overlays_updated"], 0)
+
+    def test_candidate_ast_and_entry_script_validation_for_ssh3_and_colab(self) -> None:
+        good_code = (
+            ROOT / "autoresearch" / "harnesses" / "robomme" / "editable_memory_module.py"
+        ).read_text(encoding="utf-8")
+        ok, msg = validate_robomme_candidate_ast(good_code)
+        self.assertTrue(ok, msg)
+
+        bad_escape, msg_esc = validate_robomme_candidate_ast(
+            "import subprocess\nclass CandidateMemoryPolicy:\n    pass\n"
+        )
+        self.assertFalse(bad_escape)
+        self.assertIn("subprocess", msg_esc)
+
+        val_path = (
+            ROOT / "external" / "autoresearchclaw" / "researchclaw" / "experiment" / "validator.py"
+        )
+        spec = importlib.util.spec_from_file_location("rc_validator", str(val_path))
+        assert spec is not None and spec.loader is not None
+        val_mod = importlib.util.module_from_spec(spec)
+        sys.modules["rc_validator"] = val_mod
+        spec.loader.exec_module(val_mod)
+
+        for backend, synth in (
+            ("ssh3", False),
+            ("colab", False),
+            ("colab", True),
+            ("colab_drive", False),
+        ):
+            entry_py = build_remote_entry_script(
+                "unit_test_tag",
+                8,
+                16,
+                8,
+                backend=backend,
+                allow_synthetic_dataset=synth,
+            )
+            v = val_mod.validate_code(entry_py)
+            self.assertTrue(v.ok, f"{backend} synth={synth}: {[i.message for i in v.errors]}")
+            self.assertEqual(val_mod.check_code_complexity(entry_py), [])
+
+    def test_colab_bridge_drive_discovery_and_worker_export(self) -> None:
+        self.assertEqual(normalize_backend("colab"), "colab_cli")
+        self.assertEqual(normalize_backend("colab-drive"), "colab_drive")
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            my_drive = (
+                fake_home
+                / "Library"
+                / "CloudStorage"
+                / "GoogleDrive-test@example.com"
+                / "My Drive"
+            )
+            my_drive.mkdir(parents=True)
+            drives = discover_local_google_drives(home=fake_home)
+            self.assertEqual(drives, [my_drive])
+
+            worker_path = write_colab_drive_worker(my_drive / "autoresearch" / "queue")
+            self.assertTrue(worker_path.is_file())
+            self.assertIn("_READY", worker_path.read_text(encoding="utf-8"))
+
+    def test_codex_audit_flag_parser_and_readonly_seal(self) -> None:
+        has_issue, has_crit = _parse_codex_audit_flags(
+            "- PASS: shapes match\n- CRITICAL_ISSUE: future frames leak."
+        )
+        self.assertTrue(has_issue)
+        self.assertTrue(has_crit)
+
+        ok, msg = prepare_eval.verify_seal()
+        self.assertTrue(ok, msg)
+
+
+if __name__ == "__main__":
+    unittest.main()

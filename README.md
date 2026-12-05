@@ -213,17 +213,18 @@ Both commands invoke configured backends. The deterministic offline ABI gate is 
 
 ## Multi-Round Tournament Ideation and Autoresearch
 
-[`autoresearch_vla/`](autoresearch_vla/README.md) integrates `Kaimen-Inc/Co-Scientist` (multi-round tournament ideation with Elo debate, evolution, and bounded SQLite RRF prior-idea lookup) and `aiming-lab/AutoResearchClaw` (code synthesis, optional Codex static critique, remote `ssh3` execution, and Stage 15 `PROCEED`/`REFINE`/`PIVOT` feedback writeback) on local `agy` subscription auth:
+[`autoresearch/`](autoresearch/README.md) integrates `Kaimen-Inc/Co-Scientist` (multi-round tournament ideation with Elo debate, evolution, and bounded SQLite RRF prior-idea lookup) and `aiming-lab/AutoResearchClaw` (code synthesis, optional Codex static critique, remote `ssh3` or Google Colab AI Ultra execution, and Stage 15 `PROCEED`/`REFINE`/`PIVOT` feedback writeback) on local `agy` subscription auth, with domain-specific benchmarks isolated under `autoresearch/harnesses/<domain>/`:
 
 ```bash
 # Pure multi-round tournament ideation (local agy only, zero experiment execution)
-python3 -m autoresearch_vla.loop_controller ideate --n 3 --max-wall-min 12
+python3 -m autoresearch.loop_controller ideate --harness robomme --n 3 --max-wall-min 12
 
-# End-to-end ideation + code synthesis + remote ssh3 evaluation + SQLite writeback
-python3 -m autoresearch_vla.loop_controller cycle --rounds 2 --n 2 --evals-per-round 1 --max-iterations 2 --verify-with-codex
+# Closed-loop ideation + code synthesis + ssh3 or Google Colab (AI Ultra) evaluation + writeback
+python3 -m autoresearch.loop_controller cycle --harness robomme --backend ssh3 --rounds 2 --n 2 --evals-per-round 1 --max-iterations 2 --verify-with-codex
+python3 -m autoresearch.loop_controller cycle --harness robomme --backend colab --colab-gpu A100 --rounds 2 --n 2 --evals-per-round 1 --max-iterations 2 --verify-with-codex
 ```
 
-Setup, architecture invariants, patch replay (`bootstrap_external.py`), and remote harness contracts are documented in [`autoresearch_vla/README.md`](autoresearch_vla/README.md).
+Setup, architecture invariants, patch replay (`bootstrap_external.py`), Google Colab setup, and pluggable harness contracts are documented in [`autoresearch/README.md`](autoresearch/README.md).
 
 ## Recovery and Trust Boundaries
 
@@ -239,7 +240,7 @@ Recovery details are in [`docs/getting-started.md`](docs/getting-started.md). Fi
 - [`docs/trust-boundaries.md`](docs/trust-boundaries.md) — enforced boundaries and their limits
 - [`PROGRAM.md`](PROGRAM.md) — canonical runtime protocol and ledger schema
 - [`calib/README.md`](calib/README.md) — calibration cases, tracks, and interpretation
-- [`autoresearch_vla/README.md`](autoresearch_vla/README.md) — Co-Scientist tournament ideation, bounded SQLite memory, and AutoResearchClaw remote experiment loop
+- [`autoresearch/README.md`](autoresearch/README.md) — Co-Scientist tournament ideation, bounded SQLite memory, pluggable harnesses, and `ssh3` / Google Colab experiment loop
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — local validation and change conventions
 
 ## Scope

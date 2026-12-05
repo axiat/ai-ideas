@@ -1,0 +1,125 @@
+project:
+  name: "robomme-memory-autoresearch-ssh3"
+  mode: "full-auto"
+
+research:
+  topic: "Causal episodic and spatial memory mechanisms for RoboMME / GR00T VLA manipulation under partial observability, occlusion, and task interruption"
+  domains:
+    - "robotics"
+    - "embodied-ai"
+    - "machine-learning"
+  daily_paper_count: 10
+  quality_threshold: 4.0
+  graceful_degradation: true
+
+runtime:
+  timezone: "Asia/Shanghai"
+  max_parallel_tasks: 2
+  approval_timeout_hours: 12
+  retry_limit: 2
+  stop_after_stage: 15
+
+notifications:
+  channel: "console"
+  target: ""
+  on_stage_start: true
+  on_stage_fail: true
+  on_gate_required: false
+
+knowledge_base:
+  backend: "markdown"
+  root: "tmp/rc_kb"
+
+openclaw_bridge:
+  use_cron: false
+  use_message: false
+  use_memory: false
+  use_sessions_spawn: false
+  use_web_fetch: false
+  use_browser: false
+
+llm:
+  provider: "acp"
+  primary_model: "gemini-4-neon-high"
+  acp:
+    agent: "agy"
+    transport: "stdio"
+    model: "gemini-4-neon-high"
+    cwd: "tmp/rc_acp_cwd"
+    session_name: "autoresearch-robomme"
+    timeout_sec: 900
+    max_turns: 1
+
+literature_search:
+  sources:
+    - "openalex"
+    - "arxiv"
+  max_results_per_query: 25
+  inter_query_delay_sec: 1.5
+  openalex_email: "research@ai-ideas.local"
+
+security:
+  hitl_required_stages: []
+  allow_publish_without_approval: false
+  redact_sensitive_logs: true
+
+experiment:
+  mode: "ssh_remote"
+  time_budget_sec: 360
+  max_iterations: 4
+  metric_key: "proxy_score"
+  metric_direction: "maximize"
+  opencode:
+    enabled: false
+    auto: false
+  figure_agent:
+    enabled: false
+    nano_banana_enabled: false
+  repair:
+    enabled: true
+    max_cycles: 2
+    min_conditions: 3
+    use_opencode: false
+    timeout_sec_per_cycle: 420
+  ssh_remote:
+    host: "ssh3"
+    user: "qinning"
+    port: 22
+    gpu_ids: [0]
+    remote_workdir: "/mnt/bigdata/qinning/autoresearch/rc_runs"
+    remote_python: "/home/qinning/envs/robomme-official/bin/python"
+    use_docker: false
+    timeout_sec: 480
+    scp_timeout_sec: 120
+    setup_timeout_sec: 60
+    isolate_network: false
+    override_home: false
+    env_vars:
+      HF_ENDPOINT: "https://hf-mirror.com"
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+      TMPDIR: "/mnt/bigdata/qinning/autoresearch/tmp"
+      HF_HOME: "/mnt/bigdata/qinning/autoresearch/cache/hf"
+      XDG_CACHE_HOME: "/mnt/bigdata/qinning/autoresearch/cache/xdg"
+
+prompts:
+  custom_file: ""
+  extra_prompts:
+    experiment_design: >-
+      Target the read-only RoboMME VLA evaluation harness on ssh3 at
+      /mnt/bigdata/qinning/autoresearch/harnesses/robomme/prepare_eval.py.
+      Compare baseline_no_memory, baseline_uniform_memory, and proposed_memory
+      across seeds [7, 42] on VideoUnmask, ButtonUnmaskSwap, PickXtimes, and PatternLock.
+    code_generation: >-
+      Write `editable_memory_module.py` defining `class CandidateMemoryPolicy(nn.Module)`
+      with strictly causal `forward(self, pooled_vis, states, demo_mask) -> Tensor(B, T, 20, 8)`
+      (<= 4M parameters; always pass `device=pooled_vis.device` when creating any tensor
+      including index tensors inside `forward`, register fixed tensors in `__init__` via
+      `self.register_buffer`, and avoid `.item()` / `if demo_mask.any():` / `torch.nonzero`
+      in favor of branchless `torch.where` so zero-VRAM `meta`-device verification passes),
+      and write `main.py` WITHOUT `subprocess`: insert
+      `/mnt/bigdata/qinning/autoresearch/harnesses/robomme` into `sys.path`, import
+      `prepare_eval`, and call `prepare_eval.main(["--mode", "feature-proxy",
+      "--candidate", str(pathlib.Path(__file__).resolve().parent / "editable_memory_module.py"),
+      "--output-dir", "/mnt/bigdata/qinning/autoresearch/runs/rc_eval",
+      "--min-free-vram-mb", "8000"])` inside a
+      `run_benchmark()` function. Never modify `prepare_eval.py`.

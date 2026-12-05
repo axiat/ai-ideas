@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export structured VLA experiment briefs from Co-Scientist or ai-ideas compact memory."""
+"""Export structured experiment briefs from Co-Scientist or compact bounded memory."""
 
 from __future__ import annotations
 
@@ -9,10 +9,20 @@ import pathlib
 import sqlite3
 from typing import Any
 
-from autoresearch_vla.memory_index import DEFAULT_COMPACT_DB, open_db, search_memory
+from autoresearch.harnesses import HarnessPlugin, load_harness, normalize_backend
+from autoresearch.memory_index import DEFAULT_COMPACT_DB, open_db, search_memory
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DEFAULT_COSCI_DB = ROOT / "tmp" / "coscientist_vla_data" / "co_scientist.db"
+DEFAULT_COSCI_DB = ROOT / "tmp" / "coscientist_data" / "co_scientist.db"
+LEGACY_COSCI_DB = ROOT / "tmp" / "coscientist_vla_data" / "co_scientist.db"
+
+
+def resolve_default_cosci_db() -> pathlib.Path:
+    if DEFAULT_COSCI_DB.is_file():
+        return DEFAULT_COSCI_DB
+    if LEGACY_COSCI_DB.is_file():
+        return LEGACY_COSCI_DB
+    return DEFAULT_COSCI_DB
 
 
 def _load_cosci_artifact_record(data_dir: pathlib.Path, artifact_path: str) -> dict[str, Any]:
@@ -33,18 +43,37 @@ def _load_cosci_artifact_record(data_dir: pathlib.Path, artifact_path: str) -> d
     return rec if isinstance(rec, dict) else {}
 
 
+def _brief_harness_fields(
+    harness: HarnessPlugin | str = "robomme",
+    backend: str = "ssh3",
+) -> dict[str, Any]:
+    plugin = load_harness(harness)
+    norm_backend = normalize_backend(backend)
+    return {
+        "domain": plugin.name,
+        "theme": plugin.default_theme,
+        "target_harness": plugin.target_harness_label(norm_backend),
+        "editable_whitelist": [plugin.editable_filename],
+        "primary_metric": plugin.primary_metric,
+        "metric_direction": plugin.metric_direction,
+    }
+
+
 def export_from_coscientist(
-    cosci_db: pathlib.Path = DEFAULT_COSCI_DB,
+    cosci_db: pathlib.Path | None = None,
     *,
     session_id: str | None = None,
     limit: int = 5,
     only_untested: bool = False,
     compact_db: pathlib.Path = DEFAULT_COMPACT_DB,
+    harness: HarnessPlugin | str = "robomme",
+    backend: str = "ssh3",
 ) -> list[dict[str, Any]]:
-    cosci_db = pathlib.Path(cosci_db)
-    if not cosci_db.is_file():
+    eff_cosci_db = pathlib.Path(cosci_db) if cosci_db is not None else resolve_default_cosci_db()
+    if not eff_cosci_db.is_file():
         return []
 
+    h_fields = _brief_harness_fields(harness, backend)
     tested_hyp_ids: list[str] = []
     if only_untested and pathlib.Path(compact_db).is_file():
         mconn = open_db(compact_db)
@@ -61,7 +90,7 @@ def export_from_coscientist(
         finally:
             mconn.close()
 
-    conn = sqlite3.connect(f"file:{cosci_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{eff_cosci_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         params: list[Any] = []
@@ -87,7 +116,7 @@ def export_from_coscientist(
             """,
             [*params, max(1, int(limit))],
         ).fetchall()
-        data_dir = cosci_db.parent
+        data_dir = eff_cosci_db.parent
         out: list[dict[str, Any]] = []
         for r in rows:
             item_id = f"cosci:{r['id']}"
@@ -109,10 +138,7 @@ def export_from_coscientist(
                     "novelty_argument": novelty,
                     "elo": r["elo"],
                     "matches_played": r["matches_played"],
-                    "target_harness": "/mnt/bigdata/qinning/autoresearch/robomme_harness/prepare_eval.py",
-                    "editable_whitelist": ["editable_memory_module.py"],
-                    "primary_metric": "proxy_score",
-                    "metric_direction": "maximize",
+                    **h_fields,
                 }
             )
             if len(out) >= max(1, int(limit)):
@@ -123,14 +149,19 @@ def export_from_coscientist(
 
 
 def export_from_compact_memory(
-    query: str = "episodic spatial memory gating occluded manipulation VLA",
+    query: str | None = None,
     *,
     db_path: pathlib.Path = DEFAULT_COMPACT_DB,
     only_awr_ready: bool = True,
     limit: int = 5,
+    harness: HarnessPlugin | str = "robomme",
+    backend: str = "ssh3",
 ) -> list[dict[str, Any]]:
+    plugin = load_harness(harness)
+    h_fields = _brief_harness_fields(plugin, backend)
+    eff_query = (query or plugin.default_query).strip()
     hits = search_memory(
-        query,
+        eff_query,
         db_path=db_path,
         top_k=limit,
         only_awr_ready=only_awr_ready,
@@ -139,6 +170,9 @@ def export_from_compact_memory(
     briefs: list[dict[str, Any]] = []
     for h in hits:
         body = h.get("revised_markdown") or h.get("summary") or ""
+        item_fields = dict(h_fields)
+        if h.get("theme"):
+            item_fields["theme"] = h["theme"]
         briefs.append(
             {
                 "item_id": h["item_id"],
@@ -149,73 +183,108 @@ def export_from_compact_memory(
                 "prior_verdict": h["verdict"],
                 "prior_reason": h["reason"],
                 "empirical_runs": h.get("empirical_runs", []),
-                "target_harness": "/mnt/bigdata/qinning/autoresearch/robomme_harness/prepare_eval.py",
-                "editable_whitelist": ["editable_memory_module.py"],
-                "primary_metric": "proxy_score",
-                "metric_direction": "maximize",
+                **item_fields,
             }
         )
     return briefs
 
 
-def list_untested_awr_vla_candidates(
+def list_untested_awr_candidates(
     *,
     db_path: pathlib.Path = DEFAULT_COMPACT_DB,
     limit: int = 5,
+    harness: HarnessPlugin | str = "robomme",
+    backend: str = "ssh3",
+    theme_keywords: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
+    """List untested `awr_ready=1` candidates matching optional domain `theme_keywords`."""
+    if not pathlib.Path(db_path).is_file():
+        return []
+    plugin = load_harness(harness)
+    h_fields = _brief_harness_fields(plugin, backend)
+    keywords = (
+        plugin.awr_theme_keywords
+        if theme_keywords is None
+        else tuple(k for k in theme_keywords if k)
+    )
+
     conn = open_db(db_path)
     try:
+        params: list[Any] = []
+        kw_clause = ""
+        if keywords:
+            parts: list[str] = []
+            for kw in keywords:
+                pat = f"%{kw}%"
+                parts.append("m.theme LIKE ? OR m.revised_markdown LIKE ? OR m.summary LIKE ?")
+                params.extend([pat, pat, pat])
+            kw_clause = " AND (" + " OR ".join(parts) + ")"
+
         rows = conn.execute(
-            """
+            f"""
             SELECT m.*
             FROM memory_items m
             LEFT JOIN empirical_runs e ON e.item_id = m.item_id
             WHERE m.awr_ready = 1
               AND e.run_id IS NULL
-              AND (
-                  m.theme LIKE '%VLA%'
-                  OR m.theme LIKE '%World Models%'
-                  OR m.revised_markdown LIKE '%VLA%'
-                  OR m.revised_markdown LIKE '%memory%'
-              )
+              {kw_clause}
             ORDER BY m.row_number DESC
             LIMIT ?
             """,
-            (max(1, int(limit)),),
+            [*params, max(1, int(limit))],
         ).fetchall()
-        return [
-            {
-                "item_id": r["item_id"],
-                "source": "ai-ideas-awr",
-                "title": r["title"],
-                "statement": r["summary"],
-                "mechanism": (r["revised_markdown"] or r["summary"])[:2500],
-                "target_harness": "/mnt/bigdata/qinning/autoresearch/robomme_harness/prepare_eval.py",
-                "editable_whitelist": ["editable_memory_module.py"],
-                "primary_metric": "proxy_score",
-                "metric_direction": "maximize",
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item_fields = dict(h_fields)
+            if r["theme"]:
+                item_fields["theme"] = r["theme"]
+            out.append(
+                {
+                    "item_id": r["item_id"],
+                    "source": "ai-ideas-awr",
+                    "title": r["title"],
+                    "statement": r["summary"],
+                    "mechanism": (r["revised_markdown"] or r["summary"])[:2500],
+                    **item_fields,
+                }
+            )
+        return out
     finally:
         conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export VLA experiment briefs.")
+    parser = argparse.ArgumentParser(description="Export structured experiment briefs.")
+    parser.add_argument("--harness", type=str, default="robomme")
+    parser.add_argument("--backend", type=str, default="ssh3")
     parser.add_argument("--source", choices=("auto", "coscientist", "awr"), default="auto")
-    parser.add_argument("--query", type=str, default="episodic memory gating occluded manipulation VLA")
+    parser.add_argument("--query", type=str, default=None)
     parser.add_argument("--limit", type=int, default=3)
     parser.add_argument("--out", type=pathlib.Path, default=None)
     args = parser.parse_args(argv)
 
+    plugin = load_harness(args.harness)
     briefs: list[dict[str, Any]] = []
     if args.source in ("auto", "coscientist"):
-        briefs = export_from_coscientist(limit=args.limit, only_untested=True)
+        briefs = export_from_coscientist(
+            limit=args.limit,
+            only_untested=True,
+            harness=plugin,
+            backend=args.backend,
+        )
     if not briefs and args.source in ("auto", "awr"):
-        briefs = list_untested_awr_vla_candidates(limit=args.limit)
+        briefs = list_untested_awr_candidates(
+            limit=args.limit,
+            harness=plugin,
+            backend=args.backend,
+        )
         if not briefs:
-            briefs = export_from_compact_memory(args.query, limit=args.limit)
+            briefs = export_from_compact_memory(
+                args.query or plugin.default_query,
+                limit=args.limit,
+                harness=plugin,
+                backend=args.backend,
+            )
 
     payload = json.dumps(briefs, indent=2)
     if args.out is not None:

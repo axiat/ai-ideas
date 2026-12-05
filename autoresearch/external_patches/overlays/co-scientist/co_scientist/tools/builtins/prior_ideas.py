@@ -1,4 +1,4 @@
-"""Bounded top-K historical idea & empirical VLA run lookup without context pollution."""
+"""Bounded top-K historical idea & empirical run lookup without context pollution."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _query_compact_db(query: str, top_k: int, only_awr_ready: bool) -> dict[str,
 
     if str(_AI_IDEAS_ROOT) not in sys.path:
         sys.path.insert(0, str(_AI_IDEAS_ROOT))
-    from autoresearch_vla.memory_index import search_memory
+    from autoresearch.memory_index import search_memory
 
     hits = search_memory(
         query,
@@ -41,16 +41,17 @@ def _query_compact_db(query: str, top_k: int, only_awr_ready: bool) -> dict[str,
 class PriorIdeasSearchTool:
     name = "literature_prior_ideas"
     description = (
-        "Search the local bounded SQLite index of 2,670+ previously evaluated Embodied AI / VLA "
-        "ideas, review rejection causes, AwR revisions, and ssh3 RoboMME empirical benchmarks. "
-        "Use this to avoid repeating dead-end ideas and build on empirical findings."
+        "Search the local bounded SQLite index of previously evaluated research "
+        "ideas, review rejection causes, AwR revisions, and downstream empirical "
+        "benchmark runs. Use this to avoid repeating dead-end ideas and build on "
+        "empirical findings."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Mechanism, failure mode, or VLA memory concept to check against prior attempts.",
+                "description": "Mechanism, failure mode, or research concept to check against prior attempts.",
             },
             "top_k": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
             "only_awr_ready": {"type": "boolean", "default": False},

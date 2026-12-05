@@ -1,5 +1,5 @@
 project:
-  name: "robomme-vla-memory-autoresearch"
+  name: "robomme-memory-autoresearch-colab"
   mode: "full-auto"
 
 research:
@@ -46,7 +46,7 @@ llm:
     transport: "stdio"
     model: "gemini-4-neon-high"
     cwd: "tmp/rc_acp_cwd"
-    session_name: "robomme-vla"
+    session_name: "autoresearch-colab"
     timeout_sec: 900
     max_turns: 1
 
@@ -64,8 +64,8 @@ security:
   redact_sensitive_logs: true
 
 experiment:
-  mode: "ssh_remote"
-  time_budget_sec: 360
+  mode: "colab_cli"
+  time_budget_sec: 420
   max_iterations: 4
   metric_key: "proxy_score"
   metric_direction: "maximize"
@@ -80,46 +80,40 @@ experiment:
     max_cycles: 2
     min_conditions: 3
     use_opencode: false
-    timeout_sec_per_cycle: 420
-  ssh_remote:
-    host: "ssh3"
-    user: "qinning"
-    port: 22
-    gpu_ids: [0]
-    remote_workdir: "/mnt/bigdata/qinning/autoresearch/rc_runs"
-    remote_python: "/home/qinning/envs/robomme-official/bin/python"
-    use_docker: false
-    timeout_sec: 480
-    scp_timeout_sec: 120
-    setup_timeout_sec: 60
-    isolate_network: false
-    override_home: false
+    timeout_sec_per_cycle: 480
+  colab_cli:
+    colab_binary: "colab"
+    auth: "oauth2"
+    gpu: "A100"
+    gpu_fallbacks:
+      - "L4"
+      - "T4"
+    high_mem: true
+    reuse_session: true
+    keep_alive: false
+    auto_proxy: true
+    remote_workdir: "/content/autoresearch_runs"
+    timeout_sec: 900
+    idle_timeout_sec: 0.0
+    setup_script: >-
+      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] && [ -f /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz ]; then
+        mkdir -p /content/datasets/robomme-tttrm-all &&
+        tar -xzf /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz -C /content/datasets/robomme-tttrm-all;
+      fi
     env_vars:
-      HF_ENDPOINT: "https://hf-mirror.com"
       XLA_PYTHON_CLIENT_PREALLOCATE: "false"
-      TMPDIR: "/mnt/bigdata/qinning/autoresearch/tmp"
-      HF_HOME: "/mnt/bigdata/qinning/autoresearch/cache/hf"
-      XDG_CACHE_HOME: "/mnt/bigdata/qinning/autoresearch/cache/xdg"
 
 prompts:
   custom_file: ""
   extra_prompts:
     experiment_design: >-
-      Target the read-only RoboMME VLA evaluation harness on ssh3 at
-      /mnt/bigdata/qinning/autoresearch/robomme_harness/prepare_eval.py.
+      Target the bundled read-only RoboMME VLA evaluation harness (`_harness/prepare_eval.py`)
+      on a Google Colab AI Ultra GPU runtime (`A100` / `L4`).
       Compare baseline_no_memory, baseline_uniform_memory, and proposed_memory
       across seeds [7, 42] on VideoUnmask, ButtonUnmaskSwap, PickXtimes, and PatternLock.
     code_generation: >-
       Write `editable_memory_module.py` defining `class CandidateMemoryPolicy(nn.Module)`
       with strictly causal `forward(self, pooled_vis, states, demo_mask) -> Tensor(B, T, 20, 8)`
-      (<= 4M parameters; always pass `device=pooled_vis.device` when creating any tensor
-      including index tensors inside `forward`, register fixed tensors in `__init__` via
-      `self.register_buffer`, and avoid `.item()` / `if demo_mask.any():` / `torch.nonzero`
-      in favor of branchless `torch.where` so zero-VRAM `meta`-device verification passes),
-      and write `main.py` WITHOUT `subprocess`: insert
-      `/mnt/bigdata/qinning/autoresearch/robomme_harness` into `sys.path`, import
-      `prepare_eval`, and call `prepare_eval.main(["--mode", "feature-proxy",
-      "--candidate", str(pathlib.Path(__file__).resolve().parent / "editable_memory_module.py"),
-      "--output-dir", "/mnt/bigdata/qinning/autoresearch/runs/rc_eval",
-      "--min-free-vram-mb", "8000"])` inside a
-      `run_benchmark()` function. Never modify `prepare_eval.py`.
+      (<= 4M parameters; pass `device=pooled_vis.device` on all created tensors, register
+      fixed buffers via `self.register_buffer`, and use branchless `torch.where` so
+      zero-VRAM `meta`-device verification passes). Never modify `prepare_eval.py`.

@@ -4,12 +4,15 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "tests/test_agy_acp_and_ssh3.py": "6fca20ae11cc5d87d1754ccdbc7de9897d836aa07a3a24ee925baedd689a0d57"
+        "researchclaw/experiment/colab_cli_sandbox.py": "5d1af3cba68cb553079467f03f6779601c35d9dd0ffa13c356d90cc9f90a208f",
+        "tests/test_agy_acp_and_ssh3.py": "abd24c172a25afa2d03d0b4ae55983eb62417bc68de06989ecdbd5d5ed79f720"
       },
       "patch_file": "autoresearchclaw.patch",
-      "patch_sha256": "0683c6fc371e070397f8d0bae5e3d74f191c6dd1d197bd4932dfd3ed25e17f02",
+      "patch_sha256": "8060b38af1c17100db50223ca0fc7be9b1137f7c44947c85c8a1dbe1cfc17ef4",
       "patched_files": {
-        "researchclaw/config.py": "54fd8132a64f7e0434a9c097f21efa14e69a6a56cebe2602747666651d81423a",
+        "researchclaw/config.py": "25727ef0988b132712e3bc93e3d203f435aee0b5f52298dcba2b6bc233ad7d74",
+        "researchclaw/experiment/colab_sandbox.py": "6781cbdfc7c5f16e92d2e22b934ca86a1f01ef79f469f12fb55f9680df357ada",
+        "researchclaw/experiment/factory.py": "a806b62e018b50eb4c1ff52ab7ba0d9ffd9d8e744722e69158143005199cf95c",
         "researchclaw/experiment/ssh_sandbox.py": "1fd4151fd5b959f52d832088d2ac5a1e4d7da73c739dd774a50ce054911ec5ea",
         "researchclaw/llm/acp_client.py": "fa3bb73a52f38710f5b600d88ff407d6b7a4e369a8796d29badb5c5b4026dd08",
         "researchclaw/pipeline/runner.py": "36235fb113fad41d7757861d537fd6a080953720d0ae0714181aca96be58c852"
@@ -24,7 +27,7 @@
         "co_scientist/llm/cli_backend/agy.py": "e18a7f11dcc2f49dd6ed03a8e6a7966a2f5e475f15b7e97c9dbeb2850ef1cb96",
         "co_scientist/tests/unit/test_agy_backend.py": "c1fef8a65a29b375a38fa46f22c3f253f31380362f75ae3e361a884ad13ded14",
         "co_scientist/tools/builtins/openalex.py": "4fa73ba0a3eed06b7aa1bbaa6e498b7dc0e045254397d19333390460e8562e19",
-        "co_scientist/tools/builtins/prior_ideas.py": "2c1930613111683f43c8229859c548562668e791b1ae5ff41e8bc76ca228481c"
+        "co_scientist/tools/builtins/prior_ideas.py": "d354f66dac1e6ab5804681b1d4f51e66bb555c6a6912648bc477102e3bfe70b7"
       },
       "patch_file": "co-scientist.patch",
       "patch_sha256": "f3d422a0df41232ef36c40aa40578dcec4f942dd4f368515099cdeba4c03fbf6",
@@ -42,5 +45,5 @@
       "upstream_url": "https://github.com/Kaimen-Inc/Co-Scientist.git"
     }
   },
-  "schema_version": "autoresearch-vla-external-v1"
+  "schema_version": "autoresearch-external-v1"
 }

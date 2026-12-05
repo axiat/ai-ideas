@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Bounded SQLite FTS5 + dense cosine memory index for historical ideas and VLA experiments.
+"""Bounded SQLite FTS5 + dense cosine memory index for historical ideas and empirical runs.
 
 Replaces unbounded prompt injection and multi-gigabyte shadow provenance snapshots
-with a compact (<15 MiB) query-on-demand index over:
+with a compact (<20 MiB) query-on-demand index over:
 1. Historical ledger.tsv candidates (verdicts, failure categories, overlap reasons)
-2. Stranded AwR `Status: ready` revised proposals (`tmp/awr-side/awr/r*.md`)
-3. Downstream empirical experiment runs from `ssh3` (`robomme-policy` / AutoResearchClaw)
+2. AwR `Status: ready` revised proposals (`tmp/awr-side/awr/r*.md`)
+3. Downstream empirical experiment runs across pluggable domain harnesses and backends
+   (e.g., `ssh3`, Google Colab `colab_cli` / `colab_drive`, local sandboxes)
 """
 
 from __future__ import annotations
@@ -86,6 +87,10 @@ CREATE TABLE IF NOT EXISTS empirical_runs (
     source_framework TEXT NOT NULL,
     target_repo TEXT NOT NULL,
     eval_mode TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT '',
+    backend TEXT NOT NULL DEFAULT '',
+    primary_metric_key TEXT NOT NULL DEFAULT 'proxy_score',
+    primary_metric_value REAL,
     proxy_score REAL,
     memory_gain_pct REAL,
     val_action_mse REAL,
@@ -100,6 +105,13 @@ CREATE TABLE IF NOT EXISTS empirical_runs (
 
 CREATE INDEX IF NOT EXISTS idx_empirical_runs_item ON empirical_runs(item_id);
 """
+
+_EMPIRICAL_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("domain", "TEXT NOT NULL DEFAULT ''"),
+    ("backend", "TEXT NOT NULL DEFAULT ''"),
+    ("primary_metric_key", "TEXT NOT NULL DEFAULT 'proxy_score'"),
+    ("primary_metric_value", "REAL"),
+)
 
 
 def _utc_now() -> str:
@@ -146,12 +158,23 @@ def _cosine(vec_a: array.array, blob_b: bytes, norm_b: float) -> float:
     return float(sum(a * b for a, b in zip(vec_a, vec_b)))
 
 
+def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
+    existing = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(empirical_runs)")
+    }
+    for col_name, col_def in _EMPIRICAL_MIGRATION_COLUMNS:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE empirical_runs ADD COLUMN {col_name} {col_def}")
+
+
 def open_db(db_path: pathlib.Path = DEFAULT_COMPACT_DB) -> sqlite3.Connection:
     db_path = pathlib.Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
+    _ensure_empirical_columns(conn)
     return conn
 
 
@@ -167,12 +190,14 @@ def _parse_awr_ready_file(path: pathlib.Path) -> dict[str, Any] | None:
         return None
     row_number = int(stem[1:])
     orig_match = re.search(r"^Original Idea:\s*(.+)$", text, re.M)
+    theme_match = re.search(r"^Theme:\s*(.+)$", text, re.M)
     rev_match = re.search(r"^## Revised Idea\s*\n+(.+?)(?:\n## |\Z)", text, re.M | re.S)
     revised = rev_match.group(1).strip() if rev_match else text.strip()
     title = orig_match.group(1).strip() if orig_match else revised.splitlines()[0][:180]
     return {
         "key": stem,
         "row_number": row_number,
+        "theme": theme_match.group(1).strip() if theme_match else "",
         "title": title,
         "revised_markdown": revised[:12000],
     }
@@ -183,6 +208,7 @@ def build_compact_index(
     db_path: pathlib.Path = DEFAULT_COMPACT_DB,
     ledger_path: pathlib.Path = DEFAULT_LEDGER,
     awr_dir: pathlib.Path | None = DEFAULT_AWR_DIR,
+    default_awr_theme: str = "General",
 ) -> dict[str, Any]:
     """Ingest ledger.tsv and AwR Status: ready drafts into a compact index."""
     conn = open_db(db_path)
@@ -269,26 +295,27 @@ def build_compact_index(
         for row_number, awr_entry in sorted(awr_by_row.items()):
             item_id = f"awr:{awr_entry['key']}"
             title = awr_entry["title"][:180]
+            awr_theme = awr_entry.get("theme") or default_awr_theme
             revised_md = awr_entry["revised_markdown"]
             summary = revised_md.splitlines()[0][:400] if revised_md else title
-            vec_blob, norm = embed_text(f"{title}\n{revised_md[:2500]}")
+            vec_blob, norm = embed_text(f"{awr_theme}\n{title}\n{revised_md[:2500]}")
             conn.execute(
                 """
                 INSERT INTO memory_items (
                     item_id, source, row_number, date, theme, title, summary,
                     verdict, overlap, category, reason, awr_ready,
                     revised_markdown, vector, norm, updated_at
-                ) VALUES (?, 'awr-side', ?, '', 'VLA - Architecture', ?, ?, 'accept-w-rev', 'low', 'awr-ready', 'SA-possible in AwR revision', 1, ?, ?, ?, ?)
+                ) VALUES (?, 'awr-side', ?, '', ?, ?, ?, 'accept-w-rev', 'low', 'awr-ready', 'SA-possible in AwR revision', 1, ?, ?, ?, ?)
                 """,
-                (item_id, row_number, title, summary, revised_md, vec_blob, norm, now),
+                (item_id, row_number, awr_theme, title, summary, revised_md, vec_blob, norm, now),
             )
             conn.execute(
                 """
                 INSERT INTO memory_fts (
                     item_id, title, summary, theme, reason, revised_markdown
-                ) VALUES (?, ?, ?, 'VLA - Architecture', 'SA-possible in AwR revision', ?)
+                ) VALUES (?, ?, ?, ?, 'SA-possible in AwR revision', ?)
                 """,
-                (item_id, title, summary, revised_md[:4000]),
+                (item_id, title, summary, awr_theme, revised_md[:4000]),
             )
             orphan_awr_count += 1
 
@@ -391,10 +418,20 @@ def search_memory(
             f"SELECT * FROM empirical_runs WHERE item_id IN ({placeholders}) ORDER BY created_at DESC",
             chosen_ids,
         ):
+            pm_key = erow["primary_metric_key"] or "proxy_score"
+            pm_val = (
+                erow["primary_metric_value"]
+                if erow["primary_metric_value"] is not None
+                else erow["proxy_score"]
+            )
             emp_by_id.setdefault(erow["item_id"], []).append(
                 {
                     "run_id": erow["run_id"],
+                    "domain": erow["domain"] or "",
+                    "backend": erow["backend"] or "",
                     "eval_mode": erow["eval_mode"],
+                    "primary_metric_key": pm_key,
+                    "primary_metric_value": pm_val,
                     "proxy_score": erow["proxy_score"],
                     "memory_gain_pct": erow["memory_gain_pct"],
                     "val_action_mse": erow["val_action_mse"],
@@ -441,6 +478,11 @@ def record_empirical_outcome(
     target_repo: str,
     eval_mode: str,
     item_id: str | None = None,
+    theme: str = "General",
+    domain: str = "",
+    backend: str = "",
+    primary_metric_key: str = "proxy_score",
+    primary_metric_value: float | None = None,
     hypothesis_summary: str = "",
     revised_markdown: str = "",
     proxy_score: float | None = None,
@@ -457,23 +499,30 @@ def record_empirical_outcome(
     """Record empirical evaluation metrics and link them into bounded memory."""
     conn = open_db(db_path)
     now = _utc_now()
+    eff_primary_val = primary_metric_value if primary_metric_value is not None else proxy_score
+    eff_proxy_score = proxy_score if proxy_score is not None else primary_metric_value
+    eff_theme = (theme or "General").strip() or "General"
+    eff_metric_key = (primary_metric_key or "primary_metric").strip() or "primary_metric"
+
     try:
         effective_item_id = item_id or f"emp:{run_id}"
         existing_row = conn.execute(
             "SELECT item_id, source, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
             (effective_item_id,),
         ).fetchone()
+        gain_part = f" gain={memory_gain_pct}%" if memory_gain_pct is not None else ""
         emp_tag = (
-            f"mode={eval_mode} proxy_score={proxy_score} "
-            f"gain={memory_gain_pct}% decision={stage15_decision}"
+            f"mode={eval_mode} {eff_metric_key}={eff_primary_val}"
+            f"{gain_part} decision={stage15_decision}"
         )
+        default_reason = f"evaluated on {target_repo} ({eval_mode})"
         if existing_row is None:
             summary = (
                 f"{hypothesis_summary.strip() or hypothesis_title} | {emp_tag}"
             )[:600]
             body_md = revised_markdown[:12000]
             vec_blob, norm = embed_text(
-                f"{hypothesis_title}\n{summary}\n{failure_diagnosis}\n{body_md[:2000]}"
+                f"{eff_theme}\n{hypothesis_title}\n{summary}\n{failure_diagnosis}\n{body_md[:2000]}"
             )
             with conn:
                 conn.execute(
@@ -482,17 +531,18 @@ def record_empirical_outcome(
                         item_id, source, row_number, date, theme, title, summary,
                         verdict, overlap, category, reason, awr_ready,
                         revised_markdown, vector, norm, updated_at
-                    ) VALUES (?, ?, NULL, ?, 'VLA - Architecture', ?, ?, ?, 'low', ?, ?, 0, ?, ?, ?, ?)
+                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'low', ?, ?, 0, ?, ?, ?, ?)
                     """,
                     (
                         effective_item_id,
                         source_framework,
                         now[:10],
+                        eff_theme,
                         hypothesis_title[:180],
                         summary,
                         "empirical-pass" if stage15_decision.lower() == "proceed" else "empirical-tested",
                         stage15_decision.lower() or "empirical",
-                        failure_diagnosis[:400] or "evaluated on ssh3 robomme-policy",
+                        failure_diagnosis[:400] or default_reason,
                         body_md,
                         vec_blob,
                         norm,
@@ -504,13 +554,14 @@ def record_empirical_outcome(
                     """
                     INSERT INTO memory_fts (
                         item_id, title, summary, theme, reason, revised_markdown
-                    ) VALUES (?, ?, ?, 'VLA - Architecture', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         effective_item_id,
                         hypothesis_title[:180],
                         summary,
-                        failure_diagnosis[:400],
+                        eff_theme,
+                        failure_diagnosis[:400] or default_reason,
                         body_md[:4000],
                     ),
                 )
@@ -547,10 +598,11 @@ def record_empirical_outcome(
                 """
                 INSERT OR REPLACE INTO empirical_runs (
                     run_id, item_id, hypothesis_title, source_framework, target_repo,
-                    eval_mode, proxy_score, memory_gain_pct, val_action_mse,
+                    eval_mode, domain, backend, primary_metric_key, primary_metric_value,
+                    proxy_score, memory_gain_pct, val_action_mse,
                     infer_ms, peak_vram_mb, stage15_decision, failure_diagnosis,
                     artifact_dir, metrics_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -559,7 +611,11 @@ def record_empirical_outcome(
                     source_framework,
                     target_repo,
                     eval_mode,
-                    proxy_score,
+                    domain,
+                    backend,
+                    eff_metric_key,
+                    eff_primary_val,
+                    eff_proxy_score,
                     memory_gain_pct,
                     val_action_mse,
                     infer_ms,
@@ -584,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--db", type=pathlib.Path, default=DEFAULT_COMPACT_DB)
     p_build.add_argument("--ledger", type=pathlib.Path, default=DEFAULT_LEDGER)
     p_build.add_argument("--awr-dir", type=pathlib.Path, default=DEFAULT_AWR_DIR)
+    p_build.add_argument("--default-theme", type=str, default="General")
 
     p_search = sub.add_parser("search", help="Query top-K bounded historical items.")
     p_search.add_argument("query", type=str)
@@ -598,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
             db_path=args.db,
             ledger_path=args.ledger,
             awr_dir=args.awr_dir,
+            default_awr_theme=args.default_theme,
         )
         print(json.dumps(stats, indent=2))
         return 0

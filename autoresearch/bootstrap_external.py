@@ -2,7 +2,7 @@
 """Export, apply, and verify reproducible patches and overlays for `external/` repos.
 
 Because `external/` is gitignored in `ai-ideas`, customizations to `Kaimen-Inc/Co-Scientist`
-and `aiming-lab/AutoResearchClaw` are tracked under `autoresearch_vla/external_patches/`
+and `aiming-lab/AutoResearchClaw` are tracked under `autoresearch/external_patches/`
 as unified git patches against pinned upstream commits plus verbatim overlay files and
 SHA-256 integrity digests.
 """
@@ -18,7 +18,7 @@ import subprocess
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PATCH_ROOT = ROOT / "autoresearch_vla" / "external_patches"
+PATCH_ROOT = ROOT / "autoresearch" / "external_patches"
 MANIFEST_PATH = PATCH_ROOT / "manifest.json"
 
 EXTERNAL_SPECS: dict[str, dict[str, Any]] = {
@@ -132,7 +132,7 @@ def export_external_patches(
         }
 
     manifest = {
-        "schema_version": "autoresearch-vla-external-v1",
+        "schema_version": "autoresearch-external-v1",
         "repos": repos_manifest,
     }
     manifest_file = patch_root / "manifest.json"

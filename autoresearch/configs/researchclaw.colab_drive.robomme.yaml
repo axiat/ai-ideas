@@ -1,0 +1,94 @@
+project:
+  name: "robomme-memory-autoresearch-colab-drive"
+  mode: "full-auto"
+
+research:
+  topic: "Causal episodic and spatial memory mechanisms for RoboMME / GR00T VLA manipulation under partial observability, occlusion, and task interruption"
+  domains:
+    - "robotics"
+    - "embodied-ai"
+    - "machine-learning"
+  daily_paper_count: 10
+  quality_threshold: 4.0
+  graceful_degradation: true
+
+runtime:
+  timezone: "Asia/Shanghai"
+  max_parallel_tasks: 1
+  approval_timeout_hours: 12
+  retry_limit: 2
+  stop_after_stage: 15
+
+notifications:
+  channel: "console"
+  target: ""
+  on_stage_start: true
+  on_stage_fail: true
+  on_gate_required: false
+
+knowledge_base:
+  backend: "markdown"
+  root: "tmp/rc_kb"
+
+openclaw_bridge:
+  use_cron: false
+  use_message: false
+  use_memory: false
+  use_sessions_spawn: false
+  use_web_fetch: false
+  use_browser: false
+
+llm:
+  provider: "acp"
+  primary_model: "gemini-4-neon-high"
+  acp:
+    agent: "agy"
+    transport: "stdio"
+    model: "gemini-4-neon-high"
+    cwd: "tmp/rc_acp_cwd"
+    session_name: "autoresearch-colab-drive"
+    timeout_sec: 900
+    max_turns: 1
+
+literature_search:
+  sources:
+    - "openalex"
+    - "arxiv"
+  max_results_per_query: 25
+  inter_query_delay_sec: 1.5
+  openalex_email: "research@ai-ideas.local"
+
+security:
+  hitl_required_stages: []
+  allow_publish_without_approval: false
+  redact_sensitive_logs: true
+
+experiment:
+  mode: "colab_drive"
+  time_budget_sec: 600
+  max_iterations: 4
+  metric_key: "proxy_score"
+  metric_direction: "maximize"
+  opencode:
+    enabled: false
+    auto: false
+  figure_agent:
+    enabled: false
+    nano_banana_enabled: false
+  repair:
+    enabled: true
+    max_cycles: 2
+    min_conditions: 3
+    use_opencode: false
+    timeout_sec_per_cycle: 600
+  colab_drive:
+    drive_root: "tmp/colab_drive_queue"
+    poll_interval_sec: 10
+    timeout_sec: 1800
+    setup_script: >-
+      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] && [ -f /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz ]; then
+        mkdir -p /content/datasets/robomme-tttrm-all &&
+        tar -xzf /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz -C /content/datasets/robomme-tttrm-all;
+      fi
+    env_vars:
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
