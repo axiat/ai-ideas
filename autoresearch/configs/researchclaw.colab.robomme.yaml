@@ -86,6 +86,7 @@ experiment:
     auth: "oauth2"
     gpu: "A100"
     gpu_fallbacks:
+      - "A100"
       - "L4"
       - "T4"
     high_mem: true
@@ -95,17 +96,24 @@ experiment:
     remote_workdir: "/content/autoresearch_runs"
     timeout_sec: 900
     idle_timeout_sec: 0.0
+    bootstrap_upload_markers:
+      "/content/datasets/robomme-proxy.tar.gz": "/content/datasets/.robomme-proxy.staged"
     setup_script: >-
-      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ]; then
-        for _arc in /content/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz; do
-          if [ -f "$_arc" ]; then
+      _staged=/content/datasets/.robomme-proxy.staged;
+      for _arc in /content/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz; do
+        if [ -f "$_arc" ]; then
+          _sz=$(wc -c < "$_arc" | tr -d '[:space:]');
+          if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] || [ ! -f "$_staged" ] || [ "$(cat "$_staged" 2>/dev/null)" != "$_sz" ]; then
+            rm -rf /content/datasets/robomme-tttrm-all &&
             mkdir -p /content/datasets/robomme-tttrm-all &&
             tar -xzf "$_arc" -C /content/datasets/robomme-tttrm-all &&
-            break;
+            mkdir -p /content/datasets &&
+            printf '%s\n' "$_sz" > "$_staged";
           fi;
-        done;
-        rm -f /content/datasets/robomme-proxy.tar.gz;
-      fi
+          break;
+        fi;
+      done;
+      rm -f /content/datasets/robomme-proxy.tar.gz
     env_vars:
       XLA_PYTHON_CLIENT_PREALLOCATE: "false"
 

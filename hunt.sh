@@ -1690,7 +1690,8 @@ run_external_stage() {
       && PWD="$mirror" OLDPWD="$mirror" \
         GROK_REPO="$mirror" CLAUDE_REPO="$mirror" AGY_REPO="$mirror" \
         AGY_OUT_HINT="$agy_out_hint" \
-        AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-gemini-4-neon-high}}" \
+        AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-}}" \
+        AGY_EFFORT="${AGY_EFFORT:-${HUNT_REASONING_EFFORT:-}}" \
         "${argv[@]}" "$final_prompt"
   ) > "$stage_log" 2>&1; then
     rc=0

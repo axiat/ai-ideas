@@ -239,23 +239,40 @@ def sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _clean_node(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_clean_node(elem) for elem in node]
     if not isinstance(node, dict):
         return node
     out: dict[str, Any] = {}
     for k, v in node.items():
         if k in ("$schema", "default", "additionalProperties", "title"):
             continue
-        if k == "enum" and isinstance(v, list) and len(v) == 1 and isinstance(v[0], int) and not isinstance(v[0], bool):
+        if (
+            k == "enum"
+            and isinstance(v, list)
+            and len(v) == 1
+            and isinstance(v[0], int)
+            and not isinstance(v[0], bool)
+        ):
             out["minimum"] = v[0]
             out["maximum"] = v[0]
             continue
-        if k == "properties" and isinstance(v, dict):
-            out["properties"] = {pk: _clean_node(pv) for pk, pv in v.items()}
-        elif k == "items" and isinstance(v, dict):
+        if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
+            out[k] = {pk: _clean_node(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, (dict, list)):
             out["items"] = _clean_node(v)
+        elif k in ("anyOf", "oneOf", "allOf", "prefixItems") and isinstance(v, list):
+            out[k] = [_clean_node(elem) for elem in v]
+        elif k == "not" and isinstance(v, dict):
+            out["not"] = _clean_node(v)
         else:
             out[k] = v
-    if out.get("type") == "object" and not out.get("properties"):
+    if (
+        out.get("type") == "object"
+        and not out.get("properties")
+        and "$ref" not in out
+        and not any(comb in out for comb in ("anyOf", "oneOf", "allOf"))
+    ):
         out["properties"] = {"_note": {"type": "string"}}
     return out
 

@@ -877,7 +877,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "preflight":
         free_mb, total_mb, gpu_name = query_gpu_free_mb()
-        render_ok, render_std, render_msg = check_offscreen_render_variance()
+        skipped_low_vram = free_mb < args.min_free_vram_mb
+        if skipped_low_vram:
+            render_ok = False
+            render_std = 0.0
+            render_msg = (
+                f"skipped offscreen Vulkan probe: free_vram_mb={free_mb} "
+                f"< min_free_vram_mb={args.min_free_vram_mb}"
+            )
+        else:
+            render_ok, render_std, render_msg = check_offscreen_render_variance()
         status = {
             "seal_ok": seal_ok,
             "output_dir": str(out_dir),
@@ -888,11 +897,13 @@ def main(argv: list[str] | None = None) -> int:
             "dataset_exists": args.dataset_root.is_dir(),
             "checkpoint_exists": args.checkpoint_dir.is_dir(),
             "offscreen_render_ok": render_ok,
+            "offscreen_render_skipped_low_vram": skipped_low_vram,
             "offscreen_frame_std": round(render_std, 4),
             "offscreen_detail": render_msg,
         }
         print(json.dumps(status, indent=2))
-        return 0 if (seal_ok and status["dataset_exists"] and render_ok) else 1
+        render_gate_ok = render_ok or skipped_low_vram
+        return 0 if (seal_ok and status["dataset_exists"] and render_gate_ok) else 1
 
     if args.mode == "feature-proxy":
         run_feature_proxy(

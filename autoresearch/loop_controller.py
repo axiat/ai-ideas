@@ -36,12 +36,15 @@ try:
         discover_local_google_drives,
         ensure_rc_importable,
         main as colab_bridge_main,
+        normalize_colab_drive_queue_dir,
         write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
+        cosci_db_from_config,
         export_from_compact_memory,
         export_from_coscientist,
         list_untested_awr_candidates,
+        resolve_cosci_db_for_harness,
         resolve_default_cosci_db,
     )
     from autoresearch.harnesses import (
@@ -63,12 +66,15 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 autoresearch/l
         discover_local_google_drives,
         ensure_rc_importable,
         main as colab_bridge_main,
+        normalize_colab_drive_queue_dir,
         write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
+        cosci_db_from_config,
         export_from_compact_memory,
         export_from_coscientist,
         list_untested_awr_candidates,
+        resolve_cosci_db_for_harness,
         resolve_default_cosci_db,
     )
     from autoresearch.harnesses import (
@@ -88,6 +94,65 @@ COSCI_DIR = ROOT / "external" / "co-scientist"
 RC_DIR = ROOT / "external" / "autoresearchclaw"
 
 _CODEX_ISSUE_RE = re.compile(r"(?m)^\s*(?:[-*]\s*)?(CRITICAL_ISSUE|ISSUE)\b", re.I)
+_CANDIDATE_INVARIANT_TOKENS = (
+    "param_budget_violation",
+    "data_dependent_control_flow_violation",
+    "device_placement_violation",
+    "shape_violation",
+    "non_finite_output",
+    "causal_leakage_detected",
+    "streaming_prefix_mismatch",
+    "latency_budget_exceeded",
+    "non_finite_val_loss",
+    "must define class",
+)
+_INFRA_SANDBOX_TOKENS = (
+    "proxy dataset not found",
+    "missing dataset split dir",
+    "no episodes in ",
+    "vram_guard_blocked",
+    "render_guard_blocked",
+    "tamper_detected",
+    "storage guard blocked",
+    "failed to provision colab session",
+    "colab cli binary",
+    "colab bundle upload failed",
+    "colab bootstrap upload",
+    "colab package install failed",
+    "colab setup_script failed",
+    "colab execution exceeded outer timeout",
+    "colab session recovery exhausted retries",
+    "colab worker did not complete task",
+    "colab worker did not write result.json",
+    "failed to read result.json",
+    "drive root not found",
+    "colab_drive.drive_root is empty",
+    "no local google drive mount found",
+    "failed to create remote directory",
+    "failed to upload code to ",
+    "ssh connection",
+    "connection refused",
+    "connection timed out",
+    "permission denied (publickey",
+    "could not resolve hostname",
+    "no route to host",
+    "network is unreachable",
+)
+
+
+def _classify_sandbox_failure(sb_res: Any) -> str:
+    """Return `'candidate'` for model/code/invariant failures, or `'infra'` for environment/timeout errors."""
+    combined = f"{getattr(sb_res, 'stdout', '')}\n{getattr(sb_res, 'stderr', '')}".lower()
+    if any(tok in combined for tok in _CANDIDATE_INVARIANT_TOKENS):
+        return "candidate"
+    if bool(getattr(sb_res, "timed_out", False)):
+        return "infra"
+    if any(tok in combined for tok in _INFRA_SANDBOX_TOKENS):
+        return "infra"
+    rc = int(getattr(sb_res, "returncode", 0))
+    if rc in (-1, 97):
+        return "infra"
+    return "candidate"
 
 
 def _ensure_rc_importable() -> None:
@@ -154,20 +219,29 @@ def _load_and_customize_rc_config(
     norm_backend: str,
     *,
     colab_gpu: str | None = None,
+    colab_high_mem: bool | None = None,
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
+    colab_account_hint: str = "",
     eval_options: dict[str, Any] | None = None,
     ensure_drive_queue: bool = False,
+    project_root: pathlib.Path = ROOT,
 ) -> Any:
     _ensure_rc_importable()
     from researchclaw.config import RCConfig
+    from researchclaw.experiment.colab_cli_sandbox import validate_colab_session_name
 
-    (ROOT / "tmp" / "rc_kb").mkdir(parents=True, exist_ok=True)
+    (project_root / "tmp" / "rc_kb").mkdir(parents=True, exist_ok=True)
     cfg_path = plugin.researchclaw_config_path(norm_backend)
-    rc_cfg = RCConfig.load(cfg_path, project_root=ROOT, check_paths=False)
+    rc_cfg = RCConfig.load(cfg_path, project_root=project_root, check_paths=False)
     exp = rc_cfg.experiment
+    eff_opts = dict(eval_options or {})
+    if colab_account_hint:
+        eff_opts.setdefault("account_hint", colab_account_hint)
+    if colab_drive_root:
+        eff_opts.setdefault("drive_root", colab_drive_root)
 
     if norm_backend == "local":
         sb_cfg = dataclasses.replace(
@@ -180,7 +254,20 @@ def _load_and_customize_rc_config(
         updates: dict[str, Any] = {}
         if colab_gpu is not None:
             updates["gpu"] = colab_gpu
+            if colab_gpu.strip().upper() == "H100":
+                fbs = list(cc.gpu_fallbacks)
+                if "A100" not in {f.strip().upper() for f in fbs if f.strip()}:
+                    l4_idx = next(
+                        (i for i, f in enumerate(fbs) if f.strip().upper() == "L4"),
+                        0,
+                    )
+                    fbs.insert(l4_idx, "A100")
+                    updates["gpu_fallbacks"] = tuple(fbs)
+        if colab_high_mem is not None:
+            updates["high_mem"] = bool(colab_high_mem)
         if colab_session is not None:
+            if colab_session != "":
+                validate_colab_session_name(colab_session)
             updates["session_name"] = colab_session
         if colab_keep_alive is not None:
             updates["keep_alive"] = bool(colab_keep_alive)
@@ -198,35 +285,31 @@ def _load_and_customize_rc_config(
             or cd.drive_root
             or ""
         ).strip()
-        is_account_hint = (
-            bool(raw_root)
-            and raw_root.lower() != "auto"
-            and "@" in raw_root
-            and not os.path.isabs(raw_root)
-            and not pathlib.Path(raw_root).expanduser().exists()
+        qdir = normalize_colab_drive_queue_dir(
+            raw_root or "auto",
+            account_hint=colab_account_hint,
         )
-        if not raw_root or raw_root.lower() == "auto" or is_account_hint:
-            hint = raw_root if is_account_hint else ""
-            drives = discover_local_google_drives(account_hint=hint)
-            if drives:
-                qdir = drives[0] / "autoresearch" / "colab_queue"
-                if ensure_drive_queue:
-                    try:
-                        qdir.mkdir(parents=True, exist_ok=True)
-                        if not (qdir / "colab_worker.py").is_file():
-                            write_colab_drive_worker(qdir)
-                    except OSError:
-                        pass
-                eff_root = str(qdir) if (ensure_drive_queue or qdir.is_dir()) else str(drives[0])
-            else:
-                eff_root = ""
+        if qdir is not None:
+            if ensure_drive_queue:
+                try:
+                    qdir.mkdir(parents=True, exist_ok=True)
+                    if not (qdir / "colab_worker.py").is_file() or not (
+                        qdir / "colab_worker.ipynb"
+                    ).is_file():
+                        write_colab_drive_worker(
+                            qdir, account_hint=colab_account_hint
+                        )
+                except OSError:
+                    pass
+            eff_root = str(qdir)
+            eff_opts.setdefault("drive_root", eff_root)
         else:
-            eff_root = raw_root
+            eff_root = ""
         cd = dataclasses.replace(cd, drive_root=eff_root)
         exp = dataclasses.replace(exp, mode="colab_drive", colab_drive=cd)
         rc_cfg = dataclasses.replace(rc_cfg, experiment=exp)
 
-    return plugin.customize_rc_config(rc_cfg, norm_backend, eval_options or {})
+    return plugin.customize_rc_config(rc_cfg, norm_backend, eff_opts)
 
 
 def update_coscientist_hypothesis_outcome(
@@ -270,6 +353,15 @@ def update_coscientist_hypothesis_outcome(
 
         session_id = str(row["session_id"])
         old_state = str(row["state"])
+        if dec_upper == "ERROR":
+            return {
+                "updated": False,
+                "reason": "infrastructure_error",
+                "hypothesis_id": hyp_id,
+                "session_id": session_id,
+                "old_state": old_state,
+                "new_state": old_state,
+            }
         if dec_upper == "PROCEED":
             new_state = "pinned"
             fb_kind = "pin"
@@ -353,37 +445,57 @@ def _build_empirical_preferences_text(
     domain: str = "",
     max_runs: int = 8,
 ) -> str:
-    """Summarize recent empirical runs into a compact <=2KB preference note for Co-Scientist."""
+    """Summarize recent valid empirical runs into a compact <=2KB preference note for Co-Scientist."""
     db_path = pathlib.Path(db_path)
     if not db_path.is_file():
         return ""
+    limit_cap = max(1, int(max_runs))
+    fetch_cap = max(32, limit_cap * 6)
     conn = open_db(db_path)
     try:
         if domain:
-            rows = conn.execute(
+            raw_rows = conn.execute(
                 """
-                SELECT hypothesis_title, primary_metric_key, primary_metric_value,
-                       proxy_score, memory_gain_pct, stage15_decision, failure_diagnosis
+                SELECT run_id, item_id, hypothesis_title, primary_metric_key,
+                       primary_metric_value, proxy_score, memory_gain_pct,
+                       stage15_decision, failure_diagnosis
                 FROM empirical_runs
                 WHERE domain = ?
-                ORDER BY created_at DESC
+                  AND UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
+                  AND (primary_metric_value IS NOT NULL OR proxy_score IS NOT NULL)
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
-                (domain, max(1, int(max_runs))),
+                (domain, fetch_cap),
             ).fetchall()
         else:
-            rows = conn.execute(
+            raw_rows = conn.execute(
                 """
-                SELECT hypothesis_title, primary_metric_key, primary_metric_value,
-                       proxy_score, memory_gain_pct, stage15_decision, failure_diagnosis
+                SELECT run_id, item_id, hypothesis_title, primary_metric_key,
+                       primary_metric_value, proxy_score, memory_gain_pct,
+                       stage15_decision, failure_diagnosis
                 FROM empirical_runs
-                ORDER BY created_at DESC
+                WHERE UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
+                  AND (primary_metric_value IS NOT NULL OR proxy_score IS NOT NULL)
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
-                (max(1, int(max_runs)),),
+                (fetch_cap,),
             ).fetchall()
     finally:
         conn.close()
+
+    rows: list[sqlite3.Row] = []
+    seen_items: set[str] = set()
+    for r in raw_rows:
+        dedup_key = str(r["item_id"] or r["run_id"] or "")
+        if dedup_key in seen_items:
+            continue
+        seen_items.add(dedup_key)
+        rows.append(r)
+        if len(rows) >= limit_cap:
+            break
+
     if not rows:
         return ""
 
@@ -413,8 +525,10 @@ def run_doctor(
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
     colab_gpu: str | None = None,
+    colab_high_mem: bool | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
+    colab_account_hint: str = "",
 ) -> dict[str, Any]:
     plugin = load_harness(harness)
     norm_backend = normalize_backend(backend)
@@ -454,8 +568,10 @@ def run_doctor(
         plugin,
         norm_backend,
         colab_gpu=colab_gpu,
+        colab_high_mem=colab_high_mem,
         colab_proxy_url=colab_proxy_url,
         colab_drive_root=colab_drive_root,
+        colab_account_hint=colab_account_hint,
     )
     report["autoresearchclaw_config_ok"] = True
 
@@ -473,6 +589,8 @@ def run_doctor(
             proxy_url=rc_cfg.experiment.colab_cli.proxy_url,
             auto_proxy=rc_cfg.experiment.colab_cli.auto_proxy,
             public_api=rc_cfg.experiment.colab_cli.public_api,
+            account_hint=colab_account_hint,
+            drive_root=colab_drive_root or "",
         )
         report["backend_ok"] = bool(colab_rep["colab_cli_ready"])
         report["backend_detail"] = colab_rep["colab_cli_detail"]
@@ -485,7 +603,9 @@ def run_doctor(
         )
         report["backend_ok"] = backend_ok
         report["backend_detail"] = backend_msg
-        report["local_google_drives"] = [str(p) for p in discover_local_google_drives()]
+        report["local_google_drives"] = [
+            str(p) for p in discover_local_google_drives(account_hint=colab_account_hint)
+        ]
     else:
         local_py = rc_cfg.experiment.sandbox.python_path
         cp_loc = subprocess.run(
@@ -535,14 +655,7 @@ def _list_cosci_sessions(cosci_db: pathlib.Path) -> list[str]:
 
 
 def _cosci_db_for_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # pragma: no cover
-        import tomli as tomllib  # type: ignore[no-redef]
-    raw = tomllib.loads(cosci_cfg_path.read_text(encoding="utf-8"))
-    rel = str((raw.get("storage") or {}).get("data_dir") or "../../tmp/coscientist_data")
-    data_dir = (cosci_cfg_path.parent / rel).resolve()
-    return data_dir / "co_scientist.db"
+    return cosci_db_from_config(cosci_cfg_path)
 
 
 def run_ideate(
@@ -561,7 +674,11 @@ def run_ideate(
     plugin = load_harness(harness)
     cosci_cfg = plugin.coscientist_config_path()
     eff_goal = (goal or plugin.default_goal).strip()
-    eff_cosci_db = pathlib.Path(cosci_db) if cosci_db is not None else _cosci_db_for_config(cosci_cfg)
+    eff_cosci_db = (
+        pathlib.Path(cosci_db)
+        if cosci_db is not None
+        else resolve_cosci_db_for_harness(plugin)
+    )
     cosci_bin = COSCI_DIR / ".venv" / "bin" / "co-scientist"
     prior_sessions = set(_list_cosci_sessions(eff_cosci_db))
 
@@ -647,14 +764,17 @@ def evaluate_brief_with_autoresearchclaw(
     dataset_root: str = "",
     allow_synthetic_dataset: bool = False,
     colab_gpu: str | None = None,
+    colab_high_mem: bool | None = None,
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
+    colab_account_hint: str = "",
     model: str = "gemini-4-neon-high",
     verify_with_codex: bool = False,
     db_path: pathlib.Path = DEFAULT_COMPACT_DB,
     cosci_db: pathlib.Path | None = None,
+    output_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Synthesize candidate code via Mac `agy acp`, execute on `backend`, refine, and write back outcomes."""
     plugin = load_harness(harness)
@@ -671,26 +791,42 @@ def evaluate_brief_with_autoresearchclaw(
         "dataset_root": dataset_root,
         "allow_synthetic_dataset": allow_synthetic_dataset,
     }
+    if colab_account_hint:
+        eval_options["account_hint"] = colab_account_hint
+    if colab_drive_root:
+        eval_options["drive_root"] = colab_drive_root
     if min_free_vram_mb is not None:
         eval_options["min_free_vram_mb"] = min_free_vram_mb
 
-    rc_acp_cwd = ROOT / "tmp" / "rc_acp_cwd"
+    run_id = f"{plugin.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    local_work = (
+        pathlib.Path(output_dir).expanduser().resolve()
+        if output_dir is not None
+        else (ROOT / "tmp" / "autoresearch_runs" / run_id)
+    )
+    local_work.mkdir(parents=True, exist_ok=True)
+
+    rc_acp_cwd = (
+        local_work / "_rc_acp_cwd"
+        if output_dir is not None
+        else (ROOT / "tmp" / "rc_acp_cwd")
+    )
     rc_acp_cwd.mkdir(parents=True, exist_ok=True)
+    rc_proj_root = local_work if output_dir is not None else ROOT
     rc_cfg = _load_and_customize_rc_config(
         plugin,
         norm_backend,
         colab_gpu=colab_gpu,
+        colab_high_mem=colab_high_mem,
         colab_session=colab_session,
         colab_keep_alive=colab_keep_alive,
         colab_proxy_url=colab_proxy_url,
         colab_drive_root=colab_drive_root,
+        colab_account_hint=colab_account_hint,
         eval_options=eval_options,
         ensure_drive_queue=True,
+        project_root=rc_proj_root,
     )
-
-    run_id = f"{plugin.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    local_work = ROOT / "tmp" / "autoresearch_runs" / run_id
-    local_work.mkdir(parents=True, exist_ok=True)
 
     baseline_ref = plugin.baseline_candidate_path().read_text(encoding="utf-8")
     acp = ACPClient.from_rc_config(rc_cfg)
@@ -702,6 +838,8 @@ def evaluate_brief_with_autoresearchclaw(
     best_code: str = ""
     history_notes: list[str] = []
     codex_notes: list[str] = []
+    had_infra_error = False
+    last_failure_kind = ""
     sandbox: Any = None
 
     if norm_backend == "ssh3":
@@ -739,6 +877,8 @@ def evaluate_brief_with_autoresearchclaw(
                     file=sys.stderr,
                     flush=True,
                 )
+                had_infra_error = True
+                last_failure_kind = "infra"
                 history_notes.append(f"Iteration {iteration} LLM synthesis error: {exc}")
                 continue
 
@@ -750,6 +890,7 @@ def evaluate_brief_with_autoresearchclaw(
                     file=sys.stderr,
                     flush=True,
                 )
+                last_failure_kind = "candidate"
                 history_notes.append(f"Iteration {iteration} failed validation: {ast_msg}")
                 continue
 
@@ -774,6 +915,7 @@ def evaluate_brief_with_autoresearchclaw(
                         file=sys.stderr,
                         flush=True,
                     )
+                    last_failure_kind = "candidate"
                     continue
 
             iter_proj = local_work / f"iter_{iteration}"
@@ -814,6 +956,10 @@ def evaluate_brief_with_autoresearchclaw(
             )
 
             if sb_res.returncode != 0:
+                fkind = _classify_sandbox_failure(sb_res)
+                if fkind == "infra":
+                    had_infra_error = True
+                last_failure_kind = fkind
                 err_snip = (sb_res.stderr or sb_res.stdout)[-500:]
                 history_notes.append(
                     f"Iteration {iteration} execution failed on {norm_backend} (rc={sb_res.returncode}): {err_snip}"
@@ -823,6 +969,7 @@ def evaluate_brief_with_autoresearchclaw(
             iter_verdict = plugin.score_iteration(iteration, sb_res.metrics)
             history_notes.append(iter_verdict.history_note)
             if not iter_verdict.ok:
+                last_failure_kind = "candidate"
                 continue
 
             if best_score is None or plugin.is_better_score(iter_verdict.primary_score, best_score):
@@ -842,10 +989,14 @@ def evaluate_brief_with_autoresearchclaw(
     title_str = str(brief.get("title", f"Untitled {plugin.name} Hypothesis"))
     eff_theme = str(brief.get("theme") or plugin.default_theme)
     target_repo = plugin.target_repo_label(norm_backend)
-    eff_cosci_db = pathlib.Path(cosci_db) if cosci_db is not None else resolve_default_cosci_db()
+    eff_cosci_db = (
+        pathlib.Path(cosci_db)
+        if cosci_db is not None
+        else resolve_cosci_db_for_harness(plugin)
+    )
 
     if not best_metrics:
-        decision = "PIVOT"
+        decision = "ERROR" if (had_infra_error and last_failure_kind == "infra") else "PIVOT"
         diagnosis = "; ".join(history_notes[-2:]) or "No valid candidate completed evaluation"
         rec = record_empirical_outcome(
             run_id=run_id,
@@ -949,15 +1100,18 @@ def evaluate_brief_with_autoresearchclaw(
         "primary_metric_key": plugin.primary_metric,
         "primary_score": outcome.primary_score,
         **outcome.extra_summary,
-        "memory_gain_pct": outcome.gain_pct,
-        "val_action_mse": outcome.val_loss,
         "infer_ms": outcome.infer_ms,
         "peak_vram_mb": outcome.peak_vram_mb,
+        "metrics": best_metrics,
         "artifact_dir": str(local_work),
         "codex_audit": codex_notes,
         "memory_writeback": rec,
         "coscientist_writeback": cosci_wb,
     }
+    if outcome.gain_pct is not None and "memory_gain_pct" not in summary:
+        summary["gain_pct"] = outcome.gain_pct
+    if outcome.val_loss is not None and "val_action_mse" not in summary:
+        summary["val_loss"] = outcome.val_loss
     (local_work / "closed_loop_summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
@@ -990,10 +1144,12 @@ def run_cycle(
     dataset_root: str = "",
     allow_synthetic_dataset: bool = False,
     colab_gpu: str | None = None,
+    colab_high_mem: bool | None = None,
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
+    colab_account_hint: str = "",
     model: str = "gemini-4-neon-high",
     verify_with_codex: bool = False,
     stop_on_proceed: bool = False,
@@ -1012,7 +1168,7 @@ def run_cycle(
     eff_cosci_db = (
         pathlib.Path(cosci_db)
         if cosci_db is not None
-        else _cosci_db_for_config(plugin.coscientist_config_path())
+        else resolve_cosci_db_for_harness(plugin)
     )
 
     rounds = max(1, int(rounds))
@@ -1154,10 +1310,12 @@ def run_cycle(
                     dataset_root=dataset_root,
                     allow_synthetic_dataset=allow_synthetic_dataset,
                     colab_gpu=colab_gpu,
+                    colab_high_mem=colab_high_mem,
                     colab_session=eff_colab_session,
                     colab_keep_alive=eff_colab_keep,
                     colab_proxy_url=colab_proxy_url,
                     colab_drive_root=colab_drive_root,
+                    colab_account_hint=colab_account_hint,
                     model=model,
                     verify_with_codex=verify_with_codex,
                     db_path=db_path,
@@ -1262,6 +1420,12 @@ def _add_execution_args(p: argparse.ArgumentParser, *, default_iters: int) -> No
     p.add_argument("--dataset-root", type=str, default="")
     p.add_argument("--allow-synthetic-dataset", action="store_true")
     p.add_argument("--colab-gpu", type=str, default=None, help="Colab GPU (`H100`, `A100`, `L4`, `G4`, `T4`, or empty for CPU).")
+    p.add_argument(
+        "--colab-high-mem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Request or omit `--high-mem` machine shape on Colab CLI (defaults to config setting).",
+    )
     p.add_argument("--colab-session", type=str, default=None, help="Optional Colab session name to create or attach to.")
     p.add_argument(
         "--colab-keep-alive",
@@ -1271,6 +1435,7 @@ def _add_execution_args(p: argparse.ArgumentParser, *, default_iters: int) -> No
     )
     p.add_argument("--colab-proxy-url", type=str, default=None, help="Explicit HTTP/HTTPS proxy URL for Colab CLI.")
     p.add_argument("--colab-drive-root", type=str, default=None, help="Local Google Drive queue path, account email hint, or `auto` for `colab_drive`.")
+    p.add_argument("--colab-account-hint", type=str, default="", help="Google account email hint (e.g. `qinningx@usc.edu`) to disambiguate multiple Drive mounts.")
     p.add_argument("--model", type=str, default="gemini-4-neon-high")
     p.add_argument("--verify-with-codex", action="store_true")
 
@@ -1292,8 +1457,14 @@ def main(argv: list[str] | None = None) -> int:
     p_doc.add_argument("--harness", type=str, default="robomme")
     p_doc.add_argument("--backend", type=str, default="ssh3")
     p_doc.add_argument("--colab-gpu", type=str, default=None)
+    p_doc.add_argument(
+        "--colab-high-mem",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
     p_doc.add_argument("--colab-proxy-url", type=str, default=None)
     p_doc.add_argument("--colab-drive-root", type=str, default=None)
+    p_doc.add_argument("--colab-account-hint", type=str, default="")
 
     p_ideate = sub.add_parser("ideate", help="Run Co-Scientist tournament ideation via local Mac agy_cli.")
     p_ideate.add_argument("--harness", type=str, default="robomme")
@@ -1307,6 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
     p_eval.add_argument("--brief-json", type=pathlib.Path, default=None)
     p_eval.add_argument("--source", choices=("auto", "coscientist", "awr"), default="auto")
     p_eval.add_argument("--query", type=str, default=None)
+    p_eval.add_argument("--output-dir", type=pathlib.Path, default=None)
     _add_execution_args(p_eval, default_iters=1)
 
     p_cycle = sub.add_parser(
@@ -1333,8 +1505,10 @@ def main(argv: list[str] | None = None) -> int:
             harness=args.harness,
             backend=args.backend,
             colab_gpu=args.colab_gpu,
+            colab_high_mem=args.colab_high_mem,
             colab_proxy_url=args.colab_proxy_url,
             colab_drive_root=args.colab_drive_root,
+            colab_account_hint=args.colab_account_hint,
         )
         print(json.dumps(rep, indent=2))
         return 0 if rep["all_ok"] else 1
@@ -1353,6 +1527,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "evaluate":
         plugin = load_harness(args.harness)
+        eff_cosci_db = resolve_cosci_db_for_harness(plugin)
         if args.brief_json is not None:
             loaded = json.loads(args.brief_json.read_text(encoding="utf-8"))
             brief = loaded[0] if isinstance(loaded, list) else loaded
@@ -1360,6 +1535,7 @@ def main(argv: list[str] | None = None) -> int:
             cands: list[dict[str, Any]] = []
             if args.source in ("auto", "coscientist"):
                 cands = export_from_coscientist(
+                    cosci_db=eff_cosci_db,
                     limit=1,
                     only_untested=True,
                     harness=plugin,
@@ -1394,12 +1570,16 @@ def main(argv: list[str] | None = None) -> int:
             dataset_root=args.dataset_root,
             allow_synthetic_dataset=args.allow_synthetic_dataset,
             colab_gpu=args.colab_gpu,
+            colab_high_mem=args.colab_high_mem,
             colab_session=args.colab_session,
             colab_keep_alive=args.colab_keep_alive,
             colab_proxy_url=args.colab_proxy_url,
             colab_drive_root=args.colab_drive_root,
+            colab_account_hint=args.colab_account_hint,
             model=args.model,
             verify_with_codex=args.verify_with_codex,
+            cosci_db=eff_cosci_db,
+            output_dir=args.output_dir,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -1422,10 +1602,12 @@ def main(argv: list[str] | None = None) -> int:
             dataset_root=args.dataset_root,
             allow_synthetic_dataset=args.allow_synthetic_dataset,
             colab_gpu=args.colab_gpu,
+            colab_high_mem=args.colab_high_mem,
             colab_session=args.colab_session,
             colab_keep_alive=args.colab_keep_alive,
             colab_proxy_url=args.colab_proxy_url,
             colab_drive_root=args.colab_drive_root,
+            colab_account_hint=args.colab_account_hint,
             model=args.model,
             verify_with_codex=args.verify_with_codex,
             stop_on_proceed=args.stop_on_proceed,

@@ -86,9 +86,17 @@ experiment:
     poll_interval_sec: 10
     timeout_sec: 1800
     setup_script: >-
-      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] && [ -f /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz ]; then
-        mkdir -p /content/datasets/robomme-tttrm-all &&
-        tar -xzf /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz -C /content/datasets/robomme-tttrm-all;
+      _staged=/content/datasets/.robomme-proxy.staged;
+      _arc=/content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz;
+      if [ -f "$_arc" ]; then
+        _sz=$(wc -c < "$_arc" | tr -d '[:space:]');
+        if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] || [ ! -f "$_staged" ] || [ "$(cat "$_staged" 2>/dev/null)" != "$_sz" ]; then
+          rm -rf /content/datasets/robomme-tttrm-all &&
+          mkdir -p /content/datasets/robomme-tttrm-all &&
+          tar -xzf "$_arc" -C /content/datasets/robomme-tttrm-all &&
+          mkdir -p /content/datasets &&
+          printf '%s\n' "$_sz" > "$_staged";
+        fi;
       fi
     env_vars:
       XLA_PYTHON_CLIENT_PREALLOCATE: "false"

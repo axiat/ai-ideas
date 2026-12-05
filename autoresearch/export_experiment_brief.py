@@ -25,6 +25,31 @@ def resolve_default_cosci_db() -> pathlib.Path:
     return DEFAULT_COSCI_DB
 
 
+def cosci_db_from_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover
+        import tomli as tomllib  # type: ignore[no-redef]
+    raw = tomllib.loads(cosci_cfg_path.read_text(encoding="utf-8"))
+    rel = str((raw.get("storage") or {}).get("data_dir") or "../../tmp/coscientist_data")
+    data_dir = (cosci_cfg_path.parent / rel).resolve()
+    return data_dir / "co_scientist.db"
+
+
+def resolve_cosci_db_for_harness(harness: HarnessPlugin | str = "robomme") -> pathlib.Path:
+    """Resolve `co_scientist.db` consistently from `plugin.coscientist_config_path()`."""
+    plugin = load_harness(harness)
+    cfg_path = plugin.coscientist_config_path()
+    if cfg_path.is_file():
+        configured = cosci_db_from_config(cfg_path)
+        if configured.is_file():
+            return configured
+        if configured == DEFAULT_COSCI_DB.resolve() and LEGACY_COSCI_DB.is_file():
+            return LEGACY_COSCI_DB
+        return configured
+    return resolve_default_cosci_db()
+
+
 def _load_cosci_artifact_record(data_dir: pathlib.Path, artifact_path: str) -> dict[str, Any]:
     if not artifact_path:
         return {}
@@ -95,11 +120,15 @@ def export_from_coscientist(
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
 ) -> list[dict[str, Any]]:
-    eff_cosci_db = pathlib.Path(cosci_db) if cosci_db is not None else resolve_default_cosci_db()
+    plugin = load_harness(harness)
+    eff_cosci_db = (
+        pathlib.Path(cosci_db)
+        if cosci_db is not None
+        else resolve_cosci_db_for_harness(plugin)
+    )
     if not eff_cosci_db.is_file():
         return []
 
-    plugin = load_harness(harness)
     h_fields = _brief_harness_fields(plugin, backend)
     tested_hyp_ids: list[str] = []
     if only_untested and pathlib.Path(compact_db).is_file():
@@ -109,7 +138,14 @@ def export_from_coscientist(
                 {
                     str(r["item_id"]).removeprefix("cosci:")
                     for r in mconn.execute(
-                        "SELECT DISTINCT item_id FROM empirical_runs WHERE item_id LIKE 'cosci:%'"
+                        """
+                        SELECT DISTINCT item_id
+                        FROM empirical_runs
+                        WHERE item_id LIKE 'cosci:%'
+                          AND UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
+                          AND domain = ?
+                        """,
+                        (plugin.name,),
                     )
                     if r["item_id"]
                 }
@@ -275,14 +311,19 @@ def list_untested_awr_candidates(
             f"""
             SELECT m.*
             FROM memory_items m
-            LEFT JOIN empirical_runs e ON e.item_id = m.item_id
             WHERE m.awr_ready = 1
-              AND e.run_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM empirical_runs e
+                  WHERE e.item_id = m.item_id
+                    AND UPPER(COALESCE(e.stage15_decision, '')) != 'ERROR'
+                    AND e.domain = ?
+              )
               {kw_clause}
             ORDER BY m.row_number DESC
             LIMIT ?
             """,
-            [*params, max(1, int(limit))],
+            [plugin.name, *params, max(1, int(limit))],
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:

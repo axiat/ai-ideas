@@ -7,17 +7,26 @@ import dataclasses
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
+import tarfile
+import uuid
 from typing import Any
 
-from autoresearch.colab_bridge import discover_local_google_drives
+from autoresearch.colab_bridge import (
+    discover_local_google_drives,
+    ensure_rc_importable,
+    resolve_drive_dataset_dest,
+)
 from autoresearch.harnesses import normalize_backend
 from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
 
 HARNESS_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = HARNESS_DIR.parents[2]
 CONFIGS_DIR = ROOT / "autoresearch" / "configs"
+DEFAULT_LOCAL_EXTRACTED_DIR = ROOT / "tmp" / "datasets" / "robomme-tttrm-all"
+REMOTE_STAGED_MARKER = "/content/datasets/.robomme-proxy.staged"
 
 SSH3_HARNESS_DIR = "/mnt/bigdata/qinning/autoresearch/harnesses/robomme"
 SSH3_LEGACY_HARNESS_DIR = "/mnt/bigdata/qinning/autoresearch/robomme_harness"
@@ -26,6 +35,8 @@ SSH3_LEGACY_HARNESS_DIR = "/mnt/bigdata/qinning/autoresearch/robomme_harness"
 def discover_local_robomme_proxy_tar(
     *,
     home: pathlib.Path | None = None,
+    account_hint: str = "",
+    drive_root: str | pathlib.Path | None = None,
 ) -> pathlib.Path | None:
     """Locate a locally staged RoboMME proxy `.tar.gz` across env override, Google Drive, or `tmp/`."""
     env_tar = os.environ.get("ROBOMME_PROXY_TAR_GZ", "").strip()
@@ -33,17 +44,183 @@ def discover_local_robomme_proxy_tar(
         ep = pathlib.Path(env_tar).expanduser()
         if ep.is_file():
             return ep.resolve()
-    candidates = [
-        *(
-            drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
-            for drive in discover_local_google_drives(home=home)
-        ),
-        ROOT / "tmp" / "robomme-proxy.tar.gz",
-    ]
+
+    candidates: list[pathlib.Path] = []
+    raw_drive = str(drive_root or "").strip()
+    if raw_drive and raw_drive.lower() != "auto":
+        candidates.append(
+            resolve_drive_dataset_dest(
+                "robomme-proxy.tar.gz",
+                drive_root=drive_root,
+                account_hint=account_hint,
+                home=home,
+            )
+        )
+    candidates.extend(
+        drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
+        for drive in discover_local_google_drives(home=home, account_hint=account_hint)
+    )
+    candidates.append(ROOT / "tmp" / "robomme-proxy.tar.gz")
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     return None
+
+
+def ensure_local_robomme_proxy_unpacked(
+    *,
+    home: pathlib.Path | None = None,
+    account_hint: str = "",
+    drive_root: str | pathlib.Path | None = None,
+    target_dir: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Unpack locally staged `robomme-proxy.tar.gz` into `tmp/datasets/robomme-tttrm-all` when needed."""
+    dest_dir = (target_dir or DEFAULT_LOCAL_EXTRACTED_DIR).expanduser().resolve()
+    local_tar = discover_local_robomme_proxy_tar(
+        home=home,
+        account_hint=account_hint,
+        drive_root=drive_root,
+    )
+    if local_tar is None:
+        return dest_dir if (dest_dir / "PatternLock" / "train").is_dir() else None
+
+    fsize = local_tar.stat().st_size
+    marker = dest_dir / ".robomme-proxy.staged"
+    if (
+        (dest_dir / "PatternLock" / "train").is_dir()
+        and marker.is_file()
+        and marker.read_text(encoding="utf-8", errors="ignore").strip() == str(fsize)
+    ):
+        return dest_dir
+
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(local_tar, "r:gz") as tf:
+        for member in tf.getmembers():
+            member_target = (dest_dir / member.name).resolve()
+            member_target.relative_to(dest_dir)
+        try:
+            tf.extractall(dest_dir, filter="data")
+        except TypeError:  # pragma: no cover - Python < 3.12
+            tf.extractall(dest_dir)
+    marker.write_text(f"{fsize}\n", encoding="utf-8")
+    return dest_dir
+
+
+def export_robomme_proxy_slice(
+    *,
+    dest_tar_gz: pathlib.Path,
+    ssh_host: str = "ssh3",
+    remote_dataset_root: str = "/home/qinning/datasets/robomme-tttrm-all",
+    remote_tmp_dir: str = "/mnt/bigdata/qinning/autoresearch/tmp",
+    tasks: tuple[str, ...] = ("VideoUnmask", "ButtonUnmaskSwap", "PickXtimes", "PatternLock"),
+    train_eps: int = 24,
+    val_eps: int = 12,
+    feature_dtype: str = "float16",
+) -> dict[str, Any]:
+    """Export a compact pooled SigLIP feature-proxy tarball from `ssh3` (CPU-only, `/mnt/bigdata` staging)."""
+    if feature_dtype not in ("float16", "float32"):
+        raise ValueError(
+            f"Unsupported feature_dtype {feature_dtype!r}; expected 'float16' or 'float32'"
+        )
+    dest_tar_gz = pathlib.Path(dest_tar_gz).expanduser().resolve()
+    dest_tar_gz.parent.mkdir(parents=True, exist_ok=True)
+    tag = f"robomme_proxy_{uuid.uuid4().hex[:8]}"
+    remote_tar = f"{remote_tmp_dir.rstrip('/')}/{tag}.tar.gz"
+    remote_tar_q = shlex.quote(remote_tar)
+
+    exporter_py = (
+        "import io, json, pathlib, tarfile\n"
+        "import numpy as np\n"
+        f"ds_root = pathlib.Path({remote_dataset_root!r})\n"
+        f"out_tar = pathlib.Path({remote_tar!r})\n"
+        f"tasks = {list(tasks)!r}\n"
+        f"feat_dtype = {feature_dtype!r}\n"
+        f"limits = {{'train': {max(1, int(train_eps))}, 'val': {max(1, int(val_eps))}}}\n"
+        "out_tar.parent.mkdir(parents=True, exist_ok=True)\n"
+        "exported = 0\n"
+        "with tarfile.open(out_tar, 'w:gz', compresslevel=1) as tf:\n"
+        "    for task in tasks:\n"
+        "        for split, limit in limits.items():\n"
+        "            sdir = (ds_root / task / split).resolve()\n"
+        "            if not sdir.is_dir():\n"
+        "                raise FileNotFoundError(f'missing split dir: {sdir}')\n"
+        "            files = sorted(sdir.glob('episode_*.npz'))[:limit]\n"
+        "            if not files:\n"
+        "                raise FileNotFoundError(f'no episodes in {sdir}')\n"
+        "            for fp in files:\n"
+        "                with np.load(fp, allow_pickle=False) as d:\n"
+        "                    pooled = d['features'].astype('float32').mean(axis=1, keepdims=True).astype(feat_dtype)\n"
+        "                    buf = io.BytesIO()\n"
+        "                    np.savez(\n"
+        "                        buf,\n"
+        "                        features=pooled,\n"
+        "                        states=d['states'].astype('float32'),\n"
+        "                        actions=d['actions'].astype('float32'),\n"
+        "                        action_mask=d['action_mask'].astype('bool'),\n"
+        "                        demo_mask=d['demo_mask'].astype('bool'),\n"
+        "                        exec_start_idx=d['exec_start_idx'],\n"
+        "                    )\n"
+        "                raw = buf.getvalue()\n"
+        "                ti = tarfile.TarInfo(name=f'{task}/{split}/{fp.name}')\n"
+        "                ti.size = len(raw)\n"
+        "                tf.addfile(ti, io.BytesIO(raw))\n"
+        "                exported += 1\n"
+        "print(json.dumps({'episodes': exported, 'bytes': out_tar.stat().st_size, 'feature_dtype': feat_dtype}))\n"
+    )
+    cp_pack = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            ssh_host,
+            "~/envs/robomme-official/bin/python -c " + shlex.quote(exporter_py),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
+    if cp_pack.returncode != 0:
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -f -- {remote_tar_q}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        raise RuntimeError(
+            f"Remote proxy export on {ssh_host} failed: {(cp_pack.stderr or cp_pack.stdout)[-500:]}"
+        )
+    try:
+        cp_scp = subprocess.run(
+            ["scp", "-q", f"{ssh_host}:{remote_tar}", str(dest_tar_gz)],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+            check=False,
+        )
+        if cp_scp.returncode != 0:
+            raise RuntimeError(f"scp failed: {cp_scp.stderr.strip()}")
+    finally:
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -f -- {remote_tar_q}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    pack_meta = json.loads(cp_pack.stdout.strip().splitlines()[-1])
+    return {
+        "ok": True,
+        "dest_tar_gz": str(dest_tar_gz),
+        "size_mb": round(dest_tar_gz.stat().st_size / (1024 * 1024), 2),
+        "episodes_exported": pack_meta.get("episodes", 0),
+        "feature_dtype": pack_meta.get("feature_dtype", feature_dtype),
+        "tasks": list(tasks),
+    }
 
 
 def validate_robomme_candidate_ast(code: str) -> tuple[bool, str]:
@@ -160,10 +337,14 @@ def build_remote_entry_script(
         )
 
     # Portable self-contained bundle for Google Colab (`colab_cli` / `colab_drive`) and local runs
+    local_extracted = (
+        str(DEFAULT_LOCAL_EXTRACTED_DIR) if norm_backend == "local" else ""
+    )
     search_roots = [
         p
         for p in (
             dataset_root,
+            local_extracted,
             "/content/datasets/robomme-tttrm-all",
             "/content/drive/MyDrive/autoresearch/datasets/robomme-tttrm-all",
             "/content/drive/MyDrive/datasets/robomme-tttrm-all",
@@ -377,6 +558,16 @@ class RobommeHarnessPlugin(HarnessPlugin):
         )
         dataset_root = str(eval_options.get("dataset_root", "") or "")
         allow_synth = bool(eval_options.get("allow_synthetic_dataset", False))
+        account_hint = str(eval_options.get("account_hint", "") or "")
+        drive_root = eval_options.get("drive_root")
+
+        if norm_backend == "local" and not dataset_root:
+            unpacked = ensure_local_robomme_proxy_unpacked(
+                account_hint=account_hint,
+                drive_root=drive_root,
+            )
+            if unpacked is not None:
+                dataset_root = str(unpacked)
 
         if norm_backend != "ssh3":
             bundled_harness = iter_dir / "_harness"
@@ -469,6 +660,8 @@ class RobommeHarnessPlugin(HarnessPlugin):
                 "proposed_proxy_score": prop_score,
                 "uniform_baseline_proxy_score": unif_score,
                 "no_memory_baseline_proxy_score": nomem_score,
+                "memory_gain_pct": gain_pct,
+                "val_action_mse": float(mse_val) if mse_val is not None else None,
             },
         )
 
@@ -479,22 +672,60 @@ class RobommeHarnessPlugin(HarnessPlugin):
         eval_options: dict[str, Any],
     ) -> Any:
         norm_backend = normalize_backend(backend)
+        account_hint = str(eval_options.get("account_hint", "") or "")
+        drive_root = eval_options.get("drive_root")
         if norm_backend != "colab_cli":
             return rc_cfg
         if eval_options.get("dataset_root"):
             return rc_cfg
-        local_tar = discover_local_robomme_proxy_tar()
+        local_tar = discover_local_robomme_proxy_tar(
+            account_hint=account_hint,
+            drive_root=drive_root,
+        )
         if local_tar is None:
             return rc_cfg
         cc = rc_cfg.experiment.colab_cli
         existing = list(getattr(cc, "bootstrap_uploads", ()) or ())
+        markers = dict(getattr(cc, "bootstrap_upload_markers", ()) or ())
         remote_target = "/content/datasets/robomme-proxy.tar.gz"
-        if not any(dst == remote_target for _, dst in existing):
+        changed = False
+        if not any(entry[1] == remote_target for entry in existing if len(entry) >= 2):
             existing.append((f"?{local_tar}", remote_target))
-            cc = dataclasses.replace(cc, bootstrap_uploads=tuple(existing))
+            changed = True
+        if markers.get(remote_target) != REMOTE_STAGED_MARKER:
+            markers[remote_target] = REMOTE_STAGED_MARKER
+            changed = True
+        if changed:
+            cc = dataclasses.replace(
+                cc,
+                bootstrap_uploads=tuple(existing),
+                bootstrap_upload_markers=tuple(markers.items()),
+            )
             exp = dataclasses.replace(rc_cfg.experiment, colab_cli=cc)
             return dataclasses.replace(rc_cfg, experiment=exp)
         return rc_cfg
+
+    def export_dataset_slice(
+        self,
+        *,
+        dest_path: pathlib.Path | None = None,
+        drive_root: str | pathlib.Path | None = None,
+        account_hint: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        dest = resolve_drive_dataset_dest(
+            "robomme-proxy.tar.gz",
+            dest=dest_path,
+            drive_root=drive_root,
+            account_hint=account_hint,
+        )
+        return export_robomme_proxy_slice(
+            dest_tar_gz=dest,
+            ssh_host=str(kwargs.get("ssh_host") or "ssh3"),
+            train_eps=int(kwargs.get("train_eps", 24)),
+            val_eps=int(kwargs.get("val_eps", 12)),
+            feature_dtype=str(kwargs.get("feature_dtype") or "float16"),
+        )
 
     def doctor_check(self, backend: str, rc_cfg: Any) -> dict[str, Any]:
         from autoresearch.harnesses.robomme import prepare_eval
@@ -502,29 +733,51 @@ class RobommeHarnessPlugin(HarnessPlugin):
         seal_ok, seal_msg = prepare_eval.verify_seal()
         norm_backend = normalize_backend(backend)
         if norm_backend != "ssh3":
-            local_tar = discover_local_robomme_proxy_tar()
+            cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
+            drive_root = getattr(cd_cfg, "drive_root", None) if norm_backend == "colab_drive" else None
+            local_tar = discover_local_robomme_proxy_tar(drive_root=drive_root)
+            unpacked_ok = (DEFAULT_LOCAL_EXTRACTED_DIR / "PatternLock" / "train").is_dir()
             return {
                 "harness_ok": seal_ok,
                 "local_seal_ok": seal_ok,
                 "local_seal_detail": seal_msg,
                 "bundled_mode": True,
-                "local_proxy_dataset_staged": local_tar is not None,
+                "local_proxy_dataset_staged": local_tar is not None or unpacked_ok,
                 "local_proxy_dataset_tar": str(local_tar) if local_tar is not None else "",
+                "local_proxy_dataset_unpacked": unpacked_ok,
                 "dataset_stage_hint": (
                     ""
-                    if local_tar is not None
+                    if (local_tar is not None or unpacked_ok)
                     else "Run `python3 -m autoresearch.loop_controller colab export-robomme-proxy` once before real Colab runs."
                 ),
             }
 
+        ssh_cfg = getattr(getattr(rc_cfg, "experiment", None), "ssh_remote", None)
+        if ssh_cfg is not None and getattr(ssh_cfg, "host", ""):
+            ensure_rc_importable()
+            from researchclaw.experiment.ssh_sandbox import _build_ssh_base
+
+            ssh_cmd = _build_ssh_base(ssh_cfg)
+            raw_py = (
+                getattr(ssh_cfg, "remote_python", "")
+                or "/home/qinning/envs/robomme-official/bin/python"
+            ).strip()
+        else:
+            ssh_cmd = ["ssh", "-o", "BatchMode=yes", "ssh3"]
+            raw_py = "/home/qinning/envs/robomme-official/bin/python"
+
+        py_expr = (
+            f"$HOME/{shlex.quote(raw_py[2:])}"
+            if raw_py.startswith("~/")
+            else shlex.quote(raw_py)
+        )
+        remote_cmd = (
+            f"{py_expr} {shlex.quote(f'{SSH3_HARNESS_DIR}/prepare_eval.py')} "
+            "--mode preflight "
+            f"--output-dir {shlex.quote('/mnt/bigdata/qinning/autoresearch/runs/doctor_preflight')}"
+        )
         cp_rem = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "ssh3",
-                f"~/envs/robomme-official/bin/python {SSH3_HARNESS_DIR}/prepare_eval.py --mode preflight --output-dir /mnt/bigdata/qinning/autoresearch/runs/doctor_preflight",
-            ],
+            [*ssh_cmd, remote_cmd],
             capture_output=True,
             text=True,
             timeout=90,

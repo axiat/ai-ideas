@@ -98,7 +98,7 @@ index 54435ca..370145b 100644
  
      async def _run_with_retry(
 diff --git a/co_scientist/llm/provider.py b/co_scientist/llm/provider.py
-index cd20f8f..a6e7d6b 100644
+index cd20f8f..9bf7219 100644
 --- a/co_scientist/llm/provider.py
 +++ b/co_scientist/llm/provider.py
 @@ -69,7 +69,7 @@ class LLMProvider(Protocol):
@@ -160,22 +160,43 @@ index cd20f8f..a6e7d6b 100644
  }
  
  
-@@ -550,6 +572,15 @@ def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
+@@ -550,8 +572,26 @@ def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
      return signed_in, status_text or "no auth status reported"
  
  
 +def _agy_login(subprocess_mod, path: str) -> tuple[bool, str]:
 +    """Check whether `agy models` succeeds under scrubbed subscription auth."""
-+    code, text = _probe(subprocess_mod, [path, "models"])
++    code, text = _probe(subprocess_mod, [path, "models"], timeout_sec=35)
 +    if code == 0 and text:
-+        first = text.splitlines()[0].split()[0] if text.splitlines() else ""
++        lines = [
++            ln
++            for ln in text.splitlines()
++            if ln.strip() and not ln.strip().lower().startswith("fetching ")
++        ]
++        first = lines[0].split()[0] if lines else text.splitlines()[0].split()[0]
 +        return True, f"agy subscription catalog ready (e.g. {first})"
 +    return False, text or "agy models failed — run `agy acp --login` on local Mac."
 +
 +
  def _probe(
-     subprocess_mod, argv: list[str], *, cwd: str | None = None
+-    subprocess_mod, argv: list[str], *, cwd: str | None = None
++    subprocess_mod,
++    argv: list[str],
++    *,
++    cwd: str | None = None,
++    timeout_sec: int = 20,
  ) -> tuple[int | None, str]:
+     """Run a status command: (exit code, output), or (None, "") if it cannot run.
+ 
+@@ -566,7 +606,7 @@ def _probe(
+     try:
+         out = subprocess_mod.run(
+             argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+-            timeout=20, check=False, env=sanitized_env(), cwd=cwd, stdin=subprocess_mod.DEVNULL,
++            timeout=timeout_sec, check=False, env=sanitized_env(), cwd=cwd, stdin=subprocess_mod.DEVNULL,
+         )
+     except (OSError, ValueError, subprocess_mod.SubprocessError):
+         return None, ""
 diff --git a/co_scientist/llm/routing.py b/co_scientist/llm/routing.py
 index 79ecf64..ec28c62 100644
 --- a/co_scientist/llm/routing.py

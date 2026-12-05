@@ -100,18 +100,60 @@ def test_agy_routing_preserves_thinking_budget_and_schema_sanitizer() -> None:
 
     cleaned = sanitize_gemini_schema(
         {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "TopSchema",
             "type": "object",
             "additionalProperties": False,
+            "$defs": {
+                "NestedItem": {
+                    "title": "NestedItem",
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "version": {"type": "integer", "enum": [1], "default": 1},
+                    },
+                }
+            },
             "properties": {
                 "schema_version": {"type": "integer", "enum": [1], "default": 1},
+                "choice": {
+                    "anyOf": [
+                        {"$ref": "#/$defs/NestedItem"},
+                        {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "rank": {"type": "integer", "enum": [2], "default": 2}
+                            },
+                        },
+                    ]
+                },
             },
         }
     )
     assert "additionalProperties" not in cleaned
+    assert "title" not in cleaned
+    assert "$schema" not in cleaned
     assert cleaned["properties"]["schema_version"] == {
         "type": "integer",
         "minimum": 1,
         "maximum": 1,
+    }
+    nested_def = cleaned["$defs"]["NestedItem"]
+    assert "additionalProperties" not in nested_def
+    assert "title" not in nested_def
+    assert nested_def["properties"]["version"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1,
+    }
+    ref_branch, inline_branch = cleaned["properties"]["choice"]["anyOf"]
+    assert ref_branch == {"$ref": "#/$defs/NestedItem"}
+    assert "additionalProperties" not in inline_branch
+    assert inline_branch["properties"]["rank"] == {
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 2,
     }
 
 

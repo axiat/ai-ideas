@@ -193,6 +193,21 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
             WHERE primary_metric_value IS NULL AND proxy_score IS NOT NULL
             """
         )
+        conn.execute(
+            """
+            UPDATE empirical_runs
+            SET stage15_decision = 'ERROR'
+            WHERE primary_metric_value IS NULL
+              AND proxy_score IS NULL
+              AND stage15_decision = 'PIVOT'
+              AND (
+                  failure_diagnosis LIKE '%execution failed (rc=-1)%'
+                  OR failure_diagnosis LIKE '%timed out%'
+                  OR failure_diagnosis LIKE '%proxy dataset not found%'
+                  OR failure_diagnosis LIKE '%LLM synthesis error%'
+              )
+            """
+        )
 
 
 def open_db(db_path: pathlib.Path = DEFAULT_COMPACT_DB) -> sqlite3.Connection:
@@ -254,11 +269,15 @@ def build_compact_index(
 
     with conn:
         conn.execute(
-            "DELETE FROM memory_fts WHERE item_id IN ("
+            "DELETE FROM memory_fts WHERE item_id LIKE 'ledger:%' OR item_id LIKE 'awr:%' "
+            "OR item_id IN ("
             "SELECT item_id FROM memory_items WHERE source IN ('hunt', 'weekly', 'awr-side')"
             ")"
         )
-        conn.execute("DELETE FROM memory_items WHERE source IN ('hunt', 'weekly', 'awr-side')")
+        conn.execute(
+            "DELETE FROM memory_items WHERE item_id LIKE 'ledger:%' OR item_id LIKE 'awr:%' "
+            "OR source IN ('hunt', 'weekly', 'awr-side')"
+        )
 
         if pathlib.Path(ledger_path).is_file():
             with pathlib.Path(ledger_path).open("r", encoding="utf-8", newline="") as fh:
@@ -533,6 +552,8 @@ def record_empirical_outcome(
 
     try:
         effective_item_id = item_id or f"emp:{run_id}"
+        dec_upper = (stage15_decision or "").strip().upper()
+        is_infra_error = dec_upper == "ERROR"
         existing_row = conn.execute(
             "SELECT item_id, source, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
             (effective_item_id,),
@@ -543,82 +564,87 @@ def record_empirical_outcome(
             f"{gain_part} decision={stage15_decision}"
         )
         default_reason = f"evaluated on {target_repo} ({eval_mode})"
-        if existing_row is None:
-            summary = (
-                f"{hypothesis_summary.strip() or hypothesis_title} | {emp_tag}"
-            )[:600]
-            body_md = revised_markdown[:12000]
-            vec_blob, norm = embed_text(
-                f"{eff_theme}\n{hypothesis_title}\n{summary}\n{failure_diagnosis}\n{body_md[:2000]}"
-            )
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO memory_items (
-                        item_id, source, row_number, date, theme, title, summary,
-                        verdict, overlap, category, reason, awr_ready,
-                        revised_markdown, vector, norm, updated_at
-                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'low', ?, ?, 0, ?, ?, ?, ?)
-                    """,
-                    (
-                        effective_item_id,
-                        source_framework,
-                        now[:10],
-                        eff_theme,
-                        hypothesis_title[:180],
-                        summary,
-                        "empirical-pass" if stage15_decision.lower() == "proceed" else "empirical-tested",
-                        stage15_decision.lower() or "empirical",
-                        failure_diagnosis[:400] or default_reason,
-                        body_md,
-                        vec_blob,
-                        norm,
-                        now,
-                    ),
+        if not is_infra_error:
+            if existing_row is None:
+                summary = (
+                    f"{hypothesis_summary.strip() or hypothesis_title} | {emp_tag}"
+                )[:600]
+                body_md = revised_markdown[:12000]
+                vec_blob, norm = embed_text(
+                    f"{eff_theme}\n{hypothesis_title}\n{summary}\n{failure_diagnosis}\n{body_md[:2000]}"
                 )
-                conn.execute("DELETE FROM memory_fts WHERE item_id = ?", (effective_item_id,))
-                conn.execute(
-                    """
-                    INSERT INTO memory_fts (
-                        item_id, title, summary, theme, reason, revised_markdown
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        effective_item_id,
-                        hypothesis_title[:180],
-                        summary,
-                        eff_theme,
-                        failure_diagnosis[:400] or default_reason,
-                        body_md[:4000],
-                    ),
-                )
-        else:
-            with conn:
-                if existing_row["source"] not in ("hunt", "weekly", "awr-side"):
-                    new_verdict = (
-                        "empirical-pass"
-                        if stage15_decision.lower() == "proceed"
-                        else "empirical-tested"
-                    )
+                with conn:
                     conn.execute(
                         """
-                        UPDATE memory_items
-                        SET verdict = ?, category = ?, reason = ?, updated_at = ?
-                        WHERE item_id = ?
+                        INSERT INTO memory_items (
+                            item_id, source, row_number, date, theme, title, summary,
+                            verdict, overlap, category, reason, awr_ready,
+                            revised_markdown, vector, norm, updated_at
+                        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'low', ?, ?, 0, ?, ?, ?, ?)
                         """,
                         (
-                            new_verdict,
-                            stage15_decision.lower() or "empirical",
-                            failure_diagnosis[:400] or existing_row["reason"],
-                            now,
                             effective_item_id,
+                            source_framework,
+                            now[:10],
+                            eff_theme,
+                            hypothesis_title[:180],
+                            summary,
+                            "empirical-pass" if dec_upper == "PROCEED" else "empirical-tested",
+                            stage15_decision.lower() or "empirical",
+                            failure_diagnosis[:400] or default_reason,
+                            body_md,
+                            vec_blob,
+                            norm,
+                            now,
                         ),
                     )
-                else:
+                    conn.execute("DELETE FROM memory_fts WHERE item_id = ?", (effective_item_id,))
                     conn.execute(
-                        "UPDATE memory_items SET updated_at = ? WHERE item_id = ?",
-                        (now, effective_item_id),
+                        """
+                        INSERT INTO memory_fts (
+                            item_id, title, summary, theme, reason, revised_markdown
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            effective_item_id,
+                            hypothesis_title[:180],
+                            summary,
+                            eff_theme,
+                            failure_diagnosis[:400] or default_reason,
+                            body_md[:4000],
+                        ),
                     )
+            else:
+                is_curated_item = (
+                    effective_item_id.startswith(("ledger:", "awr:"))
+                    or existing_row["source"] in ("hunt", "weekly", "awr-side")
+                )
+                with conn:
+                    if not is_curated_item:
+                        new_verdict = (
+                            "empirical-pass"
+                            if dec_upper == "PROCEED"
+                            else "empirical-tested"
+                        )
+                        conn.execute(
+                            """
+                            UPDATE memory_items
+                            SET verdict = ?, category = ?, reason = ?, updated_at = ?
+                            WHERE item_id = ?
+                            """,
+                            (
+                                new_verdict,
+                                stage15_decision.lower() or "empirical",
+                                failure_diagnosis[:400] or existing_row["reason"],
+                                now,
+                                effective_item_id,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE memory_items SET updated_at = ? WHERE item_id = ?",
+                            (now, effective_item_id),
+                        )
 
         with conn:
             conn.execute(

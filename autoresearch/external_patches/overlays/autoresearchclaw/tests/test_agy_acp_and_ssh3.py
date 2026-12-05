@@ -596,3 +596,414 @@ sys.exit(2)
     calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
     assert not any("stop" in c for c in calls)
     assert sum(1 for c in calls if "_up_part_" in " ".join(c)) >= 8
+
+
+def test_acp_stdio_drains_large_stderr_without_deadlock_and_surfaces_stderr_tail(
+    tmp_path: Path,
+) -> None:
+    server_py = tmp_path / "noisy_agy_acp.py"
+    server_py.write_text(
+        """
+import json, sys
+
+# Emit >256 KiB on stderr during startup to exceed macOS 64 KiB pipe buffer
+for idx in range(2200):
+    sys.stderr.write(f"[agy-stderr-line-{idx:04d}] " + ("X" * 110) + "\\n")
+sys.stderr.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-noisy", "models": {"currentModelId": "gemini-4-neon-high"}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        txt = params["prompt"][0]["text"]
+        for k in range(1200):
+            sys.stderr.write(f"[prompt-stderr-{k:04d}] " + ("Y" * 110) + "\\n")
+        sys.stderr.flush()
+        if "CRASH_WITH_STDERR" in txt:
+            sys.stderr.write("FATAL_BACKEND_REASON: quota exhausted on neon\\n")
+            sys.stderr.flush()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "backend error"}}) + "\\n")
+            sys.stdout.flush()
+            continue
+        upd = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-noisy", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "DRAIN_OK"}}}}
+        sys.stdout.write(json.dumps(upd) + "\\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\\n")
+        sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "agy"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{server_py}" "$@"\n', encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+
+    client = ACPClient(
+        ACPConfig(
+            agent=str(wrapper),
+            cwd=str(tmp_path),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            timeout_sec=15,
+        )
+    )
+    try:
+        resp = client.chat([{"role": "user", "content": "test large stderr"}])
+        assert resp.content == "DRAIN_OK"
+        assert len(client._stdio_stderr_tail) == 50
+
+        with pytest.raises(RuntimeError, match="FATAL_BACKEND_REASON"):
+            client.chat([{"role": "user", "content": "CRASH_WITH_STDERR"}])
+    finally:
+        client.close()
+
+
+def test_colab_cli_session_name_validation_and_default_store_attach_without_keep_alive(
+    tmp_path: Path,
+) -> None:
+    from researchclaw.experiment.colab_cli_sandbox import validate_colab_session_name
+
+    for bad_name in ("foo/bar", "../escape", "colab", "COLAB", "?", ".", "..", "", "bad space", "x" * 65):
+        with pytest.raises(ValueError):
+            validate_colab_session_name(bad_name)
+    assert validate_colab_session_name("my-warm_1.v2") == "my-warm_1.v2"
+
+    vm_dir = tmp_path / "attached_vm" / "content"
+    vm_dir.mkdir(parents=True)
+    log_fp = tmp_path / "attach_calls.jsonl"
+    fake_py = tmp_path / "fake_colab_attach.py"
+    fake_py.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_dir)!r})
+LOG = pathlib.Path({str(log_fp)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+has_custom_cfg = "--config" in args
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sys.stdout.write("[colab] Auto-update check banner mentioning [my-warm] in prose\\n")
+if sub == "sessions":
+    if has_custom_cfg:
+        sys.stdout.write("[colab] No active sessions found on server.\\n")
+    else:
+        sys.stdout.write("[my-warm-other] ep-99 | Hardware: T4 | Shape: Standard | Variant: GPU\\n")
+        sys.stdout.write("[my-warm] ep-42 | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    sys.stderr.write("ERROR: should have attached instead of calling new\\n")
+    sys.exit(99)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    colab_bin = tmp_path / "colab_att"
+    colab_bin.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8"
+    )
+    colab_bin.chmod(0o755)
+
+    # Even with keep_alive=False and state_file="", session_name="my-warm" must probe default store and attach!
+    cfg = ColabCliConfig(
+        colab_binary=str(colab_bin),
+        session_name="my-warm",
+        keep_alive=False,
+        auto_proxy=False,
+    )
+    sb = ColabCliSandbox(cfg, tmp_path / "work_att")
+    proj = tmp_path / "proj_att"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.961')\n", encoding="utf-8")
+    try:
+        res = sb.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert res.returncode == 0, res.stderr
+        assert pytest.approx(res.metrics["proxy_score"], rel=1e-5) == 0.961
+        assert sb._owns_session is False
+        assert sb._state_file is None
+        assert sb._ephemeral_state_file is False
+    finally:
+        sb.close()
+
+    calls = [json.loads(ln) for ln in log_fp.read_text(encoding="utf-8").splitlines()]
+    assert not any("new" in c for c in calls)
+    assert not any("stop" in c for c in calls)
+
+
+def test_colab_cli_h100_high_mem_retry_a100_fallback_transient_upload_and_staged_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+
+    monkeypatch.setattr(ccs_mod, "_UPLOAD_RETRY_BACKOFF_SEC", (0.01, 0.02))
+
+    vm_dir = tmp_path / "h100_vm" / "content"
+    vm_dir.mkdir(parents=True)
+    log_fp = tmp_path / "h100_calls.jsonl"
+    state_fp = tmp_path / "h100_state.json"
+    upload_fail_counter = tmp_path / "up_fail_count.txt"
+    upload_fail_counter.write_text("0", encoding="utf-8")
+    expire_flag = tmp_path / "expire_owned.flag"
+
+    fake_py = tmp_path / "fake_colab_h100.py"
+    fake_py.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_dir)!r})
+LOG = pathlib.Path({str(log_fp)!r})
+UP_CNT = pathlib.Path({str(upload_fail_counter)!r})
+EXP_FP = pathlib.Path({str(expire_flag)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+
+if sub == "sessions":
+    # Include a pre-existing [?] orphan and, when timeout simulated, a newly leaked [?] orphan
+    sys.stdout.write("[?] ep-preexisting | Hardware: T4 | Shape: Standard | Variant: GPU\\n")
+    if (VM.parent / "leaked_orphan.flag").exists():
+        sys.stdout.write("[?] ep-leaked-timeout | Hardware: H100 | Shape: High-RAM | Variant: GPU\\n")
+    if (VM.parent / "shared_alive.flag").exists():
+        sys.stdout.write("[shared-s1] ep-shared | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+
+if sub == "usage":
+    sys.stdout.write("Current balance: 1842.75 compute units\\nUsage rate: 11.76/hr\\nActive assignments: 2\\n")
+    sys.exit(0)
+
+if sub == "new":
+    gpu = rest[rest.index("--gpu") + 1] if "--gpu" in rest else "CPU"
+    hm = "--high-mem" in rest
+    if gpu == "H100" and hm:
+        sys.stderr.write("[colab] Backend returned HTTP 503 while allocating H100; omit --high-mem.\\n")
+        sys.exit(1)
+    if gpu == "H100" and not hm:
+        (VM.parent / "leaked_orphan.flag").write_text("1", encoding="utf-8")
+        sys.stderr.write("[colab] Allocation request for H100 timed out (412 capacity unavailable).\\n")
+        sys.exit(1)
+    if gpu == "A100":
+        (VM.parent / "shared_alive.flag").write_text("1", encoding="utf-8")
+        sys.exit(0)
+    sys.exit(1)
+
+if sub == "stop":
+    if "ep-leaked-timeout" in rest:
+        (VM.parent / "leaked_orphan.flag").unlink(missing_ok=True)
+    sys.exit(0)
+
+if EXP_FP.exists() and sub == "upload":
+    EXP_FP.unlink()
+    sys.stderr.write("[colab] Session appears to be lost (404).\\n")
+    sys.exit(1)
+
+if sub == "upload":
+    n = int(UP_CNT.read_text(encoding="utf-8"))
+    if n == 0:
+        UP_CNT.write_text("1", encoding="utf-8")
+        sys.stderr.write("[colab] Upload failed: 502 Bad Gateway (connection reset by peer)\\n")
+        sys.exit(1)
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+
+if sub == "exec":
+    # Simulate transient failure on very first setup_script run to test [MEDIUM-1] partial-bootstrap retry
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8")
+    if "setup_marker_test" in code and not (VM.parent / "setup_failed_once.flag").exists():
+        (VM.parent / "setup_failed_once.flag").write_text("1", encoding="utf-8")
+        sys.stderr.write("transient setup_script failure\\n")
+        sys.exit(1)
+    patched = code.replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(patched, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    colab_bin = tmp_path / "colab_h100"
+    colab_bin.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8"
+    )
+    colab_bin.chmod(0o755)
+
+    proxy_tar = tmp_path / "robomme-proxy.tar.gz"
+    proxy_tar.write_bytes(b"STAGE-TARBALL-PAYLOAD-BYTES-12345")
+
+    cfg = ColabCliConfig(
+        colab_binary=str(colab_bin),
+        gpu="H100",
+        gpu_fallbacks=("L4", "T4"),
+        high_mem=True,
+        keep_alive=False,
+        state_file=str(state_fp),
+        auto_proxy=False,
+        bootstrap_uploads=((str(proxy_tar), "/content/datasets/robomme-proxy.tar.gz"),),
+        bootstrap_upload_markers=(
+            ("/content/datasets/robomme-proxy.tar.gz", "/content/datasets/.robomme-proxy.staged"),
+        ),
+        setup_script=(
+            "# setup_marker_test\n"
+            "if [ -f /content/datasets/robomme-proxy.tar.gz ]; then "
+            "wc -c < /content/datasets/robomme-proxy.tar.gz | tr -d '[:space:]' > /content/datasets/.robomme-proxy.staged && "
+            "rm -f /content/datasets/robomme-proxy.tar.gz; fi"
+        ),
+    )
+
+    usage = ColabCliSandbox.query_usage(cfg)
+    assert usage["ok"] is True
+    assert usage["current_balance"] == pytest.approx(1842.75)
+    assert usage["usage_rate_hourly"] == pytest.approx(11.76)
+    assert usage["active_assignments"] == 2
+
+    sb = ColabCliSandbox(cfg, tmp_path / "work_h100")
+    proj = tmp_path / "proj_h100"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.933')\n", encoding="utf-8")
+    try:
+        # Run 1 fails during first setup_script, leaving _active_session set with _session_setup_done=False
+        r_fail = sb.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_fail.returncode == -1
+        assert sb._session_setup_done is False
+
+        # Run 2 MUST re-run _run_session_bootstrap_once ([MEDIUM-1]) and succeed!
+        r_ok = sb.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_ok.returncode == 0, r_ok.stderr
+        assert pytest.approx(r_ok.metrics["proxy_score"], rel=1e-5) == 0.933
+        assert sb._session_setup_done is True
+
+        # Trigger genuine 404 session expiry on owned session (keep_alive=False):
+        # _invalidate_dead_session MUST run `colab stop -s <stale>` before re-provisioning ([HIGH-2])!
+        expire_flag.write_text("1", encoding="utf-8")
+        r_rec = sb.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_rec.returncode == 0, r_rec.stderr
+    finally:
+        sb.close()
+
+    # Second sandbox attaching to shared-s1 with `.robomme-proxy.staged` present MUST skip re-uploading proxy_tar ([HIGH-3])!
+    cfg_shared = ColabCliConfig(
+        colab_binary=str(colab_bin),
+        session_name="shared-s1",
+        keep_alive=True,
+        auto_proxy=False,
+        bootstrap_uploads=((str(proxy_tar), "/content/datasets/robomme-proxy.tar.gz"),),
+        bootstrap_upload_markers=(
+            ("/content/datasets/robomme-proxy.tar.gz", "/content/datasets/.robomme-proxy.staged"),
+        ),
+    )
+    sb2 = ColabCliSandbox(cfg_shared, tmp_path / "work_shared2")
+    try:
+        r_sh = sb2.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_sh.returncode == 0, r_sh.stderr
+    finally:
+        sb2.close()
+
+    calls = [json.loads(ln) for ln in log_fp.read_text(encoding="utf-8").splitlines()]
+    new_calls = [c for c in calls if "new" in c]
+    # Verify H100(--high-mem) -> H100(no --high-mem) -> A100(--high-mem) BEFORE L4!
+    assert "H100" in new_calls[0] and "--high-mem" in new_calls[0]
+    assert "H100" in new_calls[1] and "--high-mem" not in new_calls[1]
+    assert "A100" in new_calls[2]
+    # Verify newly leaked [?] orphan stopped, pre-existing [?] NOT stopped!
+    stop_calls = [c for c in calls if "stop" in c]
+    assert any("ep-leaked-timeout" in c for c in stop_calls)
+    assert not any("ep-preexisting" in c for c in stop_calls)
+    # Verify proxy_tar was uploaded ONLY once (first transient 502 retry + 1 succeeded upload = 2 CLI invocations, 0 on sb2!)
+    proxy_uploads = [c for c in calls if "upload" in c and str(proxy_tar) in c]
+    assert len(proxy_uploads) == 2
+
+
+def test_colab_drive_worker_catch22_my_drive_guard_and_error_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from researchclaw.experiment.colab_sandbox import (
+        COLAB_WORKER_TEMPLATE,
+        resolve_colab_drive_queue_root,
+    )
+
+    # 1. `My Drive` root must never be polluted directly; appends `autoresearch/colab_queue`
+    fake_my_drive = tmp_path / "GoogleDrive-drcxqn@gmail.com" / "My Drive"
+    fake_my_drive.mkdir(parents=True)
+    q_dir, mount = resolve_colab_drive_queue_root(fake_my_drive)
+    assert q_dir == fake_my_drive.resolve() / "autoresearch" / "colab_queue"
+    assert mount == fake_my_drive.resolve()
+
+    sb = ColabDriveSandbox(ColabDriveConfig(drive_root=str(fake_my_drive)), tmp_path / "w")
+    assert sb.drive_root == fake_my_drive.resolve() / "autoresearch" / "colab_queue"
+    ok, detail = ColabDriveSandbox.check_drive_available(
+        ColabDriveConfig(drive_root=str(fake_my_drive))
+    )
+    assert ok, detail
+
+    # 2. `%run /content/colab_worker.py` must NOT treat `/content` as `DRIVE_ROOT`
+    assert 'str(_FILE_PARENT).startswith("/content/drive/")' in COLAB_WORKER_TEMPLATE
+    assert "setup_timeout = max(600," in COLAB_WORKER_TEMPLATE
+
+    nb_path = tmp_path / "colab_worker.ipynb"
+    ColabDriveSandbox.write_worker_ipynb(
+        nb_path, colab_drive_root="/content/drive/MyDrive/autoresearch/colab_queue"
+    )
+    nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb_obj["nbformat"] == 4
+    assert len(nb_obj["cells"]) == 1
+
+    # 3. Missing/corrupt result.json on error path MUST still clean up `task_done`!
+    monkeypatch.setattr(ColabDriveSandbox, "_RESULT_SYNC_WINDOW_SEC", 0.4)
+    broken_done = sb.done_dir / "rc-broken-task"
+    broken_done.mkdir(parents=True)
+    (broken_done / "result.json").write_text("{corrupt-json", encoding="utf-8")
+    err_res = sb._collect_result(broken_done, 0.2)
+    assert err_res.returncode == -1
+    assert not broken_done.exists()

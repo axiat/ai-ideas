@@ -22,7 +22,7 @@ class IterationVerdict:
 class OutcomeVerdict:
     """Stage-15 research decision across all completed inner-loop iterations."""
 
-    decision: str  # "PROCEED" | "REFINE" | "PIVOT"
+    decision: str  # "PROCEED" | "REFINE" | "PIVOT" | "ERROR"
     diagnosis: str
     primary_score: float | None = None
     gain_pct: float | None = None
@@ -126,3 +126,16 @@ class HarnessPlugin(abc.ABC):
     def doctor_check(self, backend: str, rc_cfg: Any) -> dict[str, Any]:
         """Run optional domain-specific preflight checks for `doctor`."""
         return {"harness_ok": True, "detail": f"harness={self.name} backend={backend}"}
+
+    def export_dataset_slice(
+        self,
+        *,
+        dest_path: pathlib.Path | None = None,
+        drive_root: str | pathlib.Path | None = None,
+        account_hint: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Export or stage a compact domain dataset slice for remote/Colab execution."""
+        raise NotImplementedError(
+            f"Harness {self.name!r} does not define a compact dataset slice exporter."
+        )

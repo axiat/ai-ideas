@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Google Colab (AI Ultra) runtime inspection, Drive bridge, and compact dataset staging."""
+"""Google Colab (AI Ultra) runtime inspection, Drive bridge, and dataset staging CLI."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import importlib.util
 import json
 import os
 import pathlib
-import subprocess
 import sys
-import uuid
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RC_DIR = ROOT / "external" / "autoresearchclaw"
+
+_WHOAMI_EMAIL_CACHE: dict[tuple[str, str], str] = {}
 
 
 def ensure_rc_importable() -> None:
@@ -39,9 +39,36 @@ def ensure_rc_importable() -> None:
         sys.path.insert(0, rc_str)
 
 
-def _rc_venv_python() -> pathlib.Path | None:
-    cand = RC_DIR / ".venv" / "bin" / "python"
-    return cand if cand.is_file() else None
+def query_colab_whoami_email(
+    *,
+    auth: str = "oauth2",
+    proxy_url: str = "",
+    auto_proxy: bool = True,
+    public_api: bool | None = None,
+) -> str:
+    """Return cached `colab whoami` email when non-interactively signed in, else `""`."""
+    cache_key = (auth.strip().lower(), proxy_url.strip())
+    if cache_key in _WHOAMI_EMAIL_CACHE:
+        return _WHOAMI_EMAIL_CACHE[cache_key]
+    email = ""
+    try:
+        ensure_rc_importable()
+        from researchclaw.config import ColabCliConfig
+        from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+        cfg = ColabCliConfig(
+            auth=auth,
+            proxy_url=proxy_url,
+            auto_proxy=auto_proxy,
+            public_api=public_api,
+        )
+        info = ColabCliSandbox.query_whoami(cfg)
+        if info.get("ok") and isinstance(info.get("email"), str):
+            email = str(info["email"]).strip()
+    except Exception:  # noqa: BLE001
+        email = ""
+    _WHOAMI_EMAIL_CACHE[cache_key] = email
+    return email
 
 
 def discover_local_google_drives(
@@ -84,11 +111,118 @@ def discover_local_google_drives(
         _add(legacy_root / "MyDrive")
 
     hint = (account_hint or "").strip().lower()
+    if not hint and home is None and len(found) > 1:
+        who_email = query_colab_whoami_email().lower()
+        if who_email:
+            hint = who_email
+
     if hint and found:
         prioritized = [p for p in found if hint in str(p).lower()]
         others = [p for p in found if hint not in str(p).lower()]
         return prioritized + others
     return found
+
+
+def resolve_drive_mount_root(
+    drive_root: str | pathlib.Path | None = None,
+    *,
+    home: pathlib.Path | None = None,
+    account_hint: str = "",
+) -> pathlib.Path | None:
+    """Resolve a target Google Drive `My Drive` mount from `--drive-root`, `--account-hint`, or `whoami`."""
+    raw = str(drive_root or "").strip()
+    is_email_hint = (
+        bool(raw)
+        and raw.lower() != "auto"
+        and "@" in raw
+        and not os.path.isabs(raw)
+        and not pathlib.Path(raw).expanduser().exists()
+    )
+    if not raw or raw.lower() == "auto" or is_email_hint:
+        eff_hint = raw if is_email_hint else account_hint
+        drives = discover_local_google_drives(home=home, account_hint=eff_hint)
+        return drives[0].resolve() if drives else None
+
+    expanded = pathlib.Path(raw).expanduser()
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+
+    if resolved.name in ("My Drive", "MyDrive"):
+        return resolved
+    if resolved.name.startswith("GoogleDrive-"):
+        for sub in ("My Drive", "MyDrive"):
+            sub_dir = resolved / sub
+            if sub_dir.is_dir():
+                return sub_dir.resolve()
+    for mount in discover_local_google_drives(home=home, account_hint=account_hint):
+        m_real = mount.resolve()
+        try:
+            resolved.relative_to(m_real)
+            return m_real
+        except ValueError:
+            continue
+    return resolved
+
+
+def normalize_colab_drive_queue_dir(
+    raw_drive_root: str | pathlib.Path | None,
+    *,
+    home: pathlib.Path | None = None,
+    account_hint: str = "",
+) -> pathlib.Path | None:
+    """Normalize a Drive root / queue path so bare `My Drive` roots map to `autoresearch/colab_queue`."""
+    raw = str(raw_drive_root or "").strip()
+    is_email_hint = (
+        bool(raw)
+        and raw.lower() != "auto"
+        and "@" in raw
+        and not os.path.isabs(raw)
+        and not pathlib.Path(raw).expanduser().exists()
+    )
+    if not raw or raw.lower() == "auto" or is_email_hint:
+        eff_hint = raw if is_email_hint else account_hint
+        drives = discover_local_google_drives(home=home, account_hint=eff_hint)
+        if not drives:
+            return None
+        return drives[0].resolve() / "autoresearch" / "colab_queue"
+
+    expanded = pathlib.Path(raw).expanduser()
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+
+    if resolved.name in ("My Drive", "MyDrive"):
+        return resolved / "autoresearch" / "colab_queue"
+    if resolved.name.startswith("GoogleDrive-"):
+        for sub in ("My Drive", "MyDrive"):
+            sub_dir = resolved / sub
+            if sub_dir.is_dir():
+                return sub_dir.resolve() / "autoresearch" / "colab_queue"
+    return resolved
+
+
+def resolve_drive_dataset_dest(
+    filename: str,
+    *,
+    dest: pathlib.Path | None = None,
+    drive_root: str | pathlib.Path | None = None,
+    account_hint: str = "",
+    home: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Resolve destination path for a staged dataset archive across `--dest`, `--drive-root`, or Google Drive."""
+    if dest is not None:
+        return pathlib.Path(dest).expanduser().resolve()
+    mount = resolve_drive_mount_root(
+        drive_root, home=home, account_hint=account_hint
+    )
+    if mount is not None:
+        if mount.name in ("My Drive", "MyDrive"):
+            return mount / "autoresearch" / "datasets" / filename
+        return mount / "datasets" / filename
+    return (ROOT / "tmp" / filename).resolve()
 
 
 def infer_colab_mounted_drive_path(
@@ -119,8 +253,10 @@ def colab_preflight_report(
     proxy_url: str = "",
     auto_proxy: bool = True,
     public_api: bool | None = None,
+    account_hint: str = "",
+    drive_root: str = "",
 ) -> dict[str, Any]:
-    """Inspect Colab CLI installation, proxy routing, auth state, CCU usage, and Drive mounts."""
+    """Inspect Colab CLI installation, proxy routing, auth state, whoami email, CCU usage, and Drive mounts."""
     ensure_rc_importable()
     from researchclaw.config import ColabCliConfig
     from researchclaw.experiment.colab_cli_sandbox import (
@@ -145,8 +281,24 @@ def colab_preflight_report(
         or ""
     )
     cli_ok, cli_detail = ColabCliSandbox.check_colab_available(cfg)
-    usage = ColabCliSandbox.query_usage(cfg) if cli_ok else {"ok": False, "skipped": "unauthenticated"}
-    drives = [str(p) for p in discover_local_google_drives()]
+    whoami = (
+        ColabCliSandbox.query_whoami(cfg)
+        if cli_ok
+        else {"ok": False, "email": "", "skipped": "unauthenticated"}
+    )
+    auth_email = str(whoami.get("email") or "").strip()
+    if auth_email:
+        _WHOAMI_EMAIL_CACHE[(auth.strip().lower(), proxy_url.strip())] = auth_email
+    usage = (
+        ColabCliSandbox.query_usage(cfg)
+        if cli_ok
+        else {"ok": False, "skipped": "unauthenticated"}
+    )
+    eff_hint = account_hint or auth_email
+    drives = [str(p) for p in discover_local_google_drives(account_hint=eff_hint)]
+    selected_queue = normalize_colab_drive_queue_dir(
+        drive_root or "auto", account_hint=eff_hint
+    )
     return {
         "colab_binary": colab_bin,
         "proxy_url": active_proxy,
@@ -154,8 +306,10 @@ def colab_preflight_report(
         "requested_gpu": gpu,
         "colab_cli_ready": cli_ok,
         "colab_cli_detail": cli_detail,
+        "authenticated_email": auth_email,
         "compute_units": usage,
         "local_google_drives": drives,
+        "selected_drive_queue": str(selected_queue) if selected_queue is not None else "",
     }
 
 
@@ -170,105 +324,21 @@ def export_robomme_proxy_slice(
     val_eps: int = 12,
     feature_dtype: str = "float16",
 ) -> dict[str, Any]:
-    """Export a compact pooled SigLIP feature-proxy tarball from `ssh3` (CPU-only, `/mnt/bigdata` staging)."""
-    if feature_dtype not in ("float16", "float32"):
-        raise ValueError(f"Unsupported feature_dtype {feature_dtype!r}; expected 'float16' or 'float32'")
-    dest_tar_gz = pathlib.Path(dest_tar_gz).expanduser().resolve()
-    dest_tar_gz.parent.mkdir(parents=True, exist_ok=True)
-    tag = f"robomme_proxy_{uuid.uuid4().hex[:8]}"
-    remote_tar = f"{remote_tmp_dir.rstrip('/')}/{tag}.tar.gz"
-
-    exporter_py = (
-        "import io, json, pathlib, tarfile\n"
-        "import numpy as np\n"
-        f"ds_root = pathlib.Path({remote_dataset_root!r})\n"
-        f"out_tar = pathlib.Path({remote_tar!r})\n"
-        f"tasks = {list(tasks)!r}\n"
-        f"feat_dtype = {feature_dtype!r}\n"
-        f"limits = {{'train': {max(1, int(train_eps))}, 'val': {max(1, int(val_eps))}}}\n"
-        "out_tar.parent.mkdir(parents=True, exist_ok=True)\n"
-        "exported = 0\n"
-        "with tarfile.open(out_tar, 'w:gz', compresslevel=1) as tf:\n"
-        "    for task in tasks:\n"
-        "        for split, limit in limits.items():\n"
-        "            sdir = (ds_root / task / split).resolve()\n"
-        "            if not sdir.is_dir():\n"
-        "                raise FileNotFoundError(f'missing split dir: {sdir}')\n"
-        "            files = sorted(sdir.glob('episode_*.npz'))[:limit]\n"
-        "            if not files:\n"
-        "                raise FileNotFoundError(f'no episodes in {sdir}')\n"
-        "            for fp in files:\n"
-        "                with np.load(fp, allow_pickle=False) as d:\n"
-        "                    pooled = d['features'].astype('float32').mean(axis=1, keepdims=True).astype(feat_dtype)\n"
-        "                    buf = io.BytesIO()\n"
-        "                    np.savez(\n"
-        "                        buf,\n"
-        "                        features=pooled,\n"
-        "                        states=d['states'].astype('float32'),\n"
-        "                        actions=d['actions'].astype('float32'),\n"
-        "                        action_mask=d['action_mask'].astype('bool'),\n"
-        "                        demo_mask=d['demo_mask'].astype('bool'),\n"
-        "                        exec_start_idx=d['exec_start_idx'],\n"
-        "                    )\n"
-        "                raw = buf.getvalue()\n"
-        "                ti = tarfile.TarInfo(name=f'{task}/{split}/{fp.name}')\n"
-        "                ti.size = len(raw)\n"
-        "                tf.addfile(ti, io.BytesIO(raw))\n"
-        "                exported += 1\n"
-        "print(json.dumps({'episodes': exported, 'bytes': out_tar.stat().st_size, 'feature_dtype': feat_dtype}))\n"
+    """Backward-compatible wrapper delegating RoboMME dataset export to `autoresearch.harnesses.robomme`."""
+    from autoresearch.harnesses.robomme.plugin import (
+        export_robomme_proxy_slice as _export_impl,
     )
-    cp_pack = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            ssh_host,
-            "~/envs/robomme-official/bin/python -c " + subprocess.list2cmdline([exporter_py]),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        check=False,
-    )
-    if cp_pack.returncode != 0:
-        subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -f {remote_tar}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        raise RuntimeError(
-            f"Remote proxy export on {ssh_host} failed: {(cp_pack.stderr or cp_pack.stdout)[-500:]}"
-        )
-    try:
-        cp_scp = subprocess.run(
-            ["scp", "-q", f"{ssh_host}:{remote_tar}", str(dest_tar_gz)],
-            capture_output=True,
-            text=True,
-            timeout=1800,
-            check=False,
-        )
-        if cp_scp.returncode != 0:
-            raise RuntimeError(f"scp failed: {cp_scp.stderr.strip()}")
-    finally:
-        subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -f {remote_tar}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
 
-    pack_meta = json.loads(cp_pack.stdout.strip().splitlines()[-1])
-    return {
-        "ok": True,
-        "dest_tar_gz": str(dest_tar_gz),
-        "size_mb": round(dest_tar_gz.stat().st_size / (1024 * 1024), 2),
-        "episodes_exported": pack_meta.get("episodes", 0),
-        "feature_dtype": pack_meta.get("feature_dtype", feature_dtype),
-        "tasks": list(tasks),
-    }
+    return _export_impl(
+        dest_tar_gz=dest_tar_gz,
+        ssh_host=ssh_host,
+        remote_dataset_root=remote_dataset_root,
+        remote_tmp_dir=remote_tmp_dir,
+        tasks=tasks,
+        train_eps=train_eps,
+        val_eps=val_eps,
+        feature_dtype=feature_dtype,
+    )
 
 
 def _read_worker_template_stdlib() -> str:
@@ -287,22 +357,62 @@ def _read_worker_template_stdlib() -> str:
     raise RuntimeError(f"COLAB_WORKER_TEMPLATE not found in {colab_sb_py}")
 
 
+def _write_ipynb_fallback(output_path: pathlib.Path, source: str) -> None:
+    notebook = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "colab": {"provenance": [], "gpuType": "A100"},
+            "accelerator": "GPU",
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+        },
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {"id": "rc_colab_drive_worker"},
+                "outputs": [],
+                "source": source.splitlines(keepends=True),
+            }
+        ],
+    }
+    output_path.write_text(json.dumps(notebook, indent=2) + "\n", encoding="utf-8")
+
+
 def write_colab_drive_worker(
-    drive_queue_dir: pathlib.Path,
+    drive_queue_dir: pathlib.Path | str | None = None,
     *,
     home: pathlib.Path | None = None,
+    account_hint: str = "",
 ) -> pathlib.Path:
-    """Write hardened `colab_worker.py` into a local Google Drive queue directory."""
-    target_dir = pathlib.Path(drive_queue_dir).expanduser().resolve()
+    """Write hardened `colab_worker.py` and `colab_worker.ipynb` into a Google Drive queue folder."""
+    norm_dir = normalize_colab_drive_queue_dir(
+        drive_queue_dir if drive_queue_dir is not None else "auto",
+        home=home,
+        account_hint=account_hint,
+    )
+    if norm_dir is None:
+        raise FileNotFoundError(
+            "No local Google Drive mount found; pass --drive-dir explicitly."
+        )
+    target_dir = norm_dir.resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     colab_mount_path = infer_colab_mounted_drive_path(target_dir, home=home)
     worker_py = target_dir / "colab_worker.py"
+    worker_ipynb = target_dir / "colab_worker.ipynb"
     try:
         ensure_rc_importable()
         from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
 
         ColabDriveSandbox.write_worker_notebook(
             worker_py, colab_drive_root=colab_mount_path
+        )
+        ColabDriveSandbox.write_worker_ipynb(
+            worker_ipynb, colab_drive_root=colab_mount_path
         )
     except ModuleNotFoundError:
         tpl = _read_worker_template_stdlib().replace(
@@ -311,20 +421,41 @@ def write_colab_drive_worker(
             1,
         )
         worker_py.write_text(tpl, encoding="utf-8")
+        _write_ipynb_fallback(worker_ipynb, tpl)
     return worker_py
 
 
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
+    from autoresearch.harnesses import load_harness
+
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Google Colab (AI Ultra) runtime helper for autoresearch.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("status", help="Inspect Colab CLI, proxy, auth, AI Ultra CCU balance, and Drive mounts.")
+    p_st = sub.add_parser(
+        "status",
+        help="Inspect Colab CLI, proxy, auth, whoami email, AI Ultra CCU balance, and Drive mounts.",
+    )
     p_st.add_argument("--auth", choices=("oauth2", "adc"), default="oauth2")
     p_st.add_argument("--gpu", type=str, default="A100")
     p_st.add_argument("--proxy-url", type=str, default="")
+    p_st.add_argument("--account-hint", type=str, default="")
+    p_st.add_argument("--drive-root", type=str, default="")
+
+    p_ds = sub.add_parser(
+        "export-dataset",
+        help="Export compact dataset slice via a domain harness plugin (`--harness`).",
+    )
+    p_ds.add_argument("--harness", type=str, default="robomme")
+    p_ds.add_argument("--dest", type=pathlib.Path, default=None)
+    p_ds.add_argument("--drive-root", type=str, default="")
+    p_ds.add_argument("--account-hint", type=str, default="")
+    p_ds.add_argument("--ssh-host", type=str, default="ssh3")
+    p_ds.add_argument("--train-eps", type=int, default=24)
+    p_ds.add_argument("--val-eps", type=int, default=12)
+    p_ds.add_argument("--feature-dtype", choices=("float16", "float32"), default="float16")
 
     p_exp = sub.add_parser(
         "export-robomme-proxy",
@@ -334,8 +465,10 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         "--dest",
         type=pathlib.Path,
         default=None,
-        help="Destination .tar.gz path (defaults to first mounted Google Drive `My Drive/autoresearch/datasets/robomme-proxy.tar.gz` or `tmp/robomme-proxy.tar.gz`).",
+        help="Destination .tar.gz path (defaults to selected Google Drive `My Drive/autoresearch/datasets/robomme-proxy.tar.gz` or `tmp/robomme-proxy.tar.gz`).",
     )
+    p_exp.add_argument("--drive-root", type=str, default="")
+    p_exp.add_argument("--account-hint", type=str, default="")
     p_exp.add_argument("--ssh-host", type=str, default="ssh3")
     p_exp.add_argument("--train-eps", type=int, default=24)
     p_exp.add_argument("--val-eps", type=int, default=12)
@@ -343,9 +476,11 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
 
     p_wk = sub.add_parser(
         "write-drive-worker",
-        help="Write `colab_worker.py` into a Google Drive queue folder for 24h background Colab execution.",
+        help="Write `colab_worker.py` and `colab_worker.ipynb` into a Google Drive queue folder.",
     )
-    p_wk.add_argument("--drive-dir", type=pathlib.Path, required=True)
+    p_wk.add_argument("--drive-dir", type=pathlib.Path, default=None)
+    p_wk.add_argument("--drive-root", type=str, default="")
+    p_wk.add_argument("--account-hint", type=str, default="")
 
     args = parser.parse_args(argv)
     if args.cmd == "status":
@@ -353,20 +488,19 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             auth=args.auth,
             gpu=args.gpu,
             proxy_url=args.proxy_url,
+            account_hint=args.account_hint,
+            drive_root=args.drive_root,
         )
         print(json.dumps(rep, indent=2))
         return 0 if rep["colab_cli_ready"] else 1
 
-    if args.cmd == "export-robomme-proxy":
-        dest = args.dest
-        if dest is None:
-            drives = discover_local_google_drives()
-            if drives:
-                dest = drives[0] / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
-            else:
-                dest = ROOT / "tmp" / "robomme-proxy.tar.gz"
-        res = export_robomme_proxy_slice(
-            dest_tar_gz=dest,
+    if args.cmd in ("export-dataset", "export-robomme-proxy"):
+        harness_name = args.harness if args.cmd == "export-dataset" else "robomme"
+        plugin = load_harness(harness_name)
+        res = plugin.export_dataset_slice(
+            dest_path=args.dest,
+            drive_root=args.drive_root or None,
+            account_hint=args.account_hint,
             ssh_host=args.ssh_host,
             train_eps=args.train_eps,
             val_eps=args.val_eps,
@@ -376,12 +510,18 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         return 0
 
     if args.cmd == "write-drive-worker":
-        wp = write_colab_drive_worker(args.drive_dir)
+        target_arg: pathlib.Path | str | None = args.drive_dir or (args.drive_root or None)
+        wp = write_colab_drive_worker(
+            target_arg,
+            account_hint=args.account_hint,
+        )
+        nb = wp.with_name("colab_worker.ipynb")
         print(
             json.dumps(
                 {
                     "ok": True,
                     "worker_script": str(wp),
+                    "worker_notebook": str(nb),
                     "colab_drive_root": infer_colab_mounted_drive_path(wp.parent),
                 },
                 indent=2,

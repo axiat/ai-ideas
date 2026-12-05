@@ -1,5 +1,5 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..8b43e0b 100644
+index 04bd730..d526cb8 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
 @@ -101,6 +101,7 @@ EXPERIMENT_MODES = {
@@ -39,7 +39,7 @@ index 04bd730..8b43e0b 100644
  
  
  @dataclass(frozen=True)
-@@ -295,6 +304,33 @@ class ColabDriveConfig:
+@@ -295,6 +304,34 @@ class ColabDriveConfig:
      poll_interval_sec: int = 30
      timeout_sec: int = 3600
      setup_script: str = ""  # commands to run before experiment, written to setup.sh
@@ -65,7 +65,8 @@ index 04bd730..8b43e0b 100644
 +    remote_workdir: str = "/content/autoresearch_runs"
 +    setup_script: str = ""
 +    packages: tuple[str, ...] = ()
-+    bootstrap_uploads: tuple[tuple[str, str], ...] = ()
++    bootstrap_uploads: tuple[tuple[str, ...], ...] = ()
++    bootstrap_upload_markers: tuple[tuple[str, str], ...] = ()
 +    state_file: str = ""
 +    timeout_sec: int = 1200
 +    idle_timeout_sec: float = 0.0
@@ -73,7 +74,7 @@ index 04bd730..8b43e0b 100644
  
  
  @dataclass(frozen=True)
-@@ -597,6 +633,7 @@ class ExperimentConfig:
+@@ -597,6 +634,7 @@ class ExperimentConfig:
      stat_agent: StatAgentConfig = field(default_factory=StatAgentConfig)
      ssh_remote: SshRemoteConfig = field(default_factory=SshRemoteConfig)
      colab_drive: ColabDriveConfig = field(default_factory=ColabDriveConfig)
@@ -81,7 +82,7 @@ index 04bd730..8b43e0b 100644
      code_agent: CodeAgentConfig = field(default_factory=CodeAgentConfig)
      opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
      benchmark_agent: BenchmarkAgentConfig = field(default_factory=BenchmarkAgentConfig)
-@@ -969,6 +1006,7 @@ class RCConfig:
+@@ -969,6 +1007,7 @@ class RCConfig:
                  max_parallel_tasks=int(runtime.get("max_parallel_tasks", 1)),
                  approval_timeout_hours=int(runtime.get("approval_timeout_hours", 12)),
                  retry_limit=int(runtime.get("retry_limit", 0)),
@@ -89,7 +90,7 @@ index 04bd730..8b43e0b 100644
              ),
              notifications=NotificationsConfig(
                  channel=notifications["channel"],
-@@ -1207,6 +1245,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
+@@ -1207,6 +1246,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
              session_name=acp_data.get("session_name", "researchclaw"),
              timeout_sec=int(acp_data.get("timeout_sec", 1800)),
              max_turns=_safe_int(acp_data.get("max_turns"), 1),
@@ -100,7 +101,7 @@ index 04bd730..8b43e0b 100644
          ),
      )
  
-@@ -1341,6 +1383,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1341,6 +1384,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
      docker_data = data.get("docker") or {}
      ssh_data = data.get("ssh_remote") or {}
      colab_data = data.get("colab_drive") or {}
@@ -108,7 +109,7 @@ index 04bd730..8b43e0b 100644
      return ExperimentConfig(
          mode=data.get("mode", "simulated"),
          time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
-@@ -1394,12 +1437,77 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1394,12 +1438,89 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
              setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
@@ -167,13 +168,25 @@ index 04bd730..8b43e0b 100644
 +                if str(p).strip()
 +            ),
 +            bootstrap_uploads=tuple(
-+                (str(src).strip(), str(dst).strip())
-+                for src, dst in (
++                tuple(str(part).strip() for part in item[:3])
++                for item in (
 +                    (colab_cli_data.get("bootstrap_uploads") or {}).items()
 +                    if isinstance(colab_cli_data.get("bootstrap_uploads"), dict)
 +                    else (colab_cli_data.get("bootstrap_uploads") or ())
 +                )
-+                if str(src).strip() and str(dst).strip()
++                if isinstance(item, (list, tuple))
++                and len(item) >= 2
++                and str(item[0]).strip()
++                and str(item[1]).strip()
++            ),
++            bootstrap_upload_markers=tuple(
++                (str(dst).strip(), str(marker).strip())
++                for dst, marker in (
++                    (colab_cli_data.get("bootstrap_upload_markers") or {}).items()
++                    if isinstance(colab_cli_data.get("bootstrap_upload_markers"), dict)
++                    else (colab_cli_data.get("bootstrap_upload_markers") or ())
++                )
++                if str(dst).strip() and str(marker).strip()
 +            ),
 +            state_file=str(colab_cli_data.get("state_file", "") or ""),
 +            timeout_sec=_safe_int(colab_cli_data.get("timeout_sec"), 1200),
@@ -187,25 +200,34 @@ index 04bd730..8b43e0b 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..a081e7a 100644
+index eec6ad7..021cc41 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
-@@ -42,7 +42,13 @@ from google.colab import drive
+@@ -20,6 +20,7 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import os
+ import shutil
+ import time
+ import uuid
+@@ -42,7 +43,14 @@ from google.colab import drive
  
  drive.mount("/content/drive")
  
 -DRIVE_ROOT = Path("/content/drive/MyDrive/researchclaw")
 +_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"
++_FILE_PARENT = Path(__file__).resolve().parent if "__file__" in globals() else None
 +if os.environ.get("RC_COLAB_DRIVE_ROOT"):
 +    DRIVE_ROOT = Path(os.environ["RC_COLAB_DRIVE_ROOT"])
-+elif "__file__" in globals():
-+    DRIVE_ROOT = Path(__file__).resolve().parent
++elif _FILE_PARENT is not None and str(_FILE_PARENT).startswith("/content/drive/"):
++    DRIVE_ROOT = _FILE_PARENT
 +else:
 +    DRIVE_ROOT = Path(_CONFIGURED_DRIVE_ROOT)
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -57,37 +63,61 @@ while True:
+@@ -57,37 +65,95 @@ while True:
      for task_dir in sorted(PENDING.iterdir()):
          if not task_dir.is_dir():
              continue
@@ -223,6 +245,7 @@ index eec6ad7..a081e7a 100644
          task_dir.rename(run_dir)
          print(f"[{task_id}] Running...")
  
+-        # Run setup.sh if present
 +        spec = {}
 +        spec_file = run_dir / "_rc_task_spec.json"
 +        if spec_file.is_file():
@@ -235,12 +258,48 @@ index eec6ad7..a081e7a 100644
 +        for k, v in (spec.get("env_vars") or {}).items():
 +            child_env[str(k)] = str(v)
 +
-         # Run setup.sh if present
++        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
++        setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
++        setup_failed = False
++
++        # Run setup.sh inside try/except so slow Drive FUSE untars never crash the worker loop
          setup_sh = run_dir / "setup.sh"
          if setup_sh.exists():
-             subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
+-            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
 -                           capture_output=True, timeout=300)
-+                           env=child_env, capture_output=True, timeout=300)
++            try:
++                cp_setup = subprocess.run(
++                    ["bash", str(setup_sh)],
++                    cwd=str(run_dir),
++                    env=child_env,
++                    capture_output=True,
++                    text=True,
++                    timeout=setup_timeout,
++                )
++                if cp_setup.returncode != 0:
++                    setup_failed = True
++                    result = {
++                        "returncode": cp_setup.returncode,
++                        "stdout": cp_setup.stdout,
++                        "stderr": f"setup.sh failed (exit {cp_setup.returncode}):\\n{cp_setup.stderr}",
++                    }
++            except subprocess.TimeoutExpired as e:
++                setup_failed = True
++                out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
++                err_txt = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
++                result = {
++                    "returncode": -1,
++                    "stdout": out_txt,
++                    "stderr": f"setup.sh timed out after {setup_timeout}s\\n{err_txt}".strip(),
++                    "timed_out": True,
++                }
++            except Exception:
++                setup_failed = True
++                result = {
++                    "returncode": -1,
++                    "stdout": "",
++                    "stderr": f"setup.sh error:\\n{traceback.format_exc()}",
++                }
  
          # Find entry point
 -        entry = run_dir / "main.py"
@@ -255,11 +314,12 @@ index eec6ad7..a081e7a 100644
 +            ]
              entry = py_files[0] if py_files else None
  
-         result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
+-        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
 +        extra_args = [str(a) for a in (spec.get("args") or [])]
 +        exec_timeout = int(spec.get("timeout_sec") or 1800)
  
-         if entry:
+-        if entry:
++        if not setup_failed and entry:
              try:
                  cp = subprocess.run(
 -                    ["python3", "-u", str(entry)],
@@ -272,7 +332,7 @@ index eec6ad7..a081e7a 100644
                  )
                  result = {
                      "returncode": cp.returncode,
-@@ -95,10 +125,11 @@ while True:
+@@ -95,10 +161,11 @@ while True:
                      "stderr": cp.stderr,
                  }
              except subprocess.TimeoutExpired as e:
@@ -286,7 +346,7 @@ index eec6ad7..a081e7a 100644
                      "timed_out": True,
                  }
              except Exception:
-@@ -108,12 +139,18 @@ while True:
+@@ -108,29 +175,153 @@ while True:
                      "stderr": traceback.format_exc(),
                  }
  
@@ -308,7 +368,144 @@ index eec6ad7..a081e7a 100644
  '''
  
  
-@@ -149,6 +186,7 @@ class ColabDriveSandbox:
++def _discover_drive_mounts(
++    home: Path | None = None,
++    *,
++    account_hint: str = "",
++) -> list[Path]:
++    base_home = Path(home) if home is not None else Path.home()
++    found: list[Path] = []
++    seen_real: set[Path] = set()
++
++    def _add(cand: Path) -> None:
++        try:
++            if not cand.is_dir():
++                return
++            real = cand.resolve()
++        except OSError:
++            return
++        if real not in seen_real:
++            seen_real.add(real)
++            found.append(cand)
++
++    cloud_storage = base_home / "Library" / "CloudStorage"
++    if cloud_storage.is_dir():
++        for entry in sorted(cloud_storage.glob("GoogleDrive-*")):
++            for sub in ("My Drive", "MyDrive"):
++                cand = entry / sub
++                if cand.is_dir():
++                    _add(cand)
++                    break
++
++    legacy_my_drive = base_home / "Google Drive" / "My Drive"
++    legacy_root = base_home / "Google Drive"
++    if legacy_my_drive.is_dir():
++        _add(legacy_my_drive)
++    elif legacy_root.is_dir() and not (legacy_root / "MyDrive").is_dir():
++        _add(legacy_root)
++    elif (legacy_root / "MyDrive").is_dir():
++        _add(legacy_root / "MyDrive")
++
++    hint = (account_hint or "").strip().lower()
++    if not hint and home is None and len(found) > 1:
++        try:
++            from researchclaw.config import ColabCliConfig
++            from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
++
++            who = ColabCliSandbox.query_whoami(ColabCliConfig())
++            email = str(who.get("email") or "").strip().lower()
++            if email:
++                hint = email
++        except Exception:  # noqa: BLE001
++            hint = ""
++
++    if hint and found:
++        prioritized = [p for p in found if hint in str(p).lower()]
++        others = [p for p in found if hint not in str(p).lower()]
++        return prioritized + others
++    return found
++
++
++def resolve_colab_drive_queue_root(
++    raw_drive_root: str | Path,
++    *,
++    home: Path | None = None,
++    account_hint: str = "",
++) -> tuple[Path | None, Path | None]:
++    """Resolve `drive_root` (`auto`, email hint, `My Drive` root, or explicit queue path).
++
++    Returns `(queue_dir, parent_drive_mount)`. Whenever `raw_drive_root` points directly
++    at a `My Drive` / `MyDrive` root (or `GoogleDrive-<email>` container), automatically
++    appends `autoresearch/colab_queue` so top-level `My Drive` is never polluted.
++    """
++    raw = str(raw_drive_root or "").strip()
++    is_email_hint = (
++        bool(raw)
++        and raw.lower() != "auto"
++        and "@" in raw
++        and not os.path.isabs(raw)
++        and not Path(raw).expanduser().exists()
++    )
++    if not raw or raw.lower() == "auto" or is_email_hint:
++        eff_hint = raw if is_email_hint else account_hint
++        drives = _discover_drive_mounts(home=home, account_hint=eff_hint)
++        if not drives:
++            return None, None
++        mount = drives[0].resolve()
++        return mount / "autoresearch" / "colab_queue", mount
++
++    expanded = Path(raw).expanduser()
++    try:
++        resolved = expanded.resolve()
++    except OSError:
++        resolved = expanded
++
++    if resolved.name in ("My Drive", "MyDrive"):
++        return resolved / "autoresearch" / "colab_queue", resolved
++    if resolved.name.startswith("GoogleDrive-"):
++        for sub in ("My Drive", "MyDrive"):
++            sub_dir = resolved / sub
++            if sub_dir.is_dir():
++                mount = sub_dir.resolve()
++                return mount / "autoresearch" / "colab_queue", mount
++    for anc in resolved.parents:
++        if anc.name in ("My Drive", "MyDrive") and anc.is_dir():
++            if resolved == anc / "autoresearch" / "colab_queue":
++                return resolved, anc
++            break
++    return resolved, None
++
++
+ class ColabDriveSandbox:
+     """Execute experiments asynchronously via Google Drive + Colab worker.
+ 
+     Same public API as ExperimentSandbox/DockerSandbox/SshRemoteSandbox.
+     """
+ 
++    _RESULT_SYNC_WINDOW_SEC: float = 45.0
++    _DONE_READY_GRACE_SEC: float = 1.0
++
+     def __init__(self, config: ColabDriveConfig, workdir: Path) -> None:
+         self.config = config
+         self.workdir = workdir.resolve()
+         self.workdir.mkdir(parents=True, exist_ok=True)
+         self._run_counter = 0
+ 
+-        # Resolve drive root
+-        self.drive_root = Path(config.drive_root).expanduser().resolve()
++        # Resolve drive root (`"auto"`, email hint, `My Drive` root -> `autoresearch/colab_queue`)
++        resolved_q, _ = resolve_colab_drive_queue_root(config.drive_root or "auto")
++        if resolved_q is None:
++            raw_fallback = (config.drive_root or "").strip()
++            if raw_fallback and raw_fallback.lower() != "auto":
++                resolved_q = Path(raw_fallback).expanduser().resolve()
++            else:
++                resolved_q = (self.workdir / "_unconfigured_colab_drive").resolve()
++        self.drive_root = resolved_q
+         self.pending_dir = self.drive_root / "pending"
+         self.done_dir = self.drive_root / "done"
+ 
+@@ -149,6 +340,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -316,7 +513,7 @@ index eec6ad7..a081e7a 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +243,19 @@ class ColabDriveSandbox:
+@@ -205,8 +397,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -336,16 +533,42 @@ index eec6ad7..a081e7a 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -229,9 +278,18 @@ class ColabDriveSandbox:
-         return True, f"Google Drive accessible at {root}"
+@@ -214,26 +417,82 @@ class ColabDriveSandbox:
+     @staticmethod
+     def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
+         """Check if the Google Drive mount is accessible."""
+-        if not config.drive_root:
++        raw_root = (config.drive_root or "").strip()
++        if not raw_root:
+             return False, "colab_drive.drive_root is empty"
+-        root = Path(config.drive_root).expanduser().resolve()
++        queue_dir, parent_mount = resolve_colab_drive_queue_root(raw_root)
++        if queue_dir is None:
++            return False, (
++                f"No local Google Drive mount found for drive_root={raw_root!r}. "
++                "Is Google Drive for Desktop running and syncing?"
++            )
+         try:
+-            exists = root.exists()
++            exists = queue_dir.exists() or (
++                parent_mount is not None and parent_mount.is_dir()
++            )
+         except OSError:
+             exists = False
+         if not exists:
+             return False, (
+-                f"Drive root not found: {root}. "
++                f"Drive root not found: {queue_dir}. "
+                 f"Is Google Drive for Desktop running and syncing?"
+             )
+-        return True, f"Google Drive accessible at {root}"
++        return True, f"Google Drive accessible at {queue_dir}"
  
      @staticmethod
 -    def write_worker_notebook(output_path: Path) -> None:
-+    def write_worker_notebook(
-+        output_path: Path, *, colab_drive_root: str = ""
-+    ) -> None:
-         """Write the Colab worker template to a file for the user to upload."""
+-        """Write the Colab worker template to a file for the user to upload."""
 -        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
++    def _render_worker_source(colab_drive_root: str = "") -> str:
 +        content = COLAB_WORKER_TEMPLATE
 +        if colab_drive_root.strip():
 +            content = content.replace(
@@ -353,11 +576,55 @@ index eec6ad7..a081e7a 100644
 +                f"_CONFIGURED_DRIVE_ROOT = {colab_drive_root.strip()!r}",
 +                1,
 +            )
++        return content
++
++    @classmethod
++    def write_worker_notebook(
++        cls, output_path: Path, *, colab_drive_root: str = ""
++    ) -> None:
++        """Write the Colab worker template (`.py` or `.ipynb`) for Colab execution."""
++        if output_path.suffix.lower() == ".ipynb":
++            cls.write_worker_ipynb(output_path, colab_drive_root=colab_drive_root)
++            return
++        content = cls._render_worker_source(colab_drive_root)
 +        output_path.write_text(content, encoding="utf-8")
          logger.info("Colab worker template written to %s", output_path)
  
++    @classmethod
++    def write_worker_ipynb(
++        cls, output_path: Path, *, colab_drive_root: str = ""
++    ) -> None:
++        """Write a ready-to-open Jupyter `.ipynb` Colab worker notebook."""
++        source = cls._render_worker_source(colab_drive_root)
++        notebook = {
++            "nbformat": 4,
++            "nbformat_minor": 5,
++            "metadata": {
++                "colab": {"provenance": [], "gpuType": "A100"},
++                "accelerator": "GPU",
++                "kernelspec": {
++                    "display_name": "Python 3",
++                    "language": "python",
++                    "name": "python3",
++                },
++            },
++            "cells": [
++                {
++                    "cell_type": "code",
++                    "execution_count": None,
++                    "metadata": {"id": "rc_colab_drive_worker"},
++                    "outputs": [],
++                    "source": source.splitlines(keepends=True),
++                }
++            ],
++        }
++        output_path.write_text(json.dumps(notebook, indent=2) + "\n", encoding="utf-8")
++        logger.info("Colab worker notebook written to %s", output_path)
++
      @staticmethod
-@@ -252,6 +310,28 @@ class ColabDriveSandbox:
+     def _inject_harness(target_dir: Path) -> None:
+         harness_src = Path(__file__).parent / "harness_template.py"
+@@ -252,6 +511,28 @@ class ColabDriveSandbox:
                  encoding="utf-8",
              )
  
@@ -386,7 +653,7 @@ index eec6ad7..a081e7a 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -271,15 +351,20 @@ class ColabDriveSandbox:
+@@ -271,15 +552,20 @@ class ColabDriveSandbox:
          configurable poll_interval_sec. If the worker never picks up the task,
          the pending directory is cleaned up on timeout.
          """
@@ -412,9 +679,19 @@ index eec6ad7..a081e7a 100644
          logger.info("Task %s submitted to %s", task_id, self.pending_dir)
  
          # Poll done/ for result
-@@ -322,19 +407,33 @@ class ColabDriveSandbox:
-         format as the local and Docker sandboxes.
-         """
+@@ -313,46 +599,79 @@ class ColabDriveSandbox:
+     def _collect_result(
+         self, task_done: Path, elapsed: float,
+     ) -> SandboxResult:
+-        """Read result.json from the done task directory and clean up.
+-
+-        The result.json schema (written by the Colab worker):
+-          {"returncode": int, "stdout": str, "stderr": str, "timed_out"?: bool}
+-
+-        Metrics are parsed from stdout using the same ``metric_name: value``
+-        format as the local and Docker sandboxes.
+-        """
++        """Read result.json from the done task directory after `_DONE_READY` and clean up."""
          result_file = task_done / "result.json"
 -        if not result_file.exists():
 -            return SandboxResult(
@@ -422,41 +699,104 @@ index eec6ad7..a081e7a 100644
 -                stderr="Colab worker did not write result.json",
 -                elapsed_sec=elapsed, metrics={},
 -            )
--
--        try:
--            data = json.loads(result_file.read_text(encoding="utf-8"))
--        except (json.JSONDecodeError, OSError) as exc:
-+        # Google Drive Desktop may sync directory creation or partial bytes moments before result.json completes
-+        wait_deadline = time.monotonic() + 15.0
++        ready_file = task_done / "_DONE_READY"
++        wait_deadline = time.monotonic() + float(self._RESULT_SYNC_WINDOW_SEC)
++        first_valid_without_ready_at: float | None = None
 +        data: dict[str, object] | None = None
 +        last_exc: Exception | None = None
-+        while time.monotonic() < wait_deadline:
-+            if result_file.is_file():
+ 
+         try:
+-            data = json.loads(result_file.read_text(encoding="utf-8"))
+-        except (json.JSONDecodeError, OSError) as exc:
+-            return SandboxResult(
+-                returncode=-1, stdout="",
+-                stderr=f"Failed to read result.json: {exc}",
+-                elapsed_sec=elapsed, metrics={},
+-            )
+-
+-        stdout = data.get("stdout", "")
+-        stderr = data.get("stderr", "")
+-        returncode = data.get("returncode", -1)
+-        timed_out = data.get("timed_out", False)
+-
+-        metrics = parse_metrics(stdout)
++            while time.monotonic() < wait_deadline:
++                ready_present = ready_file.is_file()
++                if result_file.is_file():
++                    try:
++                        raw = result_file.read_text(encoding="utf-8")
++                        if raw.strip():
++                            parsed = json.loads(raw)
++                            if isinstance(parsed, dict):
++                                if ready_present:
++                                    data = parsed
++                                    break
++                                now_m = time.monotonic()
++                                if first_valid_without_ready_at is None:
++                                    first_valid_without_ready_at = now_m
++                                elif (
++                                    now_m - first_valid_without_ready_at
++                                    >= float(self._DONE_READY_GRACE_SEC)
++                                ):
++                                    data = parsed
++                                    break
++                    except (json.JSONDecodeError, OSError) as exc:
++                        last_exc = exc
++                        first_valid_without_ready_at = None
++                time.sleep(0.25)
++
++            if data is None and first_valid_without_ready_at is not None and result_file.is_file():
 +                try:
-+                    raw = result_file.read_text(encoding="utf-8")
-+                    if raw.strip():
-+                        parsed = json.loads(raw)
-+                        if isinstance(parsed, dict):
-+                            data = parsed
-+                            break
++                    parsed_final = json.loads(result_file.read_text(encoding="utf-8"))
++                    if isinstance(parsed_final, dict):
++                        data = parsed_final
 +                except (json.JSONDecodeError, OSError) as exc:
 +                    last_exc = exc
-+            time.sleep(0.25)
 +
-+        if data is None:
-+            if not result_file.exists():
++            if data is None:
++                if not result_file.exists():
++                    return SandboxResult(
++                        returncode=-1,
++                        stdout="",
++                        stderr="Colab worker did not write result.json",
++                        elapsed_sec=elapsed,
++                        metrics={},
++                    )
 +                return SandboxResult(
-+                    returncode=-1, stdout="",
-+                    stderr="Colab worker did not write result.json",
-+                    elapsed_sec=elapsed, metrics={},
++                    returncode=-1,
++                    stdout="",
++                    stderr=f"Failed to read result.json: {last_exc or 'invalid JSON payload'}",
++                    elapsed_sec=elapsed,
++                    metrics={},
 +                )
-             return SandboxResult(
-                 returncode=-1, stdout="",
--                stderr=f"Failed to read result.json: {exc}",
-+                stderr=f"Failed to read result.json: {last_exc or 'invalid JSON payload'}",
-                 elapsed_sec=elapsed, metrics={},
-             )
  
+-        # Clean up
+-        shutil.rmtree(task_done, ignore_errors=True)
++            stdout = str(data.get("stdout", "") or "")
++            stderr = str(data.get("stderr", "") or "")
++            raw_rc = data.get("returncode", -1)
++            returncode = int(raw_rc) if isinstance(raw_rc, (int, float)) else -1
++            timed_out = bool(data.get("timed_out", False))
++            metrics = parse_metrics(stdout)
+ 
+-        return SandboxResult(
+-            returncode=returncode,
+-            stdout=stdout,
+-            stderr=stderr,
+-            elapsed_sec=elapsed,
+-            metrics=metrics,
+-            timed_out=timed_out,
+-        )
++            return SandboxResult(
++                returncode=returncode,
++                stdout=stdout,
++                stderr=stderr,
++                elapsed_sec=elapsed,
++                metrics=metrics,
++                timed_out=timed_out,
++            )
++        finally:
++            shutil.rmtree(task_done, ignore_errors=True)
 diff --git a/researchclaw/experiment/factory.py b/researchclaw/experiment/factory.py
 index 08073bf..27ee57b 100644
 --- a/researchclaw/experiment/factory.py
@@ -560,13 +900,14 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..35754de 100644
+index 20f0336..b1cc3fa 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
-@@ -10,8 +10,10 @@ Key advantage: a single persistent session maintains context across all
+@@ -10,8 +10,11 @@ Key advantage: a single persistent session maintains context across all
  from __future__ import annotations
  
  import atexit
++from collections import deque
 +import json
  import logging
  import os
@@ -574,7 +915,7 @@ index 20f0336..35754de 100644
  import re
  import shutil
  import subprocess
-@@ -31,6 +33,15 @@ _DONE_RE = re.compile(r"^\[done\]")
+@@ -31,6 +34,15 @@ _DONE_RE = re.compile(r"^\[done\]")
  _CLIENT_RE = re.compile(r"^\[client\]")
  _ACPX_RE = re.compile(r"^\[acpx\]")
  _TOOL_RE = re.compile(r"^\[tool\]")
@@ -590,7 +931,7 @@ index 20f0336..35754de 100644
  
  
  @dataclass
-@@ -43,6 +54,10 @@ class ACPConfig:
+@@ -43,6 +55,10 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -601,12 +942,13 @@ index 20f0336..35754de 100644
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +90,12 @@ class ACPClient:
+@@ -75,6 +91,13 @@ class ACPClient:
          self.config = acp_config
          self._acpx: str | None = acp_config.acpx_command or None
          self._session_ready = False
 +        self._stdio_proc: subprocess.Popen[str] | None = None
 +        self._stdio_queue: queue.Queue[str | None] | None = None
++        self._stdio_stderr_tail: deque[str] = deque(maxlen=50)
 +        self._stdio_session_id: str | None = None
 +        self._stdio_active_model: str = ""
 +        self._rpc_id: int = 0
@@ -614,7 +956,7 @@ index 20f0336..35754de 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +107,34 @@ class ACPClient:
+@@ -86,13 +109,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -653,7 +995,7 @@ index 20f0336..35754de 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +166,64 @@ class ACPClient:
+@@ -124,28 +168,64 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -725,7 +1067,7 @@ index 20f0336..35754de 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -154,7 +232,33 @@ class ACPClient:
+@@ -154,7 +234,45 @@ class ACPClient:
              return False, f"ACP session init failed: {exc}"
  
      def close(self) -> None:
@@ -749,18 +1091,30 @@ index 20f0336..35754de 100644
 +            except Exception:  # noqa: BLE001
 +                pass
 +            try:
++                if proc.stdin:
++                    proc.stdin.close()
++            except Exception:  # noqa: BLE001
++                pass
++            try:
 +                proc.terminate()
 +                proc.wait(timeout=5)
 +            except Exception:  # noqa: BLE001
 +                try:
 +                    proc.kill()
++                    proc.wait(timeout=2)
 +                except Exception:  # noqa: BLE001
 +                    pass
++            for stream in (proc.stdout, proc.stderr):
++                if stream is not None:
++                    try:
++                        stream.close()
++                    except Exception:  # noqa: BLE001
++                        pass
 +            return
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +309,277 @@ class ACPClient:
+@@ -205,6 +323,312 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -768,13 +1122,21 @@ index 20f0336..35754de 100644
 +    # Direct JSON-RPC 2.0 stdio transport (e.g. `agy acp --stdio`)
 +    # ------------------------------------------------------------------
 +
++    def _format_stderr_tail(self, max_lines: int = 8) -> str:
++        if not self._stdio_stderr_tail:
++            return ""
++        joined = " // ".join(list(self._stdio_stderr_tail)[-max_lines:])
++        return f" | stderr: {joined[-600:]}"
++
 +    def _stdio_rpc(
 +        self, method: str, params: dict[str, Any], *, timeout_sec: int | None = None
 +    ) -> tuple[dict[str, Any], str]:
 +        proc = self._stdio_proc
 +        q = self._stdio_queue
 +        if proc is None or q is None or proc.poll() is not None or proc.stdin is None:
-+            raise RuntimeError("agent needs reconnect: stdio process not running")
++            raise RuntimeError(
++                f"agent needs reconnect: stdio process not running{self._format_stderr_tail()}"
++            )
 +        self._rpc_id += 1
 +        req_id = self._rpc_id
 +        payload = json.dumps(
@@ -784,22 +1146,34 @@ index 20f0336..35754de 100644
 +            proc.stdin.write(payload + "\n")
 +            proc.stdin.flush()
 +        except OSError as exc:
-+            raise RuntimeError(f"agent needs reconnect: stdin write failed ({exc})") from exc
++            raise RuntimeError(
++                f"agent needs reconnect: stdin write failed ({exc}){self._format_stderr_tail()}"
++            ) from exc
 +
 +        deadline = time.monotonic() + (timeout_sec or self.config.timeout_sec)
 +        chunks: list[str] = []
 +        while True:
 +            remaining = deadline - time.monotonic()
 +            if remaining <= 0:
-+                raise RuntimeError(f"ACP stdio {method} timed out after {timeout_sec or self.config.timeout_sec}s")
++                raise RuntimeError(
++                    f"ACP stdio {method} timed out after {timeout_sec or self.config.timeout_sec}s"
++                    f"{self._format_stderr_tail()}"
++                )
 +            try:
 +                line = q.get(timeout=min(remaining, 5.0))
 +            except queue.Empty:
 +                if proc.poll() is not None:
-+                    raise RuntimeError(f"agent needs reconnect: process exited ({proc.returncode})")
++                    time.sleep(0.02)
++                    raise RuntimeError(
++                        f"agent needs reconnect: process exited ({proc.returncode})"
++                        f"{self._format_stderr_tail()}"
++                    )
 +                continue
 +            if line is None:
-+                raise RuntimeError("agent needs reconnect: stdout EOF")
++                time.sleep(0.02)
++                raise RuntimeError(
++                    f"agent needs reconnect: stdout EOF{self._format_stderr_tail()}"
++                )
 +            text = line.strip()
 +            if not text.startswith("{"):
 +                continue
@@ -864,7 +1238,9 @@ index 20f0336..35754de 100644
 +            if msg.get("id") == req_id:
 +                if "error" in msg:
 +                    err = msg["error"]
-+                    raise RuntimeError(f"ACP RPC error in {method}: {err}")
++                    raise RuntimeError(
++                        f"ACP RPC error in {method}: {err}{self._format_stderr_tail()}"
++                    )
 +                return msg.get("result") or {}, "".join(chunks)
 +
 +    def _ensure_stdio_proc(self) -> None:
@@ -899,6 +1275,7 @@ index 20f0336..35754de 100644
 +            bufsize=1,
 +        )
 +        q: queue.Queue[str | None] = queue.Queue()
++        err_tail: deque[str] = deque(maxlen=50)
 +
 +        def _stdout_pump() -> None:
 +            assert proc.stdout is not None
@@ -910,9 +1287,21 @@ index 20f0336..35754de 100644
 +            finally:
 +                q.put(None)
 +
++        def _stderr_pump() -> None:
++            assert proc.stderr is not None
++            try:
++                for line in proc.stderr:
++                    stripped = line.rstrip("\r\n")
++                    if stripped:
++                        err_tail.append(stripped[-400:])
++            except Exception:  # noqa: BLE001
++                pass
++
 +        threading.Thread(target=_stdout_pump, daemon=True).start()
++        threading.Thread(target=_stderr_pump, daemon=True).start()
 +        self._stdio_proc = proc
 +        self._stdio_queue = q
++        self._stdio_stderr_tail = err_tail
 +
 +        self._stdio_rpc(
 +            "initialize",

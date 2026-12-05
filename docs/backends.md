@@ -9,9 +9,9 @@ agy models must be exact members of their current bounded local CLI catalogs.
 
 ## Hunt
 
-Generation, history comparison, and review accept `codex`, `kimi`, `grok`, or
-`claude`. The default is Codex with its current configured model and reasoning
-effort:
+Generation, history comparison, and review accept `codex`, `kimi`, `grok`,
+`agy`, or `claude`. The default is Codex with its current configured model and
+reasoning effort:
 
 ```bash
 ./hunt.sh
@@ -55,6 +55,11 @@ HUNT_MODEL=grok-4.7 \
 HUNT_REASONING_EFFORT=high \
 ./hunt.sh
 
+HUNT_PROVIDER=agy \
+HUNT_MODEL=gemini-4-neon-high \
+HUNT_REASONING_EFFORT=high \
+./hunt.sh
+
 HUNT_PROVIDER=claude \
 HUNT_MODEL=sonnet \
 HUNT_REASONING_EFFORT=high \
@@ -62,12 +67,14 @@ HUNT_REASONING_EFFORT=high \
 ```
 
 These spellings are adapter inputs only. The checks did not query Codex, Kimi,
-Grok, or Claude for model availability, account entitlement, or capacity.
+Grok, or Claude for model availability, account entitlement, or capacity; agy
+checks local `agy models` membership without establishing account entitlement
+or capacity.
 
 The accepted explicit reasoning values are a conservative verified subset:
-Codex `high|xhigh`, Grok `high`, Claude `low|medium|high|xhigh|max`, and no
-value for Kimi. Other explicit values fail before executable lookup. Omission
-continues to use the CLI default.
+Codex `high|xhigh`, Grok `high`, agy `low|medium|high|xhigh|max`, Claude
+`low|medium|high|xhigh|max`, and no value for Kimi. Other explicit values fail
+before executable lookup. Omission continues to use the CLI default.
 
 Kimi CLI `0.31.1` has no reasoning flag; setting
 `HUNT_REASONING_EFFORT` with `HUNT_PROVIDER=kimi` fails preflight. Per-seat
@@ -84,11 +91,13 @@ HUNT_REVIEW_REASONING_EFFORT_1=high \
 
 Selector, prescreen, external prior-work research, and report assembly retain
 the existing `AGENT_CMD` / `FRONT_CMD` / `BACK_CMD` process interface. These
-variables never enter internal stages, and `HUNT_PROVIDER` does not change
-their Codex default. A host without Codex must set `AGENT_CMD` or both
-`FRONT_CMD` and `BACK_CMD` to a prompt-taking command that satisfies the
-external stage's file contract; with `HUNT_PROVIDER=kimi` and no Codex
-executable on `PATH`, Hunt defaults `AGENT_CMD` to the kimi CLI. A Kimi
+variables never enter internal stages. With `HUNT_PROVIDER=agy` and unset
+`AGENT_CMD`, Hunt defaults `AGENT_CMD` to `./agy-worker.sh` and forwards
+`AGY_MODEL` and `AGY_EFFORT` from `HUNT_MODEL` and `HUNT_REASONING_EFFORT`;
+with `HUNT_PROVIDER=kimi` and no Codex executable on `PATH`, Hunt defaults
+`AGENT_CMD` to the kimi CLI; otherwise `AGENT_CMD` defaults to Codex. A host
+without Codex must set `AGENT_CMD` or both `FRONT_CMD` and `BACK_CMD` to a
+prompt-taking command that satisfies the external stage's file contract. A Kimi
 command shape is:
 
 ```bash
@@ -159,10 +168,17 @@ The wrapper accepts explicit `CLAUDE_REASONING_EFFORT` values
 `low|medium|high|xhigh|max`; omission uses the Claude CLI default, and every
 other value fails before Claude starts.
 
+`agy-worker.sh` supplies the external file contract for Agy. Portable internal
+Agy stages use grammar `agy-portable-v2` and require an explicit catalog
+`HUNT_MODEL`. External stages default `AGY_MODEL` to `gemini-4-neon-high` when
+both `AGY_MODEL` and `AGY_EFFORT` are omitted, map `AGY_EFFORT` values
+`low|medium|high|xhigh` to `gemini-4-neon-<effort>` when `AGY_MODEL` is
+omitted, and require an explicit `AGY_MODEL` when `AGY_EFFORT=max`.
+
 ## AwR Sidecar
 
-AwR adds `opencode`, `agy`, and `claude`. Codex with its current CLI
-configuration remains the default:
+AwR adds `opencode` alongside `codex`, `kimi`, `grok`, `agy`, and `claude`.
+Codex with its current CLI configuration remains the default:
 
 ```bash
 SIDE_POLL_SEC=0 ./awr-side.sh
@@ -211,7 +227,7 @@ not an OpenCode or agy Anthropic-family model string.
 
 ## Agy Structured JSON Transport
 
-Agy AwR requires Agy 1.1.8+ and an explicit catalog model. The host probes
+Agy Hunt and AwR stages require Agy 1.1.8+ and an explicit catalog model. The host probes
 `agy --version` during preflight and immediately before launch; an unavailable
 CLI, malformed version, or version below 1.1.8 at either check prevents
 workload execution.

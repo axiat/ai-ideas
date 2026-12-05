@@ -46,7 +46,10 @@ if [ -n "$effort" ]; then
   if [ -z "${AGY_MODEL:-}" ]; then
     case "$effort" in
       low|medium|high|xhigh) model="gemini-4-neon-${effort}" ;;
-      max) model="gemini-4-neon" ;;
+      max)
+        echo "agy-worker: AGY_EFFORT=max requires an explicit AGY_MODEL" >&2
+        exit 2
+        ;;
     esac
   fi
   case "$model" in

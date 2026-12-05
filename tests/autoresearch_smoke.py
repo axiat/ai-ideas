@@ -36,7 +36,6 @@ try:
     )
     from autoresearch.loop_controller import (
         _parse_codex_audit_flags,
-        evaluate_brief_with_autoresearchclaw,
         run_cycle,
         update_coscientist_hypothesis_outcome,
     )
@@ -69,7 +68,6 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 tests/autorese
     )
     from autoresearch.loop_controller import (
         _parse_codex_audit_flags,
-        evaluate_brief_with_autoresearchclaw,
         run_cycle,
         update_coscientist_hypothesis_outcome,
     )
@@ -639,7 +637,8 @@ cosci_db = pathlib.Path({str(cosci_db)!r})
 compact_db = pathlib.Path({str(compact_db)!r})
 brief = export_from_coscientist(cosci_db, limit=1, harness="robomme", backend="colab")[0]
 
-# 1. Fail-closed check when dataset is absent and allow_synthetic_dataset=False
+# 1. Fail-closed check when dataset is absent and allow_synthetic_dataset=False:
+# Missing dataset is an infrastructure error (`decision == "ERROR"`), NOT a scientific `PIVOT`!
 res_fail = evaluate_brief_with_autoresearchclaw(
     brief,
     harness="robomme",
@@ -652,9 +651,15 @@ res_fail = evaluate_brief_with_autoresearchclaw(
     colab_proxy_url="http://127.0.0.1:7897",
     db_path=compact_db,
     cosci_db=cosci_db,
+    output_dir=pathlib.Path({str(root)!r}) / "eval_fail_missing_ds",
 )
-assert res_fail["decision"] == "PIVOT", res_fail
+assert res_fail["decision"] == "ERROR", res_fail
 assert "RoboMME proxy dataset not found" in res_fail["diagnosis"], res_fail
+assert res_fail["coscientist_writeback"]["new_state"] == "in_tournament", res_fail
+still_untested = export_from_coscientist(
+    cosci_db, limit=5, only_untested=True, compact_db=compact_db, harness="robomme", backend="colab"
+)
+assert len(still_untested) == 1, still_untested
 
 # 2. Headless Colab staged proxy tarball upload + setup_script unpack + PyTorch execution (allow_synthetic_dataset=False!)
 staged_tar = pathlib.Path({str(root)!r}) / "staged-robomme-proxy.tar.gz"
@@ -692,6 +697,7 @@ res_ok = evaluate_brief_with_autoresearchclaw(
     colab_proxy_url="http://127.0.0.1:7897",
     db_path=compact_db,
     cosci_db=cosci_db,
+    output_dir=pathlib.Path({str(root)!r}) / "eval_ok_staged_ds",
 )
 print("E2E_COLAB_RESULT:" + json.dumps(res_ok))
 """
@@ -1154,6 +1160,330 @@ def get_harness(): return MiniLm()
 
         ok, msg = prepare_eval.verify_seal()
         self.assertTrue(ok, msg)
+
+    def test_infra_error_non_poisoning_pref_dedup_local_unpack_and_preflight_vram_guard(
+        self,
+    ) -> None:
+        import io
+        import tarfile
+        from unittest import mock
+
+        from autoresearch.colab_bridge import (
+            normalize_colab_drive_queue_dir,
+            resolve_drive_dataset_dest,
+        )
+        from autoresearch.export_experiment_brief import resolve_cosci_db_for_harness
+        from autoresearch.harnesses.robomme.plugin import (
+            ensure_local_robomme_proxy_unpacked,
+        )
+        from autoresearch.loop_controller import (
+            _build_empirical_preferences_text,
+            _classify_sandbox_failure,
+            evaluate_brief_with_autoresearchclaw as eval_brief_fn,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. [LOW] Rebuild idempotency when ledger.tsv has custom project `source` values
+            ledger = root / "ledger.tsv"
+            ledger.write_text(
+                "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory\n"
+                "2026-12-01\tmy_custom_project\tVLA - Architecture\t"
+                "Project-tagged VLA memory idea\taccept-w-rev\tReason\tlow\tdesign-fixable\n",
+                encoding="utf-8",
+            )
+            db = root / "compact_rebuild.sqlite3"
+            build_compact_index(db_path=db, ledger_path=ledger, awr_dir=None)
+            # Second rebuild MUST NOT fail with UNIQUE constraint on `ledger:r000002`!
+            stats2 = build_compact_index(db_path=db, ledger_path=ledger, awr_dir=None)
+            self.assertEqual(stats2["ledger_indexed"], 1)
+
+            # 2. [HIGH-5] ERROR runs do not poison memory_items or preferences, and preferences deduplicate by item_id
+            record_empirical_outcome(
+                run_id="r-err-1",
+                item_id="cosci:h_retry",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=None,
+                hypothesis_title="Retryable Hypothesis",
+                source_framework="co-scientist",
+                target_repo="ssh3:/repo",
+                eval_mode="feature-proxy",
+                stage15_decision="ERROR",
+                failure_diagnosis="SSH timed out",
+                db_path=db,
+            )
+            self.assertEqual(search_memory("Retryable Hypothesis", db_path=db), [])
+            self.assertEqual(_build_empirical_preferences_text(db, domain="robomme"), "")
+
+            record_empirical_outcome(
+                run_id="r-old",
+                item_id="cosci:h_retry",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.901,
+                hypothesis_title="Retryable Hypothesis",
+                source_framework="co-scientist",
+                target_repo="ssh3:/repo",
+                eval_mode="feature-proxy",
+                stage15_decision="REFINE",
+                failure_diagnosis="First valid run",
+                db_path=db,
+            )
+            record_empirical_outcome(
+                run_id="r-latest",
+                item_id="cosci:h_retry",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.945,
+                hypothesis_title="Retryable Hypothesis",
+                source_framework="co-scientist",
+                target_repo="ssh3:/repo",
+                eval_mode="feature-proxy",
+                stage15_decision="PROCEED",
+                failure_diagnosis="Second valid run",
+                db_path=db,
+            )
+            prefs = _build_empirical_preferences_text(db, domain="robomme")
+            self.assertEqual(prefs.count("Retryable Hypothesis"), 1)
+            self.assertIn("0.94500", prefs)
+            self.assertNotIn("0.90100", prefs)
+            self.assertNotIn("SSH timed out", prefs)
+
+            # Candidate invariant errors classify as 'candidate', while timeouts/missing-ds classify as 'infra'
+            class _StubRes:
+                def __init__(self, rc: int, stderr: str, timed_out: bool = False) -> None:
+                    self.returncode = rc
+                    self.stdout = ""
+                    self.stderr = stderr
+                    self.timed_out = timed_out
+
+            self.assertEqual(
+                _classify_sandbox_failure(_StubRes(1, "RuntimeError: CAUSAL_LEAKAGE_DETECTED")),
+                "candidate",
+            )
+            self.assertEqual(
+                _classify_sandbox_failure(_StubRes(1, "RuntimeError: LATENCY_BUDGET_EXCEEDED")),
+                "candidate",
+            )
+            self.assertEqual(
+                _classify_sandbox_failure(_StubRes(-1, "SSH timed out", timed_out=True)),
+                "infra",
+            )
+
+            # 3. [MEDIUM-2] Multi-account Drive disambiguation + My Drive root guard + .ipynb worker export
+            fake_home = root / "home"
+            gmail_md = fake_home / "Library" / "CloudStorage" / "GoogleDrive-drcxqn@gmail.com" / "My Drive"
+            usc_md = fake_home / "Library" / "CloudStorage" / "GoogleDrive-qinningx@usc.edu" / "My Drive"
+            gmail_md.mkdir(parents=True)
+            usc_md.mkdir(parents=True)
+
+            self.assertEqual(
+                normalize_colab_drive_queue_dir(gmail_md, home=fake_home),
+                gmail_md.resolve() / "autoresearch" / "colab_queue",
+            )
+            self.assertEqual(
+                resolve_drive_dataset_dest(
+                    "robomme-proxy.tar.gz",
+                    account_hint="qinningx@usc.edu",
+                    home=fake_home,
+                ),
+                usc_md.resolve() / "autoresearch" / "datasets" / "robomme-proxy.tar.gz",
+            )
+            wp = write_colab_drive_worker(gmail_md, home=fake_home)
+            self.assertEqual(wp.parent, gmail_md.resolve() / "autoresearch" / "colab_queue")
+            self.assertTrue((wp.parent / "colab_worker.ipynb").is_file())
+
+            # 4. [MEDIUM-4] & [MEDIUM-6] Custom plugin Co-Scientist DB resolution + domain-scoped only_untested
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            custom_pdir = root / "custom_dom"
+            custom_pdir.mkdir()
+            (custom_pdir / "cand.py").write_text("X = 1\n", encoding="utf-8")
+            custom_cosci_dir = root / "custom_cosci_store"
+            custom_cosci_dir.mkdir()
+            (custom_pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{custom_cosci_dir.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (custom_pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class CustomDom(HarnessPlugin):\n"
+                "    name = 'custom_dom'\n"
+                "    default_theme = 'Systems'\n"
+                "    default_goal = 'Optimize custom_dom latency'\n"
+                "    default_query = 'custom_dom'\n"
+                "    awr_theme_keywords = ('Systems',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'lat_ms'\n"
+                "    metric_direction = 'minimize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='local'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='local'): return 'custom_dom'\n"
+                "    def target_repo_label(self, backend='local'): return 'custom_dom'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return ''\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw): return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a < b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['lat_ms'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['lat_ms'])\n"
+                "def get_harness(): return CustomDom()\n",
+                encoding="utf-8",
+            )
+            c_plugin = load_harness(str(custom_pdir))
+            resolved_db = resolve_cosci_db_for_harness(c_plugin)
+            self.assertEqual(resolved_db, (custom_cosci_dir / "co_scientist.db").resolve())
+
+            cconn = sqlite3.connect(str(resolved_db))
+            cconn.executescript(schema_sql)
+            with cconn:
+                cconn.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_cd', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'Optimize custom_dom latency', '{}', '{}', 1000, 1.0)"
+                )
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h_shared', 's_cd', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', 'CustomDom Kernel', 'Summary', 'Body', '', 1240.0, 2, 'in_tournament')"
+                )
+            cconn.close()
+            # Record run in ANOTHER domain ('other_dom'): must still be untested for 'custom_dom'!
+            record_empirical_outcome(
+                run_id="r-other-dom",
+                item_id="cosci:h_shared",
+                domain="other_dom",
+                backend="local",
+                primary_metric_key="lat_ms",
+                primary_metric_value=1.5,
+                hypothesis_title="CustomDom Kernel",
+                source_framework="co-scientist",
+                target_repo="other_dom",
+                eval_mode="bench",
+                stage15_decision="PROCEED",
+                db_path=db,
+            )
+            exported_cd = export_from_coscientist(
+                cosci_db=None, only_untested=True, compact_db=db, harness=c_plugin
+            )
+            self.assertEqual([b["item_id"] for b in exported_cd], ["cosci:h_shared"])
+
+            # 5. [MEDIUM-5] Automatic unpacking of locally staged robomme-proxy.tar.gz with marker check
+            tar_fp = root / "local-robomme-proxy.tar.gz"
+            with tarfile.open(tar_fp, "w:gz", compresslevel=1) as tf:
+                payload = b"npz-stub"
+                ti = tarfile.TarInfo(name="PatternLock/train/episode_000.npz")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            unpack_target = root / "unpacked_robomme"
+            with mock.patch.dict(os.environ, {"ROBOMME_PROXY_TAR_GZ": str(tar_fp)}):
+                out_unpacked = ensure_local_robomme_proxy_unpacked(target_dir=unpack_target)
+                self.assertEqual(out_unpacked, unpack_target.resolve())
+                self.assertTrue((unpack_target / "PatternLock" / "train" / "episode_000.npz").is_file())
+                self.assertEqual(
+                    (unpack_target / ".robomme-proxy.staged").read_text(encoding="utf-8").strip(),
+                    str(tar_fp.stat().st_size),
+                )
+
+            # 6. [MEDIUM-6] prepare_eval --mode preflight skips Vulkan probe when free VRAM < min_free_vram_mb
+            ds_stub = root / "ds_stub"
+            ds_stub.mkdir()
+            preflight_out = root / "preflight_out"
+            with (
+                mock.patch.object(prepare_eval, "query_gpu_free_mb", return_value=(4096, 24564, "RTX 4090")),
+                mock.patch.object(
+                    prepare_eval,
+                    "check_offscreen_render_variance",
+                    side_effect=AssertionError("Vulkan GPU probe must NOT run when free VRAM is below threshold"),
+                ),
+            ):
+                rc_pf = prepare_eval.main(
+                    [
+                        "--mode",
+                        "preflight",
+                        "--dataset-root",
+                        str(ds_stub),
+                        "--output-dir",
+                        str(preflight_out),
+                        "--min-free-vram-mb",
+                        "8000",
+                        "--allow-local-tmp",
+                    ]
+                )
+            self.assertEqual(rc_pf, 0)
+
+            # 7. [MEDIUM-6] Non-VLA `closed_loop_summary.json` omits VLA-only keys (`memory_gain_pct`, `val_action_mse`) and keeps `metrics`
+            (custom_pdir / "rc.yaml").write_text(
+                "project:\n  name: cd\n  mode: full-auto\n"
+                "research:\n  topic: cd\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: sandbox\n",
+                encoding="utf-8",
+            )
+            (custom_pdir / "plugin.py").write_text(
+                (custom_pdir / "plugin.py")
+                .read_text(encoding="utf-8")
+                .replace(
+                    "def stage_iteration_project(self, d, **kw): return {'entry_point': 'main.py'}",
+                    "def stage_iteration_project(self, d, **kw):\n"
+                    "        d.mkdir(parents=True, exist_ok=True)\n"
+                    "        (d / 'main.py').write_text(\"print('lat_ms: 0.42')\\n\", encoding='utf-8')\n"
+                    "        return {'entry_point': 'main.py'}",
+                ),
+                encoding="utf-8",
+            )
+            c_plugin_live = load_harness(str(custom_pdir))
+            fake_bin = root / "fake_acp_bin"
+            fake_bin.mkdir()
+            fake_agy_cd = fake_bin / "agy"
+            fake_agy_cd.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '```python\\nX = 2\\n```'}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_agy_cd.chmod(0o755)
+            out_cd = root / "cd_eval_out"
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ):
+                res_cd = eval_brief_fn(
+                    exported_cd[0],
+                    harness=c_plugin_live,
+                    backend="local",
+                    max_iterations=1,
+                    db_path=db,
+                    output_dir=out_cd,
+                )
+            self.assertEqual(res_cd["decision"], "PROCEED")
+            self.assertNotIn("memory_gain_pct", res_cd)
+            self.assertNotIn("val_action_mse", res_cd)
+            self.assertAlmostEqual(float(res_cd["metrics"]["lat_ms"]), 0.42, places=4)
+            # Also verified unified cosci_db resolution updated `s_cd` / `h_shared` in `custom_cosci_dir/co_scientist.db`!
+            self.assertEqual(res_cd["coscientist_writeback"]["new_state"], "pinned")
 
 
 if __name__ == "__main__":

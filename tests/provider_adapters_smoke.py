@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import time
@@ -1050,6 +1051,62 @@ class PortableAgentSmoke(unittest.TestCase):
             self.assertEqual(caught.exception.code, "timeout")
             time.sleep(1.0)
             self.assertFalse(delayed.exists())
+
+    def test_agy_worker_and_hunt_effort_forwarding_and_max_rejection(self):
+        hunt_txt = (ROOT / "hunt.sh").read_text(encoding="utf-8")
+        self.assertIn('AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-}}"', hunt_txt)
+        self.assertIn(
+            'AGY_EFFORT="${AGY_EFFORT:-${HUNT_REASONING_EFFORT:-}}"',
+            hunt_txt,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            fake_bin_dir = root / "bin"
+            fake_bin_dir.mkdir()
+            fake_agy = fake_bin_dir / "agy"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "print(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            mirror = root / "mirror"
+            mirror.mkdir()
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{fake_bin_dir}{os.pathsep}{base_env.get('PATH', '')}"
+            base_env["AGY_REPO"] = str(mirror)
+            base_env["AGY_LAUNCH_ROOT"] = str(mirror)
+            base_env.pop("AGY_MODEL", None)
+            base_env.pop("AGY_EFFORT", None)
+
+            # 1. `AGY_MODEL=""` + `AGY_EFFORT=low|medium|xhigh` (as passed by hunt.sh) maps to gemini-4-neon-<tier>
+            for tier in ("low", "medium", "xhigh"):
+                env = dict(base_env, AGY_MODEL="", AGY_EFFORT=tier)
+                cp = subprocess.run(
+                    [str(ROOT / "agy-worker.sh"), "hello"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stderr)
+                argv = json.loads(cp.stdout.strip())
+                self.assertEqual(argv[argv.index("--model") + 1], f"gemini-4-neon-{tier}")
+                self.assertEqual(argv[argv.index("--effort") + 1], tier)
+
+            # 2. `AGY_EFFORT=max` without `AGY_MODEL` must fail with exit 2 instead of mapping to nonexistent `gemini-4-neon`
+            cp_max = subprocess.run(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=dict(base_env, AGY_MODEL="", AGY_EFFORT="max"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_max.returncode, 2)
+            self.assertIn("AGY_EFFORT=max requires an explicit AGY_MODEL", cp_max.stderr)
 
 
 if __name__ == "__main__":
