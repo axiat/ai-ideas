@@ -229,6 +229,7 @@ def _load_and_customize_rc_config(
     colab_high_mem: bool | None = None,
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
+    colab_state_file: pathlib.Path | str | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
     colab_account_hint: str = "",
@@ -247,8 +248,11 @@ def _load_and_customize_rc_config(
     eff_opts = dict(eval_options or {})
     if colab_account_hint:
         eff_opts.setdefault("account_hint", colab_account_hint)
-    if colab_drive_root:
-        eff_opts.setdefault("drive_root", colab_drive_root)
+    eff_env_drive = (
+        colab_drive_root or os.environ.get("COLAB_DRIVE_ROOT", "").strip() or None
+    )
+    if eff_env_drive:
+        eff_opts.setdefault("drive_root", eff_env_drive)
 
     if norm_backend == "local":
         sb_cfg = dataclasses.replace(
@@ -278,6 +282,11 @@ def _load_and_customize_rc_config(
             updates["session_name"] = colab_session
         if colab_keep_alive is not None:
             updates["keep_alive"] = bool(colab_keep_alive)
+        if colab_state_file is not None:
+            raw_sf = str(colab_state_file).strip()
+            updates["state_file"] = (
+                str(pathlib.Path(raw_sf).expanduser().resolve()) if raw_sf else ""
+            )
         if colab_proxy_url is not None:
             updates["proxy_url"] = colab_proxy_url
         if updates:
@@ -774,6 +783,8 @@ def evaluate_brief_with_autoresearchclaw(
     colab_high_mem: bool | None = None,
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
+    colab_state_file: pathlib.Path | str | None = None,
+    colab_session_tracker: list[str] | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
     colab_account_hint: str = "",
@@ -800,8 +811,11 @@ def evaluate_brief_with_autoresearchclaw(
     }
     if colab_account_hint:
         eval_options["account_hint"] = colab_account_hint
-    if colab_drive_root:
-        eval_options["drive_root"] = colab_drive_root
+    eff_drive_opt = (
+        colab_drive_root or os.environ.get("COLAB_DRIVE_ROOT", "").strip() or None
+    )
+    if eff_drive_opt:
+        eval_options["drive_root"] = eff_drive_opt
     if min_free_vram_mb is not None:
         eval_options["min_free_vram_mb"] = min_free_vram_mb
 
@@ -827,6 +841,7 @@ def evaluate_brief_with_autoresearchclaw(
         colab_high_mem=colab_high_mem,
         colab_session=colab_session,
         colab_keep_alive=colab_keep_alive,
+        colab_state_file=colab_state_file,
         colab_proxy_url=colab_proxy_url,
         colab_drive_root=colab_drive_root,
         colab_account_hint=colab_account_hint,
@@ -998,6 +1013,10 @@ def evaluate_brief_with_autoresearchclaw(
     finally:
         acp.close()
         if sandbox is not None:
+            if colab_session_tracker is not None:
+                for prov_sess in getattr(sandbox, "_provisioned_sessions", ()) or ():
+                    if prov_sess and prov_sess not in colab_session_tracker:
+                        colab_session_tracker.append(str(prov_sess))
             close_fn = getattr(sandbox, "close", None)
             if callable(close_fn):
                 close_fn()
@@ -1205,7 +1224,7 @@ def run_cycle(
 
     cycle_id = f"cycle-{plugin.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     work_dir = (
-        pathlib.Path(cycle_output_dir)
+        pathlib.Path(cycle_output_dir).expanduser().resolve()
         if cycle_output_dir is not None
         else (ROOT / "tmp" / "autoresearch_cycles" / cycle_id)
     )
@@ -1308,6 +1327,8 @@ def run_cycle(
         stopped_early = False
 
         round_shared_colab_session: str | None = None
+        round_shared_state_file: pathlib.Path | None = None
+        round_provisioned_sessions: list[str] = []
         eff_colab_session = colab_session
         eff_colab_keep = colab_keep_alive
         if (
@@ -1318,6 +1339,7 @@ def run_cycle(
             and colab_keep_alive is None
         ):
             round_shared_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
+            round_shared_state_file = work_dir / f"_round_{round_idx}_colab_sessions.json"
             eff_colab_session = round_shared_colab_session
             eff_colab_keep = True
 
@@ -1351,11 +1373,16 @@ def run_cycle(
                     "db_path": db_path,
                     "cosci_db": eff_cosci_db,
                 }
+                if round_shared_colab_session is not None:
+                    eval_kwargs["colab_state_file"] = round_shared_state_file
+                    eval_kwargs["colab_session_tracker"] = round_provisioned_sessions
                 if pass_eval_output_dir:
                     eval_kwargs["output_dir"] = (
                         work_dir / f"round_{round_idx}_eval_{eval_idx}"
                     )
                 res = eval_fn(brief, **eval_kwargs)
+                if round_shared_colab_session is not None and round_provisioned_sessions:
+                    eff_colab_session = round_provisioned_sessions[-1]
                 eval_results.append(res)
                 dec = str(res.get("decision") or "PIVOT").upper()
                 counts[dec] = counts.get(dec, 0) + 1
@@ -1379,14 +1406,26 @@ def run_cycle(
                     plugin,
                     norm_backend,
                     colab_gpu=colab_gpu,
+                    colab_state_file=round_shared_state_file,
                     colab_proxy_url=colab_proxy_url,
-                    project_root=work_dir.expanduser().resolve()
-                    if cycle_output_dir is not None
-                    else ROOT,
+                    project_root=work_dir if cycle_output_dir is not None else ROOT,
                 )
-                ColabCliSandbox.stop_named_session(
-                    cleanup_cfg.experiment.colab_cli, round_shared_colab_session
-                )
+                for sess_to_stop in dict.fromkeys(
+                    [round_shared_colab_session, *round_provisioned_sessions]
+                ):
+                    ColabCliSandbox.stop_named_session(
+                        cleanup_cfg.experiment.colab_cli, sess_to_stop
+                    )
+                if round_shared_state_file is not None:
+                    for sf_tmp in (
+                        round_shared_state_file,
+                        pathlib.Path(f"{round_shared_state_file}.lock"),
+                    ):
+                        try:
+                            if sf_tmp.exists():
+                                sf_tmp.unlink()
+                        except OSError:
+                            pass
 
         round_reports.append(
             {

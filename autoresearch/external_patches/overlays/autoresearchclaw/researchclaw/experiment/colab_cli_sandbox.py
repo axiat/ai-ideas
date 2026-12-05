@@ -148,10 +148,20 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
     }
 
 
+class _SessionLostDuringBootstrapError(RuntimeError):
+    """Raised when an attached or cached Colab session 404s/expires during bootstrap."""
+
+
 def _is_session_lost_upload(sess_name: str, diag_lower: str) -> bool:
     if f"session '{sess_name.lower()}' not found" in diag_lower:
         return True
     return any(tok in diag_lower for tok in _SESSION_LOST_UPLOAD_TOKENS)
+
+
+def _is_session_lost_diag(sess_name: str, diag_lower: str) -> bool:
+    return _is_session_lost_upload(sess_name, diag_lower) or any(
+        tok in diag_lower for tok in _SESSION_LOST_EXEC_TOKENS
+    )
 
 _CACHED_AUTO_PROXY: str | None = None
 _AUTO_PROXY_PROBED: bool = False
@@ -385,6 +395,7 @@ class ColabCliSandbox:
         self._session_setup_done: bool = False
         self._allocated_hardware: str = ""
         self._invalidated_attached_sessions: set[str] = set()
+        self._provisioned_sessions: list[str] = []
 
         ColabCliSandbox._live_instances = [
             r for r in ColabCliSandbox._live_instances if r() is not None
@@ -847,8 +858,16 @@ class ColabCliSandbox:
 
     def _ensure_session(self) -> str:
         if self._active_session:
-            self._run_session_bootstrap_once(self._active_session)
-            return self._active_session
+            try:
+                self._run_session_bootstrap_once(self._active_session)
+                return self._active_session
+            except _SessionLostDuringBootstrapError as exc:
+                logger.warning(
+                    "Colab session %s lost during bootstrap (%s); invalidating...",
+                    self._active_session,
+                    exc,
+                )
+                self._invalidate_dead_session()
 
         # Attach to an existing user-managed or round-shared session if present
         if (
@@ -866,8 +885,16 @@ class ColabCliSandbox:
                     self._active_session = self.config.session_name
                     self._owns_session = False
                     self._allocated_hardware = "attached"
-                    self._run_session_bootstrap_once(self._active_session)
-                    return self._active_session
+                    try:
+                        self._run_session_bootstrap_once(self._active_session)
+                        return self._active_session
+                    except _SessionLostDuringBootstrapError as exc:
+                        logger.warning(
+                            "Attached Colab session %s lost during bootstrap (%s); re-provisioning isolated session...",
+                            self.config.session_name,
+                            exc,
+                        )
+                        self._invalidate_dead_session()
             else:
                 cp_def = self._run_colab(
                     ["sessions"], timeout_sec=30, state_file_override=None
@@ -889,8 +916,16 @@ class ColabCliSandbox:
                     self._active_session = self.config.session_name
                     self._owns_session = False
                     self._allocated_hardware = "attached"
-                    self._run_session_bootstrap_once(self._active_session)
-                    return self._active_session
+                    try:
+                        self._run_session_bootstrap_once(self._active_session)
+                        return self._active_session
+                    except _SessionLostDuringBootstrapError as exc:
+                        logger.warning(
+                            "Attached Colab session %s lost during bootstrap (%s); re-provisioning isolated session...",
+                            self.config.session_name,
+                            exc,
+                        )
+                        self._invalidate_dead_session()
 
         attached_invalidated = bool(
             self.config.session_name
@@ -942,6 +977,8 @@ class ColabCliSandbox:
                 if cp_new.returncode == 0:
                     self._active_session = sess_name
                     self._owns_session = True
+                    if sess_name not in self._provisioned_sessions:
+                        self._provisioned_sessions.append(sess_name)
                     self._allocated_hardware = hw_val or "CPU"
                     logger.info(
                         "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
@@ -1176,20 +1213,28 @@ class ColabCliSandbox:
                 skip_if_exists=entry_marker,
             )
             if cp_boot.returncode != 0:
-                raise RuntimeError(
+                boot_diag = f"{cp_boot.stdout}\n{cp_boot.stderr}"
+                msg = (
                     f"Colab bootstrap upload ({src_path.name} -> {remote_dst}) failed on {sess_name}: "
                     f"{(cp_boot.stderr or cp_boot.stdout)[-400:]}"
                 )
+                if _is_session_lost_diag(sess_name, boot_diag.lower()):
+                    raise _SessionLostDuringBootstrapError(msg)
+                raise RuntimeError(msg)
         if self.config.packages:
             cp_pkg = self._run_colab(
                 ["install", "-s", sess_name, *self.config.packages],
                 timeout_sec=max(300.0, float(self.config.timeout_sec)),
             )
             if cp_pkg.returncode != 0:
-                raise RuntimeError(
+                pkg_diag = f"{cp_pkg.stdout}\n{cp_pkg.stderr}"
+                msg = (
                     f"Colab package install failed on {sess_name}: "
                     f"{(cp_pkg.stderr or cp_pkg.stdout)[-400:]}"
                 )
+                if _is_session_lost_diag(sess_name, pkg_diag.lower()):
+                    raise _SessionLostDuringBootstrapError(msg)
+                raise RuntimeError(msg)
         if self.config.setup_script.strip():
             cp_set = self._exec_inline_python(
                 sess_name,
@@ -1199,10 +1244,14 @@ class ColabCliSandbox:
                 timeout_sec=max(300.0, float(self.config.timeout_sec)),
             )
             if cp_set.returncode != 0:
-                raise RuntimeError(
+                set_diag = f"{cp_set.stdout}\n{cp_set.stderr}"
+                msg = (
                     f"Colab setup_script failed on {sess_name}: "
                     f"{(cp_set.stderr or cp_set.stdout)[-400:]}"
                 )
+                if _is_session_lost_diag(sess_name, set_diag.lower()):
+                    raise _SessionLostDuringBootstrapError(msg)
+                raise RuntimeError(msg)
         self._session_setup_done = True
 
     def _execute_staged_dir(

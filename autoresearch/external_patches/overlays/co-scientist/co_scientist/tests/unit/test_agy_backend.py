@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -185,6 +186,14 @@ def test_sanitize_gemini_schema_non_int_str_const_and_multi_element_numeric_enum
                 "mixed_num_enum": {"enum": [1, 2.5]},
                 "bool_enum": {"enum": [True, False]},
                 "str_enum": {"type": "string", "enum": ["fast", "accurate"]},
+                "nullable_str_enum": {"enum": ["fast", "accurate", None]},
+                "nullable_int_enum": {"enum": [1, 2, None]},
+                "null_only_enum": {"enum": [None]},
+                "empty_enum": {"enum": []},
+                "hetero_enum": {"enum": [1, "two"]},
+                "nonfinite_num_enum": {"enum": [1.0, float("inf"), float("nan")]},
+                "order_min_before_enum": {"minimum": 5, "enum": [2, 4, 6]},
+                "order_enum_before_min": {"enum": [2, 4, 6], "minimum": 5},
             },
         }
     )
@@ -201,6 +210,15 @@ def test_sanitize_gemini_schema_non_int_str_const_and_multi_element_numeric_enum
     assert props["mixed_num_enum"] == {"type": "number", "minimum": 1, "maximum": 2.5}
     assert props["bool_enum"] == {"type": "boolean"}
     assert props["str_enum"] == {"type": "string", "enum": ["fast", "accurate"]}
+    assert props["nullable_str_enum"] == {"type": "string", "enum": ["fast", "accurate"]}
+    assert props["nullable_int_enum"] == {"type": "integer", "minimum": 1, "maximum": 2}
+    assert props["null_only_enum"] == {}
+    assert props["empty_enum"] == {}
+    assert props["hetero_enum"] == {}
+    assert props["nonfinite_num_enum"] == {"type": "number", "minimum": 1.0, "maximum": 1.0}
+    assert props["order_min_before_enum"] == {"type": "integer", "minimum": 5, "maximum": 6}
+    assert props["order_enum_before_min"] == {"type": "integer", "minimum": 5, "maximum": 6}
+    json.dumps(cleaned, allow_nan=False)
 
 
 def test_agy_omits_conflicting_effort_flag_when_model_id_has_tier_suffix(tmp_path: Path) -> None:

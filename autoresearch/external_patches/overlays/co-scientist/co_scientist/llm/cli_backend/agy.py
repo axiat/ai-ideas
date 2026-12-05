@@ -245,6 +245,17 @@ def _clean_node(node: Any) -> Any:
     if not isinstance(node, dict):
         return node
     out: dict[str, Any] = {}
+
+    def _tighten_min(val: int | float) -> None:
+        if isinstance(val, bool) or not math.isfinite(val):
+            return
+        out["minimum"] = max(out["minimum"], val) if "minimum" in out else val
+
+    def _tighten_max(val: int | float) -> None:
+        if isinstance(val, bool) or not math.isfinite(val):
+            return
+        out["maximum"] = min(out["maximum"], val) if "maximum" in out else val
+
     for k, v in node.items():
         if k in ("$schema", "default", "additionalProperties", "title"):
             continue
@@ -253,14 +264,13 @@ def _clean_node(node: Any) -> Any:
                 out.setdefault("type", "boolean")
                 continue
             if isinstance(v, int):
-                out["minimum"] = v
-                out["maximum"] = v
+                _tighten_min(v)
+                _tighten_max(v)
                 out.setdefault("type", "integer")
                 continue
             if isinstance(v, float):
-                if math.isfinite(v):
-                    out["minimum"] = v
-                    out["maximum"] = v
+                _tighten_min(v)
+                _tighten_max(v)
                 out.setdefault("type", "number")
                 continue
             if isinstance(v, str):
@@ -277,21 +287,36 @@ def _clean_node(node: Any) -> Any:
                 continue
             continue
         if k == "enum" and isinstance(v, list):
-            if v and all(isinstance(x, bool) for x in v):
+            non_null = [x for x in v if x is not None]
+            if not non_null:
+                continue
+            if all(isinstance(x, str) for x in non_null):
+                if "enum" in out and isinstance(out["enum"], list):
+                    inter = [x for x in out["enum"] if x in non_null]
+                    out["enum"] = inter or out["enum"]
+                else:
+                    out["enum"] = non_null
+                out.setdefault("type", "string")
+                continue
+            if all(isinstance(x, bool) for x in non_null):
                 out.setdefault("type", "boolean")
                 continue
-            if v and all(
-                isinstance(x, (int, float)) and not isinstance(x, bool) for x in v
+            if all(
+                isinstance(x, (int, float)) and not isinstance(x, bool)
+                for x in non_null
             ):
-                out["minimum"] = min(v)
-                out["maximum"] = max(v)
+                finite_vals = [x for x in non_null if math.isfinite(x)]
+                if finite_vals:
+                    _tighten_min(min(finite_vals))
+                    _tighten_max(max(finite_vals))
                 inferred_type = (
                     "integer"
-                    if all(isinstance(x, int) and not isinstance(x, bool) for x in v)
+                    if all(isinstance(x, int) and not isinstance(x, bool) for x in non_null)
                     else "number"
                 )
                 out.setdefault("type", inferred_type)
                 continue
+            continue
         if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
             out[k] = {pk: _clean_node(pv) for pk, pv in v.items()}
         elif k == "items" and isinstance(v, (dict, list)):
@@ -300,10 +325,12 @@ def _clean_node(node: Any) -> Any:
             out[k] = [_clean_node(elem) for elem in v]
         elif k == "not" and isinstance(v, dict):
             out["not"] = _clean_node(v)
-        elif k == "minimum" and "minimum" in out and isinstance(v, (int, float)):
-            out["minimum"] = max(out["minimum"], v)
-        elif k == "maximum" and "maximum" in out and isinstance(v, (int, float)):
-            out["maximum"] = min(out["maximum"], v)
+        elif k == "minimum":
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                _tighten_min(v)
+        elif k == "maximum":
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                _tighten_max(v)
         else:
             out[k] = v
     if (

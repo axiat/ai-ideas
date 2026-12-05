@@ -1782,6 +1782,118 @@ def get_harness(): return MiniLm()
             )
             self.assertEqual(cyc_strict["decision_counts"]["REFINE"], 1)
 
+            # Verify tilde `cycle_output_dir` expansion AND `round_shared_colab_session`
+            # mid-round 404 recovery teardown (no `./~` in CWD, no leaked replacement `rc-*` VMs).
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: iso\n  mode: full-auto\n"
+                "research:\n  topic: iso\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n    cwd: tmp/rc_acp_cwd\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    colab_binary: colab\n    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            cconn3 = sqlite3.connect(str(cosci_db))
+            with cconn3:
+                for idx in (4, 5):
+                    cconn3.execute(
+                        "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                        "VALUES (?, 's_iso', '2026-12-05T00:00:50Z', 'generation', 'literature', '[]', ?, 'Summary', 'Body', '', ?, 2, 'in_tournament')",
+                        (f"h_iso_{idx}", f"Iso Idea {idx}", 1290.0 - idx),
+                    )
+            cconn3.close()
+
+            vm_content = root / "colab_vm" / "content"
+            vm_content.mkdir(parents=True)
+            srv_sessions = root / "srv_sessions.json"
+            srv_sessions.write_text("{}", encoding="utf-8")
+            eval1_flag = root / "eval1_done.flag"
+            fake_colab = fake_bin / "colab"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, shutil, subprocess, sys\n"
+                f"VM = pathlib.Path({str(vm_content)!r})\n"
+                f"ST = pathlib.Path({str(srv_sessions)!r})\n"
+                f"E1 = pathlib.Path({str(eval1_flag)!r})\n"
+                "args = sys.argv[1:]\n"
+                "idx = 0\n"
+                "while idx < len(args):\n"
+                "    if args[idx] in ('--auth', '--config', '-c', '--client-oauth-config'): idx += 2\n"
+                "    elif args[idx] in ('--public-api', '--no-public-api'): idx += 1\n"
+                "    else: break\n"
+                "sub = args[idx] if idx < len(args) else ''\n"
+                "if sub in ('new', 'upload', 'exec', 'stop'):\n"
+                "    assert '--config' in args, f'Expected isolated --config, got {args}'\n"
+                "rest = args[idx + 1:]\n"
+                "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+                "st = json.loads(ST.read_text(encoding='utf-8'))\n"
+                "if sub == 'sessions':\n"
+                "    for k in st: sys.stdout.write(f'[{k}] ep-{k} | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n')\n"
+                "    sys.exit(0)\n"
+                "if sub == 'new':\n"
+                "    st[sess] = 'alive'; ST.write_text(json.dumps(st), encoding='utf-8'); sys.exit(0)\n"
+                "if sub == 'upload':\n"
+                "    if sess.startswith('rc-r1-') and E1.exists():\n"
+                "        sys.stderr.write('[colab] 404 Client Error: round shared session died\\n'); sys.exit(1)\n"
+                "    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ('-s', '--session') and (i == 0 or rest[i - 1] not in ('-s', '--session'))]\n"
+                "    dst = VM / pos[1].lstrip('/').removeprefix('content/')\n"
+                "    dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(pos[0], dst); sys.exit(0)\n"
+                "if sub == 'exec':\n"
+                "    E1.write_text('1', encoding='utf-8')\n"
+                "    f_idx = rest.index('-f') + 1\n"
+                "    code = pathlib.Path(rest[f_idx]).read_text(encoding='utf-8').replace('/content', str(VM))\n"
+                "    rf = VM.parent / '_r.py'; rf.write_text(code, encoding='utf-8')\n"
+                "    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)\n"
+                "    sys.stdout.write(cp.stdout); sys.stderr.write(cp.stderr); sys.exit(cp.returncode)\n"
+                "if sub == 'stop':\n"
+                "    st.pop(sess, None); ST.write_text(json.dumps(st), encoding='utf-8'); sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+
+            fake_home_dir = root / "tilde_home"
+            fake_home_dir.mkdir()
+            scratch_cwd = root / "scratch_cwd"
+            scratch_cwd.mkdir()
+            prev_cwd = pathlib.Path.cwd()
+            pre_tmp_colab = _snapshot_root_tmp()
+            try:
+                os.chdir(scratch_cwd)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(fake_home_dir),
+                        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                    },
+                ):
+                    cyc_colab = run_cycle(
+                        harness=plugin,
+                        backend="colab_cli",
+                        rounds=1,
+                        evals_per_round=2,
+                        max_iterations=1,
+                        reuse_untested=True,
+                        fallback_awr=False,
+                        db_path=compact_db,
+                        cosci_db=cosci_db,
+                        cycle_output_dir=pathlib.Path("~/tilde_cycle_out"),
+                        ideate_fn=lambda *_a, **_kw: [],
+                        eval_fn=evaluate_brief_with_autoresearchclaw,
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(_snapshot_root_tmp() - pre_tmp_colab, set())
+            self.assertFalse((scratch_cwd / "~").exists())
+            self.assertEqual(cyc_colab["decision_counts"]["PROCEED"], 2)
+            resolved_tilde = (fake_home_dir / "tilde_cycle_out").resolve()
+            self.assertTrue((resolved_tilde / "cycle_summary.json").is_file())
+            self.assertTrue((resolved_tilde / "round_1_eval_1").is_dir())
+            self.assertTrue((resolved_tilde / "round_1_eval_2").is_dir())
+            self.assertEqual(json.loads(srv_sessions.read_text(encoding="utf-8")), {})
+
     def test_robomme_doctor_check_cross_account_isolation_on_colab_cli_and_local(self) -> None:
         from unittest import mock
         import autoresearch.harnesses.robomme.plugin as robo_mod
@@ -1866,6 +1978,28 @@ def get_harness(): return MiniLm()
                 )
                 rep_local_dr = robo_p.doctor_check("local", rc_local_dr)
                 self.assertFalse(rep_local_dr["local_proxy_dataset_staged"], rep_local_dr)
+
+                # 2b. `COLAB_DRIVE_ROOT` env var pointing to usc_md must also prevent cross-account
+                # fallback on `colab_cli`, and an unrelated unpacked `DEFAULT_LOCAL_EXTRACTED_DIR`
+                # must NOT false-positive a hinted `local` check for usc_md!
+                foreign_unpacked = root / "foreign_unpacked_ds"
+                (foreign_unpacked / "PatternLock" / "train").mkdir(parents=True)
+                with (
+                    mock.patch.dict(os.environ, {"COLAB_DRIVE_ROOT": str(usc_md)}),
+                    mock.patch.object(robo_mod, "DEFAULT_LOCAL_EXTRACTED_DIR", foreign_unpacked),
+                ):
+                    rc_colab_env = _load_and_customize_rc_config(
+                        robo_p,
+                        "colab_cli",
+                        eval_options={"home": fake_home},
+                        project_root=root / "proj_c_env",
+                    )
+                    self.assertFalse(
+                        robo_p.doctor_check("colab_cli", rc_colab_env)["local_proxy_dataset_staged"]
+                    )
+                    self.assertFalse(
+                        robo_p.doctor_check("local", rc_local_usc)["local_proxy_dataset_staged"]
+                    )
 
                 # Once staged inside usc_md, both colab_cli and local report True for usc_md!
                 usc_tar = usc_md / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"

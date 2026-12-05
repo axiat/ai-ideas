@@ -1232,6 +1232,9 @@ if sub == "upload":
     shutil.copy2(pos[0], dst)
     sys.exit(0)
 if sub == "exec":
+    if sess == "user-warm":
+        sys.stderr.write("[colab] 404 Client Error: Session 'user-warm' appears to be lost\\n")
+        sys.exit(1)
     assert sess.startswith("rc-") and sess != "user-warm", sess
     f_idx = rest.index("-f") + 1
     code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
@@ -1253,12 +1256,17 @@ sys.exit(2)
     )
     bin_ka.chmod(0o755)
 
+    boot_tar = tmp_path / "robomme-proxy.tar.gz"
+    boot_tar.write_bytes(b"proxy-tarball-payload")
+
     sb_ka = ColabCliSandbox(
         ColabCliConfig(
             colab_binary=str(bin_ka),
             session_name="user-warm",
             keep_alive=True,
             auto_proxy=False,
+            bootstrap_uploads=((f"?{boot_tar}", "/content/datasets/robomme-proxy.tar.gz"),),
+            setup_script="test -f /content/datasets/robomme-proxy.tar.gz",
         ),
         tmp_path / "w_ka",
     )
@@ -1332,6 +1340,9 @@ if sub == "upload":
     shutil.copy2(pos[0], dst)
     sys.exit(0)
 if sub == "exec":
+    if sess == "user-warm":
+        sys.stderr.write("[colab] 404 Client Error: Session 'user-warm' appears to be lost\\n")
+        sys.exit(1)
     assert sess.startswith("rc-") and cfg_arg != USER_SF
     f_idx = rest.index("-f") + 1
     code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
@@ -1362,6 +1373,8 @@ sys.exit(2)
             keep_alive=False,
             state_file=str(user_state),
             auto_proxy=False,
+            bootstrap_uploads=((f"?{boot_tar}", "/content/datasets/robomme-proxy.tar.gz"),),
+            setup_script="test -f /content/datasets/robomme-proxy.tar.gz",
         ),
         tmp_path / "w_sf",
     )
@@ -1475,3 +1488,70 @@ for line in sys.stdin:
         assert len(all_pids) == 2 and all_pids[1] != first_pids[0]
     finally:
         client.close()
+
+    # Also verify a frozen child with unread stdin and a full 64 KiB OS pipe buffer
+    # never deadlocks `_stdio_rpc` (>64 KiB prompt write) or `close()` (`session/close` write),
+    # and flushes `_stdio_queue`.
+    import threading
+
+    frozen_srv = tmp_path / "frozen_full_pipe_agy.py"
+    frozen_srv.write_text(
+        """
+import json, sys, time
+
+for _ in range(2):
+    ln = sys.stdin.readline()
+    m = json.loads(ln)
+    mid, meth = m.get("id"), m.get("method")
+    if meth == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\\n")
+    elif meth == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-frozen", "models": {"currentModelId": "gemini-4-neon-high"}}}) + "\\n")
+    sys.stdout.flush()
+sys.stderr.write("frozen_unread_stdin_marker\\n")
+sys.stderr.flush()
+time.sleep(120)
+""",
+        encoding="utf-8",
+    )
+    frozen_bin = tmp_path / "agy_frozen"
+    frozen_bin.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{frozen_srv}" "$@"\n', encoding="utf-8"
+    )
+    frozen_bin.chmod(0o755)
+
+    frozen_client = ACPClient(
+        ACPConfig(
+            agent=str(frozen_bin),
+            cwd=str(tmp_path),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            timeout_sec=1,
+            keep_session=True,
+        )
+    )
+    frozen_client._ensure_stdio_session(model="gemini-4-neon-high")
+    held_queue = frozen_client._stdio_queue
+    assert held_queue is not None
+    held_queue.put("stale_unconsumed_frame")
+
+    done_ev = threading.Event()
+    caught_err: list[BaseException] = []
+
+    def _invoke_large_prompt() -> None:
+        try:
+            frozen_client.chat([{"role": "user", "content": "Z" * 80_000}])
+        except BaseException as exc:  # noqa: BLE001
+            caught_err.append(exc)
+        finally:
+            done_ev.set()
+
+    worker = threading.Thread(target=_invoke_large_prompt, daemon=True)
+    worker.start()
+    assert done_ev.wait(timeout=4.0), "ACPClient hung on full 64 KiB OS stdin pipe!"
+    assert len(caught_err) == 1 and isinstance(caught_err[0], RuntimeError)
+    assert "ACP stdio session/prompt timed out" in str(caught_err[0])
+    assert "frozen_unread_stdin_marker" in str(caught_err[0])
+    assert frozen_client._stdio_proc is None
+    assert frozen_client._stdio_queue is None
+    assert held_queue.empty()

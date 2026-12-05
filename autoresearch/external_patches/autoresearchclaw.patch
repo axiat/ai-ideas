@@ -922,10 +922,10 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..2698f0b 100644
+index 20f0336..2075ca7 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
-@@ -10,8 +10,11 @@ Key advantage: a single persistent session maintains context across all
+@@ -10,9 +10,13 @@ Key advantage: a single persistent session maintains context across all
  from __future__ import annotations
  
  import atexit
@@ -935,9 +935,11 @@ index 20f0336..2698f0b 100644
  import os
 +import queue
  import re
++import select
  import shutil
  import subprocess
-@@ -31,6 +34,15 @@ _DONE_RE = re.compile(r"^\[done\]")
+ import sys
+@@ -31,6 +35,15 @@ _DONE_RE = re.compile(r"^\[done\]")
  _CLIENT_RE = re.compile(r"^\[client\]")
  _ACPX_RE = re.compile(r"^\[acpx\]")
  _TOOL_RE = re.compile(r"^\[tool\]")
@@ -953,7 +955,7 @@ index 20f0336..2698f0b 100644
  
  
  @dataclass
-@@ -43,6 +55,10 @@ class ACPConfig:
+@@ -43,6 +56,10 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -964,7 +966,7 @@ index 20f0336..2698f0b 100644
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +91,13 @@ class ACPClient:
+@@ -75,6 +92,13 @@ class ACPClient:
          self.config = acp_config
          self._acpx: str | None = acp_config.acpx_command or None
          self._session_ready = False
@@ -978,7 +980,7 @@ index 20f0336..2698f0b 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +109,34 @@ class ACPClient:
+@@ -86,13 +110,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -1017,7 +1019,7 @@ index 20f0336..2698f0b 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +168,64 @@ class ACPClient:
+@@ -124,28 +169,64 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -1089,7 +1091,7 @@ index 20f0336..2698f0b 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -154,7 +234,45 @@ class ACPClient:
+@@ -154,7 +235,83 @@ class ACPClient:
              return False, f"ACP session init failed: {exc}"
  
      def close(self) -> None:
@@ -1098,25 +1100,56 @@ index 20f0336..2698f0b 100644
 +        if self._stdio_proc is not None:
 +            proc = self._stdio_proc
 +            sid = self._stdio_session_id
++            q = self._stdio_queue
 +            self._stdio_proc = None
 +            self._stdio_session_id = None
 +            self._stdio_queue = None
 +            self._session_ready = False
++            if q is not None:
++                while True:
++                    try:
++                        q.get_nowait()
++                    except queue.Empty:
++                        break
++            stdin_fd: int | None = None
++            if proc.stdin is not None:
++                try:
++                    stdin_fd = proc.stdin.fileno()
++                    if hasattr(os, "set_blocking"):
++                        os.set_blocking(stdin_fd, False)
++                except Exception:  # noqa: BLE001
++                    stdin_fd = None
 +            try:
-+                if sid and proc.poll() is None and proc.stdin:
++                if sid and proc.poll() is None and proc.stdin is not None:
 +                    self._rpc_id += 1
-+                    close_msg = json.dumps(
-+                        {"jsonrpc": "2.0", "id": self._rpc_id, "method": "session/close", "params": {"sessionId": sid}}
-+                    ) + "\n"
-+                    proc.stdin.write(close_msg)
-+                    proc.stdin.flush()
++                    close_msg = (
++                        json.dumps(
++                            {
++                                "jsonrpc": "2.0",
++                                "id": self._rpc_id,
++                                "method": "session/close",
++                                "params": {"sessionId": sid},
++                            }
++                        )
++                        + "\n"
++                    )
++                    if stdin_fd is not None:
++                        os.write(stdin_fd, close_msg.encode("utf-8"))
++                    else:
++                        proc.stdin.write(close_msg)
++                        proc.stdin.flush()
 +            except Exception:  # noqa: BLE001
 +                pass
-+            try:
-+                if proc.stdin:
++            if proc.stdin is not None:
++                try:
 +                    proc.stdin.close()
-+            except Exception:  # noqa: BLE001
-+                pass
++                except Exception:  # noqa: BLE001
++                    try:
++                        raw = getattr(getattr(proc.stdin, "buffer", None), "raw", None)
++                        if raw is not None:
++                            raw.close()
++                    except Exception:  # noqa: BLE001
++                        pass
 +            try:
 +                proc.terminate()
 +                proc.wait(timeout=5)
@@ -1132,11 +1165,18 @@ index 20f0336..2698f0b 100644
 +                        stream.close()
 +                    except Exception:  # noqa: BLE001
 +                        pass
++            if q is not None:
++                time.sleep(0.01)
++                while True:
++                    try:
++                        q.get_nowait()
++                    except queue.Empty:
++                        break
 +            return
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +323,319 @@ class ACPClient:
+@@ -205,6 +362,367 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -1150,6 +1190,43 @@ index 20f0336..2698f0b 100644
 +        joined = " // ".join(list(self._stdio_stderr_tail)[-max_lines:])
 +        return f" | stderr: {joined[-600:]}"
 +
++    @staticmethod
++    def _write_stdin_with_deadline(
++        proc: subprocess.Popen[str], data_str: str, deadline: float
++    ) -> None:
++        assert proc.stdin is not None
++        if not hasattr(os, "set_blocking"):
++            proc.stdin.write(data_str)
++            proc.stdin.flush()
++            return
++        try:
++            fd = proc.stdin.fileno()
++        except Exception:  # noqa: BLE001
++            proc.stdin.write(data_str)
++            proc.stdin.flush()
++            return
++        raw_bytes = data_str.encode("utf-8")
++        view = memoryview(raw_bytes)
++        offset = 0
++        os.set_blocking(fd, False)
++        try:
++            while offset < len(raw_bytes):
++                rem = deadline - time.monotonic()
++                if rem <= 0:
++                    raise TimeoutError("stdin write timed out")
++                try:
++                    written = os.write(fd, view[offset:])
++                    offset += written
++                except BlockingIOError:
++                    if proc.poll() is not None:
++                        raise BrokenPipeError("stdio process exited during write") from None
++                    select.select([], [fd], [], min(rem, 0.25))
++        finally:
++            try:
++                os.set_blocking(fd, True)
++            except OSError:
++                pass
++
 +    def _stdio_rpc(
 +        self, method: str, params: dict[str, Any], *, timeout_sec: float | None = None
 +    ) -> tuple[dict[str, Any], str]:
@@ -1159,30 +1236,38 @@ index 20f0336..2698f0b 100644
 +            raise RuntimeError(
 +                f"agent needs reconnect: stdio process not running{self._format_stderr_tail()}"
 +            )
++        eff_timeout = timeout_sec if timeout_sec is not None else self.config.timeout_sec
++        expected_sid = params.get("sessionId")
++        deadline = time.monotonic() + eff_timeout
 +        self._rpc_id += 1
 +        req_id = self._rpc_id
 +        payload = json.dumps(
 +            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
 +        )
 +        try:
-+            proc.stdin.write(payload + "\n")
-+            proc.stdin.flush()
++            self._write_stdin_with_deadline(proc, payload + "\n", deadline)
++        except TimeoutError as exc:
++            pre_close_tail = self._format_stderr_tail()
++            self.close()
++            err_tail = pre_close_tail or self._format_stderr_tail()
++            raise RuntimeError(
++                f"ACP stdio {method} timed out after {eff_timeout}s{err_tail}"
++            ) from exc
 +        except OSError as exc:
 +            raise RuntimeError(
 +                f"agent needs reconnect: stdin write failed ({exc}){self._format_stderr_tail()}"
 +            ) from exc
 +
-+        eff_timeout = timeout_sec if timeout_sec is not None else self.config.timeout_sec
-+        expected_sid = params.get("sessionId")
-+        deadline = time.monotonic() + eff_timeout
 +        chunks: list[str] = []
 +        while True:
 +            remaining = deadline - time.monotonic()
 +            if remaining <= 0:
++                pre_close_tail = self._format_stderr_tail()
 +                self.close()
++                err_tail = pre_close_tail or self._format_stderr_tail()
 +                raise RuntimeError(
 +                    f"ACP stdio {method} timed out after {eff_timeout}s"
-+                    f"{self._format_stderr_tail()}"
++                    f"{err_tail}"
 +                )
 +            try:
 +                line = q.get(timeout=min(remaining, 5.0))
@@ -1259,9 +1344,12 @@ index 20f0336..2698f0b 100644
 +                        },
 +                    }
 +                try:
-+                    proc.stdin.write(json.dumps(reply_obj) + "\n")
-+                    proc.stdin.flush()
-+                except OSError:
++                    self._write_stdin_with_deadline(
++                        proc,
++                        json.dumps(reply_obj) + "\n",
++                        min(deadline, time.monotonic() + 1.0),
++                    )
++                except (OSError, TimeoutError):
 +                    pass
 +                continue
 +            if msg.get("id") == req_id:

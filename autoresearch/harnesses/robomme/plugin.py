@@ -568,7 +568,12 @@ class RobommeHarnessPlugin(HarnessPlugin):
         dataset_root = str(eval_options.get("dataset_root", "") or "")
         allow_synth = bool(eval_options.get("allow_synthetic_dataset", False))
         account_hint = str(eval_options.get("account_hint", "") or "")
-        drive_root = eval_options.get("drive_root")
+        raw_dr_opt = eval_options.get("drive_root")
+        drive_root = (
+            raw_dr_opt
+            if (raw_dr_opt is not None and str(raw_dr_opt).strip())
+            else (os.environ.get("COLAB_DRIVE_ROOT", "").strip() or None)
+        )
 
         if norm_backend == "local" and not dataset_root:
             unpacked = ensure_local_robomme_proxy_unpacked(
@@ -682,7 +687,12 @@ class RobommeHarnessPlugin(HarnessPlugin):
     ) -> Any:
         norm_backend = normalize_backend(backend)
         account_hint = str(eval_options.get("account_hint", "") or "")
-        drive_root = eval_options.get("drive_root")
+        raw_dr_opt = eval_options.get("drive_root")
+        drive_root = (
+            raw_dr_opt
+            if (raw_dr_opt is not None and str(raw_dr_opt).strip())
+            else (os.environ.get("COLAB_DRIVE_ROOT", "").strip() or None)
+        )
         dataset_root = str(eval_options.get("dataset_root", "") or "")
         opt_home = eval_options.get("home")
 
@@ -843,7 +853,31 @@ class RobommeHarnessPlugin(HarnessPlugin):
                     account_hint=eff_hint,
                     drive_root=eff_drive,
                 )
-                staged_ok = (local_tar is not None) or unpacked_ok
+                explicit_ds_ok = (
+                    bool(cfg_ds_root)
+                    and (pathlib.Path(cfg_ds_root).expanduser() / "PatternLock" / "train").is_dir()
+                )
+                explicit_eff_drive = bool(
+                    eff_drive is not None
+                    and str(eff_drive).strip()
+                    and str(eff_drive).strip().lower() != "auto"
+                )
+                if eff_hint or explicit_eff_drive:
+                    mount = resolve_drive_mount_root(
+                        eff_drive, home=eff_home, account_hint=eff_hint
+                    )
+                    mount_unpacked = False
+                    if mount is not None and mount.is_dir():
+                        for rel_ds in (
+                            pathlib.Path("autoresearch/datasets/robomme-tttrm-all/PatternLock/train"),
+                            pathlib.Path("datasets/robomme-tttrm-all/PatternLock/train"),
+                        ):
+                            if (mount / rel_ds).is_dir():
+                                mount_unpacked = True
+                                break
+                    staged_ok = (local_tar is not None) or explicit_ds_ok or mount_unpacked
+                else:
+                    staged_ok = (local_tar is not None) or unpacked_ok
             return {
                 "harness_ok": seal_ok,
                 "local_seal_ok": seal_ok,
