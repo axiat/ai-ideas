@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 from typing import Any
 
-from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
+from autoresearch.colab_bridge import discover_local_google_drives
 from autoresearch.harnesses import normalize_backend
+from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
 
 HARNESS_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = HARNESS_DIR.parents[2]
@@ -18,6 +21,29 @@ CONFIGS_DIR = ROOT / "autoresearch" / "configs"
 
 SSH3_HARNESS_DIR = "/mnt/bigdata/qinning/autoresearch/harnesses/robomme"
 SSH3_LEGACY_HARNESS_DIR = "/mnt/bigdata/qinning/autoresearch/robomme_harness"
+
+
+def discover_local_robomme_proxy_tar(
+    *,
+    home: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Locate a locally staged RoboMME proxy `.tar.gz` across env override, Google Drive, or `tmp/`."""
+    env_tar = os.environ.get("ROBOMME_PROXY_TAR_GZ", "").strip()
+    if env_tar:
+        ep = pathlib.Path(env_tar).expanduser()
+        if ep.is_file():
+            return ep.resolve()
+    candidates = [
+        *(
+            drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
+            for drive in discover_local_google_drives(home=home)
+        ),
+        ROOT / "tmp" / "robomme-proxy.tar.gz",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
 
 
 def validate_robomme_candidate_ast(code: str) -> tuple[bool, str]:
@@ -446,17 +472,49 @@ class RobommeHarnessPlugin(HarnessPlugin):
             },
         )
 
+    def customize_rc_config(
+        self,
+        rc_cfg: Any,
+        backend: str,
+        eval_options: dict[str, Any],
+    ) -> Any:
+        norm_backend = normalize_backend(backend)
+        if norm_backend != "colab_cli":
+            return rc_cfg
+        if eval_options.get("dataset_root"):
+            return rc_cfg
+        local_tar = discover_local_robomme_proxy_tar()
+        if local_tar is None:
+            return rc_cfg
+        cc = rc_cfg.experiment.colab_cli
+        existing = list(getattr(cc, "bootstrap_uploads", ()) or ())
+        remote_target = "/content/datasets/robomme-proxy.tar.gz"
+        if not any(dst == remote_target for _, dst in existing):
+            existing.append((f"?{local_tar}", remote_target))
+            cc = dataclasses.replace(cc, bootstrap_uploads=tuple(existing))
+            exp = dataclasses.replace(rc_cfg.experiment, colab_cli=cc)
+            return dataclasses.replace(rc_cfg, experiment=exp)
+        return rc_cfg
+
     def doctor_check(self, backend: str, rc_cfg: Any) -> dict[str, Any]:
         from autoresearch.harnesses.robomme import prepare_eval
 
         seal_ok, seal_msg = prepare_eval.verify_seal()
         norm_backend = normalize_backend(backend)
         if norm_backend != "ssh3":
+            local_tar = discover_local_robomme_proxy_tar()
             return {
                 "harness_ok": seal_ok,
                 "local_seal_ok": seal_ok,
                 "local_seal_detail": seal_msg,
                 "bundled_mode": True,
+                "local_proxy_dataset_staged": local_tar is not None,
+                "local_proxy_dataset_tar": str(local_tar) if local_tar is not None else "",
+                "dataset_stage_hint": (
+                    ""
+                    if local_tar is not None
+                    else "Run `python3 -m autoresearch.loop_controller colab export-robomme-proxy` once before real Colab runs."
+                ),
             }
 
         cp_rem = subprocess.run(

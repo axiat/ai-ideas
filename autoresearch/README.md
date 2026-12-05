@@ -18,11 +18,11 @@ Integrates `Kaimen-Inc/Co-Scientist` (multi-round tournament ideation with Elo d
 1. **`ssh3` (`SshRemoteSandbox`)**:
    - Executes on `ssh3` (`RTX 4090`) with outputs strictly confined under `/mnt/bigdata/qinning/autoresearch` (protecting the 94%-full `/` partition), `HF_ENDPOINT=https://hf-mirror.com`, `XLA_PYTHON_CLIENT_PREALLOCATE=false`, `nvidia-smi` free-VRAM guard, and zero-VRAM PyTorch `meta`-device verification.
 2. **`colab` / `colab_cli` (`ColabCliSandbox` via `google-colab-cli`, Google AI Ultra)**:
-   - Headless terminal execution against Google Colab VMs (`H100`, `A100`, `L4`, `G4`, `T4`, `V5E1`, `V6E1`) with `--high-mem` shapes and automatic capacity fallback (`A100 -> L4 -> T4`).
-   - Reuses a warm Colab VM across inner-loop refinement iterations while spawning a fresh child Python process per iteration (preventing `sys.modules` and GPU VRAM leaks), then deterministically runs `colab stop -s <session>` in `finally:` / `atexit` so idle VMs never burn AI Ultra compute units.
-   - Auto-detects local Clash proxy (`127.0.0.1:7897` / `7890`) when direct TLS to `colab.research.google.com` is blocked, and enforces `stdin=DEVNULL` so unauthenticated sessions fail fast with exact sign-in instructions instead of hanging unattended runs.
+   - Headless terminal execution against Google Colab VMs (`H100`, `A100`, `L4`, `G4`, `T4`, `V5E1`, `V6E1`) with `--high-mem` shapes, automatic capacity fallback (`A100 -> L4 -> T4`), and mid-session 401/404 loss recovery.
+   - Stages compact dataset archives (e.g. `robomme-proxy.tar.gz`) onto headless `/content/datasets/...` once per warm VM via 12 MiB chunked uploads, runs each inner-loop iteration in a fresh child Python process (preventing `sys.modules` and GPU VRAM leaks), and deterministically runs `colab stop -s <session>` on teardown unless `--colab-keep-alive` is active.
+   - Auto-detects local Clash proxy (`127.0.0.1:7897` / `7890`) when direct TLS to `colab.research.google.com` is blocked, and enforces `stdin=DEVNULL` so unauthenticated sessions fail fast with exact sign-in instructions.
 3. **`colab_drive` (`ColabDriveSandbox`)**:
-   - Asynchronous file-queue execution over Google Drive for Desktop (`~/Library/CloudStorage/GoogleDrive-*/My Drive`) paired with an AI Ultra 24h background Colab notebook (`colab_worker.py`), using atomic `_staging` -> `pending` `_READY` sentinels.
+   - Asynchronous file-queue execution over Google Drive for Desktop (`~/Library/CloudStorage/GoogleDrive-*/My Drive/autoresearch/colab_queue`, auto-discovered or selectable by account email via `--colab-drive-root`) paired with an AI Ultra 24h background Colab notebook (`colab_worker.py`), using atomic `_staging` -> `pending` `_READY` sentinels and resilient `result.json` sync polling.
 
 ## Quick Commands
 

@@ -59,10 +59,36 @@ def _brief_harness_fields(
     }
 
 
+def _hypothesis_matches_plugin(
+    plugin: HarnessPlugin,
+    *,
+    research_goal: str,
+    title: str,
+    summary: str,
+    expected_goal: str | None = None,
+) -> bool:
+    goal_clean = (research_goal or "").strip().lower()
+    if expected_goal and goal_clean and goal_clean == expected_goal.strip().lower():
+        return True
+    default_goal = (getattr(plugin, "default_goal", "") or "").strip().lower()
+    if default_goal and goal_clean == default_goal:
+        return True
+    domain_tokens = [
+        tok.strip().lower()
+        for tok in (plugin.name, *(getattr(plugin, "awr_theme_keywords", ()) or ()))
+        if tok and tok.strip()
+    ]
+    if not domain_tokens:
+        return True
+    haystack = f"{research_goal}\n{title}\n{summary}".lower()
+    return any(tok in haystack for tok in domain_tokens)
+
+
 def export_from_coscientist(
     cosci_db: pathlib.Path | None = None,
     *,
     session_id: str | None = None,
+    expected_goal: str | None = None,
     limit: int = 5,
     only_untested: bool = False,
     compact_db: pathlib.Path = DEFAULT_COMPACT_DB,
@@ -73,7 +99,8 @@ def export_from_coscientist(
     if not eff_cosci_db.is_file():
         return []
 
-    h_fields = _brief_harness_fields(harness, backend)
+    plugin = load_harness(harness)
+    h_fields = _brief_harness_fields(plugin, backend)
     tested_hyp_ids: list[str] = []
     if only_untested and pathlib.Path(compact_db).is_file():
         mconn = open_db(compact_db)
@@ -94,31 +121,42 @@ def export_from_coscientist(
     conn.row_factory = sqlite3.Row
     try:
         params: list[Any] = []
-        where = "WHERE state NOT IN ('rejected', 'quarantined', 'retired')"
+        where = "WHERE h.state NOT IN ('rejected', 'quarantined', 'retired')"
         if session_id:
-            where += " AND session_id = ?"
+            where += " AND h.session_id = ?"
             params.append(session_id)
         if only_untested and tested_hyp_ids:
             placeholders = ",".join("?" for _ in tested_hyp_ids)
-            where += f" AND id NOT IN ({placeholders})"
+            where += f" AND h.id NOT IN ({placeholders})"
             params.extend(tested_hyp_ids)
+        fetch_cap = max(1, int(limit)) if session_id else max(25, int(limit) * 8)
         rows = conn.execute(
             f"""
-            SELECT id, session_id, created_at, strategy, title, summary,
-                   full_text, artifact_path, elo, matches_played, state
-            FROM hypotheses
+            SELECT h.id, h.session_id, h.created_at, h.strategy, h.title, h.summary,
+                   h.full_text, h.artifact_path, h.elo, h.matches_played, h.state,
+                   COALESCE(s.research_goal, '') AS research_goal
+            FROM hypotheses h
+            LEFT JOIN sessions s ON s.id = h.session_id
             {where}
-            ORDER BY CASE WHEN elo IS NULL THEN 0 ELSE 1 END DESC,
-                     elo DESC,
-                     matches_played DESC,
-                     created_at DESC
+            ORDER BY CASE WHEN h.elo IS NULL THEN 0 ELSE 1 END DESC,
+                     h.elo DESC,
+                     h.matches_played DESC,
+                     h.created_at DESC
             LIMIT ?
             """,
-            [*params, max(1, int(limit))],
+            [*params, fetch_cap],
         ).fetchall()
         data_dir = eff_cosci_db.parent
         out: list[dict[str, Any]] = []
         for r in rows:
+            if session_id is None and not _hypothesis_matches_plugin(
+                plugin,
+                research_goal=str(r["research_goal"] or ""),
+                title=str(r["title"] or ""),
+                summary=str(r["summary"] or ""),
+                expected_goal=expected_goal,
+            ):
+                continue
             item_id = f"cosci:{r['id']}"
             rec = _load_cosci_artifact_record(data_dir, str(r["artifact_path"] or ""))
             statement = str(rec.get("statement") or r["summary"] or r["title"] or "").strip()
@@ -156,20 +194,31 @@ def export_from_compact_memory(
     limit: int = 5,
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
+    enforce_domain_keywords: bool = False,
 ) -> list[dict[str, Any]]:
     plugin = load_harness(harness)
     h_fields = _brief_harness_fields(plugin, backend)
     eff_query = (query or plugin.default_query).strip()
+    search_cap = max(limit * 4, 12) if enforce_domain_keywords else limit
     hits = search_memory(
         eff_query,
         db_path=db_path,
-        top_k=limit,
+        top_k=search_cap,
         only_awr_ready=only_awr_ready,
         include_revised=True,
     )
+    kw_lower = [
+        k.strip().lower()
+        for k in (plugin.awr_theme_keywords if enforce_domain_keywords else ())
+        if k and k.strip()
+    ]
     briefs: list[dict[str, Any]] = []
     for h in hits:
         body = h.get("revised_markdown") or h.get("summary") or ""
+        if kw_lower:
+            hay = f"{h.get('theme', '')}\n{h.get('title', '')}\n{h.get('summary', '')}\n{body}".lower()
+            if not any(kw in hay for kw in kw_lower):
+                continue
         item_fields = dict(h_fields)
         if h.get("theme"):
             item_fields["theme"] = h["theme"]
@@ -186,6 +235,8 @@ def export_from_compact_memory(
                 **item_fields,
             }
         )
+        if len(briefs) >= max(1, int(limit)):
+            break
     return briefs
 
 
@@ -284,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 harness=plugin,
                 backend=args.backend,
+                enforce_domain_keywords=(args.query is None),
             )
 
     payload = json.dumps(briefs, indent=2)

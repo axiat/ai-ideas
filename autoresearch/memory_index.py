@@ -166,6 +166,33 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
     for col_name, col_def in _EMPIRICAL_MIGRATION_COLUMNS:
         if col_name not in existing:
             conn.execute(f"ALTER TABLE empirical_runs ADD COLUMN {col_name} {col_def}")
+    with conn:
+        conn.execute(
+            """
+            UPDATE empirical_runs
+            SET domain = 'robomme'
+            WHERE domain = ''
+              AND (
+                  run_id LIKE 'vla-%'
+                  OR lower(target_repo) LIKE '%robomme%'
+                  OR eval_mode IN ('feature-proxy', 'sim-proxy')
+              )
+            """
+        )
+        conn.execute(
+            """
+            UPDATE empirical_runs
+            SET backend = 'ssh3'
+            WHERE backend = '' AND lower(target_repo) LIKE 'ssh3:%'
+            """
+        )
+        conn.execute(
+            """
+            UPDATE empirical_runs
+            SET primary_metric_value = proxy_score
+            WHERE primary_metric_value IS NULL AND proxy_score IS NOT NULL
+            """
+        )
 
 
 def open_db(db_path: pathlib.Path = DEFAULT_COMPACT_DB) -> sqlite3.Connection:

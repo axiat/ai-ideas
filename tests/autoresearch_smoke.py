@@ -581,7 +581,11 @@ if sub == "exec":
     patched = pathlib.Path(f_path).read_text(encoding="utf-8").replace("/content", str(cdir))
     rfile = VM / "_run.py"
     rfile.write_text(patched, encoding="utf-8")
-    cp = subprocess.run([{torch_py!r}, str(rfile)], cwd=str(cdir), text=True, capture_output=True)
+    child_env = dict(__import__("os").environ)
+    extracted_ds = cdir / "datasets" / "robomme-tttrm-all"
+    if (extracted_ds / "PatternLock" / "train").is_dir():
+        child_env["ROBOMME_DATASET_ROOT"] = str(extracted_ds)
+    cp = subprocess.run([{torch_py!r}, str(rfile)], cwd=str(cdir), env=child_env, text=True, capture_output=True)
     sys.stdout.write(cp.stdout)
     sys.stderr.write(cp.stderr)
     sys.exit(cp.returncode)
@@ -623,9 +627,11 @@ sys.exit(2)
 
             # Run inside `torch_py` with PATH prefixed by `root` so `agy` and `colab` resolve to our fakes
             runner_code = f"""
-import json, os, pathlib, sys
+import io, json, os, pathlib, sys, tarfile
+import numpy as np
 sys.path.insert(0, {str(ROOT)!r})
 os.environ["PATH"] = {str(root)!r} + os.pathsep + os.environ.get("PATH", "")
+os.environ["ROBOMME_PROXY_TAR_GZ"] = str(pathlib.Path({str(root)!r}) / "missing_proxy.tar.gz")
 from autoresearch.export_experiment_brief import export_from_coscientist
 from autoresearch.loop_controller import evaluate_brief_with_autoresearchclaw
 
@@ -650,7 +656,29 @@ res_fail = evaluate_brief_with_autoresearchclaw(
 assert res_fail["decision"] == "PIVOT", res_fail
 assert "RoboMME proxy dataset not found" in res_fail["diagnosis"], res_fail
 
-# 2. Full PyTorch execution on Colab sandbox when allow_synthetic_dataset=True
+# 2. Headless Colab staged proxy tarball upload + setup_script unpack + PyTorch execution (allow_synthetic_dataset=False!)
+staged_tar = pathlib.Path({str(root)!r}) / "staged-robomme-proxy.tar.gz"
+rng = np.random.default_rng(2026)
+with tarfile.open(staged_tar, "w:gz", compresslevel=1) as tf:
+    for task in ("VideoUnmask", "ButtonUnmaskSwap", "PickXtimes", "PatternLock"):
+        for split, n_ep in (("train", 3), ("val", 2)):
+            for ep in range(n_ep):
+                buf = io.BytesIO()
+                np.savez(
+                    buf,
+                    features=rng.standard_normal((24, 1, 2048)).astype("float16"),
+                    states=rng.standard_normal((24, 8)).astype("float32") * 0.2,
+                    actions=rng.standard_normal((24, 20, 8)).astype("float32") * 0.2,
+                    action_mask=np.ones((24, 20), dtype=bool),
+                    demo_mask=np.array([True] * 6 + [False] * 18, dtype=bool),
+                    exec_start_idx=np.int64(6),
+                )
+                raw = buf.getvalue()
+                ti = tarfile.TarInfo(name=f"{{task}}/{{split}}/episode_{{ep:03d}}.npz")
+                ti.size = len(raw)
+                tf.addfile(ti, io.BytesIO(raw))
+
+os.environ["ROBOMME_PROXY_TAR_GZ"] = str(staged_tar)
 res_ok = evaluate_brief_with_autoresearchclaw(
     brief,
     harness="robomme",
@@ -660,7 +688,7 @@ res_ok = evaluate_brief_with_autoresearchclaw(
     epochs=3,
     train_eps=3,
     val_eps=2,
-    allow_synthetic_dataset=True,
+    allow_synthetic_dataset=False,
     colab_proxy_url="http://127.0.0.1:7897",
     db_path=compact_db,
     cosci_db=cosci_db,
@@ -878,24 +906,244 @@ print("META_DEVICE_REGRESSION_OK")
             self.assertEqual(val_mod.check_code_complexity(entry_py), [])
 
     def test_colab_bridge_drive_discovery_and_worker_export(self) -> None:
+        from autoresearch.colab_bridge import infer_colab_mounted_drive_path
+
         self.assertEqual(normalize_backend("colab"), "colab_cli")
         self.assertEqual(normalize_backend("colab-drive"), "colab_drive")
         with tempfile.TemporaryDirectory() as td:
             fake_home = pathlib.Path(td)
-            my_drive = (
+            acct1 = (
                 fake_home
                 / "Library"
                 / "CloudStorage"
-                / "GoogleDrive-test@example.com"
+                / "GoogleDrive-alpha@example.com"
                 / "My Drive"
             )
-            my_drive.mkdir(parents=True)
-            drives = discover_local_google_drives(home=fake_home)
-            self.assertEqual(drives, [my_drive])
+            acct2 = (
+                fake_home
+                / "Library"
+                / "CloudStorage"
+                / "GoogleDrive-ultra@example.com"
+                / "My Drive"
+            )
+            acct1.mkdir(parents=True)
+            acct2.mkdir(parents=True)
+            # Symlink `~/Google Drive -> GoogleDrive-alpha@example.com` must NOT create duplicates or parent entries
+            (fake_home / "Google Drive").symlink_to(acct1.parent)
 
-            worker_path = write_colab_drive_worker(my_drive / "autoresearch" / "queue")
+            drives = discover_local_google_drives(home=fake_home)
+            self.assertEqual(drives, [acct1, acct2])
+
+            hinted = discover_local_google_drives(home=fake_home, account_hint="ultra@")
+            self.assertEqual(hinted[0], acct2)
+
+            qdir = acct2 / "autoresearch" / "colab_queue"
+            worker_path = write_colab_drive_worker(qdir, home=fake_home)
             self.assertTrue(worker_path.is_file())
-            self.assertIn("_READY", worker_path.read_text(encoding="utf-8"))
+            worker_txt = worker_path.read_text(encoding="utf-8")
+            self.assertIn("_READY", worker_txt)
+            self.assertIn("/content/drive/MyDrive/autoresearch/colab_queue", worker_txt)
+            self.assertEqual(
+                infer_colab_mounted_drive_path(qdir, home=fake_home),
+                "/content/drive/MyDrive/autoresearch/colab_queue",
+            )
+
+    def test_headless_colab_staged_tarball_local_backend_and_cross_domain_isolation(
+        self,
+    ) -> None:
+        import io
+        import tarfile
+        from autoresearch.loop_controller import (
+            _build_empirical_preferences_text,
+            _load_and_customize_rc_config,
+            run_doctor,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Verify `load_harness` preserves inner ModuleNotFoundError and ignores unrelated CWD `./robomme`
+            broken_dir = root / "broken_plugin"
+            broken_dir.mkdir()
+            (broken_dir / "plugin.py").write_text(
+                "import nonexistent_pkg_xyz_999\n", encoding="utf-8"
+            )
+            with self.assertRaises(ModuleNotFoundError) as cm:
+                load_harness(str(broken_dir))
+            self.assertEqual(cm.exception.name, "nonexistent_pkg_xyz_999")
+
+            cwd_before = pathlib.Path.cwd()
+            try:
+                (root / "robomme").mkdir()
+                os.chdir(root)
+                builtin_p = load_harness("robomme")
+                self.assertEqual(builtin_p.name, "robomme")
+            finally:
+                os.chdir(cwd_before)
+
+            # 2. Verify legacy `vla-*` rows migrate to `domain='robomme'` and NEVER leak into non-VLA preferences
+            db = root / "legacy_iso.sqlite3"
+            raw_conn = sqlite3.connect(str(db))
+            raw_conn.executescript(
+                """
+                CREATE TABLE empirical_runs (
+                    run_id TEXT PRIMARY KEY,
+                    item_id TEXT,
+                    hypothesis_title TEXT NOT NULL,
+                    source_framework TEXT NOT NULL,
+                    target_repo TEXT NOT NULL,
+                    eval_mode TEXT NOT NULL,
+                    proxy_score REAL,
+                    memory_gain_pct REAL,
+                    val_action_mse REAL,
+                    infer_ms REAL,
+                    peak_vram_mb REAL,
+                    stage15_decision TEXT NOT NULL DEFAULT '',
+                    failure_diagnosis TEXT NOT NULL DEFAULT '',
+                    artifact_dir TEXT NOT NULL DEFAULT '',
+                    metrics_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO empirical_runs VALUES (
+                    'vla-20261204-213530-ee276e', 'cosci:h_vla', 'Frozen pi0.5 SigLIP Memory',
+                    'co-scientist', 'ssh3:/home/qinning/code/robomme-policy', 'feature-proxy',
+                    0.925, 21.0, 0.08, 1.0, 500.0, 'PROCEED', 'Beat baselines', '', '{}',
+                    '2026-12-04T21:35:30Z'
+                );
+                """
+            )
+            raw_conn.close()
+
+            self.assertEqual(_build_empirical_preferences_text(db, domain="toy_lm"), "")
+            self.assertIn("SigLIP", _build_empirical_preferences_text(db, domain="robomme"))
+
+            # 3. Verify Co-Scientist cross-session export isolates VLA sessions from non-VLA harnesses
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "cosci_iso.db"
+            cconn = sqlite3.connect(str(cosci_db))
+            cconn.executescript(schema_sql)
+            with cconn:
+                cconn.execute(
+                    """
+                    INSERT INTO sessions (
+                        id, created_at, updated_at, status, research_goal,
+                        research_plan, config_snapshot, budget_tokens, budget_usd
+                    ) VALUES ('ses_vla', '2026-12-05T00:00:00Z', '2026-12-05T00:05:00Z',
+                              'done', 'Design causal memory for RoboMME VLA manipulation', '{}', '{}', 1000, 1.0)
+                    """
+                )
+                cconn.execute(
+                    """
+                    INSERT INTO hypotheses (
+                        id, session_id, created_at, created_by, strategy, parent_ids,
+                        title, summary, full_text, artifact_path, elo, matches_played, state
+                    ) VALUES ('hyp_vla_only', 'ses_vla', '2026-12-05T00:01:00Z', 'generation',
+                              'literature', '[]', 'SigLIP Keyframe Slot Gate', 'VLA memory', 'Body',
+                              '', 1300.0, 4, 'in_tournament')
+                    """
+                )
+            cconn.close()
+
+            lm_dir = root / "mini_lm"
+            lm_dir.mkdir()
+            (lm_dir / "train.py").write_text("LR = 1e-3\n", encoding="utf-8")
+            (lm_dir / "plugin.py").write_text(
+                """
+import pathlib
+from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict
+HERE = pathlib.Path(__file__).resolve().parent
+class MiniLm(HarnessPlugin):
+    name = "mini_lm"
+    default_theme = "Language Modeling"
+    default_goal = "Minimize byte-level perplexity on language modeling."
+    default_query = "byte transformer perplexity"
+    awr_theme_keywords = ("Language Modeling",)
+    editable_filename = "train.py"
+    primary_metric = "val_bpb"
+    metric_direction = "minimize"
+    def baseline_candidate_path(self): return HERE / "train.py"
+    def coscientist_config_path(self): return HERE / "co.toml"
+    def researchclaw_config_path(self, backend="local"):
+        return HERE.parent / "rc_keepalive.yaml"
+    def target_harness_label(self, backend="local"): return "mini_lm"
+    def target_repo_label(self, backend="local"): return "mini_lm"
+    def build_synthesis_prompt(self, b, c, f): return ""
+    def validate_candidate_code(self, c): return True, "ok"
+    def stage_iteration_project(self, iter_dir, *, candidate_code, **kw):
+        iter_dir.mkdir(parents=True, exist_ok=True)
+        (iter_dir / "main.py").write_text("import torch\\nprint('val_bpb: 0.777')\\n", encoding="utf-8")
+        return {"entry_point": "main.py"}
+    def is_better_score(self, a, b): return a < b
+    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m["val_bpb"])
+    def decide_outcome(self, m): return OutcomeVerdict(decision="PROCEED", diagnosis="ok", primary_score=m["val_bpb"])
+def get_harness(): return MiniLm()
+""",
+                encoding="utf-8",
+            )
+            lm_plugin = load_harness(str(lm_dir))
+            self.assertEqual(
+                export_from_coscientist(cosci_db, harness=lm_plugin, limit=5), []
+            )
+            self.assertEqual(
+                len(export_from_coscientist(cosci_db, harness="robomme", limit=5)), 1
+            )
+
+            # 4. Verify `--backend local` resolves a torch-capable Python and executes cleanly
+            rc_yaml = root / "rc_keepalive.yaml"
+            rc_yaml.write_text(
+                "project:\n  name: mini\n  mode: full-auto\n"
+                "research:\n  topic: mini\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    keep_alive: true\n    session_name: warm-ultra\n",
+                encoding="utf-8",
+            )
+            # Preserves YAML keep_alive=True when colab_keep_alive=None
+            cfg_colab = _load_and_customize_rc_config(lm_plugin, "colab_cli", colab_keep_alive=None)
+            self.assertTrue(cfg_colab.experiment.colab_cli.keep_alive)
+            self.assertEqual(cfg_colab.experiment.colab_cli.session_name, "warm-ultra")
+
+            cfg_local = _load_and_customize_rc_config(lm_plugin, "local")
+            from researchclaw.experiment.factory import create_sandbox
+
+            sb_local = create_sandbox(cfg_local.experiment, root / "local_sb")
+            local_proj = root / "local_proj"
+            lm_plugin.stage_iteration_project(local_proj, candidate_code="LR = 1e-3\n")
+            local_res = sb_local.run_project(local_proj, entry_point="main.py", timeout_sec=30)
+            self.assertEqual(local_res.returncode, 0, local_res.stderr)
+            self.assertAlmostEqual(float(local_res.metrics["val_bpb"]), 0.777, places=4)
+
+            # 5. Verify RoboMME `customize_rc_config` auto-registers locally staged `robomme-proxy.tar.gz`
+            proxy_tar = root / "robomme-proxy.tar.gz"
+            with tarfile.open(proxy_tar, "w:gz", compresslevel=1) as tf:
+                raw = b"placeholder-npz-bytes"
+                ti = tarfile.TarInfo(name="PatternLock/train/episode_000.npz")
+                ti.size = len(raw)
+                tf.addfile(ti, io.BytesIO(raw))
+
+            old_env = os.environ.get("ROBOMME_PROXY_TAR_GZ")
+            os.environ["ROBOMME_PROXY_TAR_GZ"] = str(proxy_tar)
+            try:
+                robomme_p = load_harness("robomme")
+                rc_robo = _load_and_customize_rc_config(
+                    robomme_p, "colab_cli", eval_options={"dataset_root": ""}
+                )
+                uploads = rc_robo.experiment.colab_cli.bootstrap_uploads
+                self.assertTrue(
+                    any(dst == "/content/datasets/robomme-proxy.tar.gz" for _, dst in uploads),
+                    uploads,
+                )
+                doc_local = run_doctor(harness="robomme", backend="local")
+                self.assertTrue(doc_local["backend_ok"], doc_local)
+            finally:
+                if old_env is None:
+                    os.environ.pop("ROBOMME_PROXY_TAR_GZ", None)
+                else:
+                    os.environ["ROBOMME_PROXY_TAR_GZ"] = old_env
 
     def test_codex_audit_flag_parser_and_readonly_seal(self) -> None:
         has_issue, has_crit = _parse_codex_audit_flags(

@@ -1,4 +1,4 @@
-"""OpenAlex academic search tool (unkeyed, CS/Robotics/VLA resilient)."""
+"""OpenAlex academic search tool (unkeyed, broad CS/ML/science resilient)."""
 
 from __future__ import annotations
 
@@ -33,9 +33,9 @@ def _reconstruct_abstract(inverted: dict[str, list[int]] | None) -> str:
 class OpenAlexSearchTool:
     name = "literature_openalex"
     description = (
-        "Search OpenAlex across computer science, robotics, VLA, and embodied AI literature. "
-        "Resilient against arXiv/S2 rate limits. Returns title, abstract, year, citation count, "
-        "and canonical URLs."
+        "Search OpenAlex across computer science, machine learning, robotics, natural sciences, "
+        "and engineering literature. Resilient against arXiv/S2 rate limits. Returns title, "
+        "abstract, year, citation count, and canonical URLs."
     )
     input_schema: dict[str, Any] = {
         "type": "object",

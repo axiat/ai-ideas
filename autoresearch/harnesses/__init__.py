@@ -62,6 +62,18 @@ def _instantiate_from_module(mod: Any, source_desc: str) -> HarnessPlugin:
     )
 
 
+def _load_plugin_file(plugin_py: pathlib.Path) -> HarnessPlugin:
+    digest_tag = hex(abs(hash(str(plugin_py.resolve()))))[2:10]
+    mod_name = f"_autoresearch_ext_harness_{plugin_py.parent.name}_{digest_tag}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(plugin_py))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load harness spec from {plugin_py}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return _instantiate_from_module(mod, str(plugin_py))
+
+
 def load_harness(
     name_or_path: str = "robomme",
     *,
@@ -72,31 +84,51 @@ def load_harness(
         return name_or_path
 
     raw = (name_or_path or "robomme").strip()
+    looks_like_path = (
+        "/" in raw
+        or "\\" in raw
+        or raw.endswith(".py")
+        or raw.startswith(".")
+        or pathlib.Path(raw).is_absolute()
+    )
     cand_path = pathlib.Path(raw)
+
+    if looks_like_path:
+        if not cand_path.exists():
+            raise FileNotFoundError(f"Harness path does not exist: {cand_path}")
+        plugin_py = cand_path / "plugin.py" if cand_path.is_dir() else cand_path
+        if not plugin_py.is_file():
+            raise FileNotFoundError(f"Missing plugin.py in harness directory: {cand_path}")
+        return _load_plugin_file(plugin_py)
+
+    local_dir_plugin = pathlib.Path(harnesses_dir) / raw / "plugin.py"
+    if harnesses_dir != HARNESSES_DIR and local_dir_plugin.is_file():
+        return _load_plugin_file(local_dir_plugin)
+
+    if raw.isidentifier() and (HARNESSES_DIR / raw / "plugin.py").is_file():
+        mod = importlib.import_module(f"autoresearch.harnesses.{raw}.plugin")
+        return _instantiate_from_module(mod, f"autoresearch.harnesses.{raw}.plugin")
+
     if cand_path.exists():
         plugin_py = cand_path / "plugin.py" if cand_path.is_dir() else cand_path
         if not plugin_py.is_file():
             raise FileNotFoundError(f"Missing plugin.py in harness directory: {cand_path}")
-        mod_name = f"_autoresearch_ext_harness_{plugin_py.parent.name}"
-        spec = importlib.util.spec_from_file_location(mod_name, str(plugin_py))
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Cannot load harness spec from {plugin_py}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-        return _instantiate_from_module(mod, str(plugin_py))
-
-    local_dir_plugin = pathlib.Path(harnesses_dir) / raw / "plugin.py"
-    if harnesses_dir != HARNESSES_DIR and local_dir_plugin.is_file():
-        return load_harness(str(local_dir_plugin.parent))
+        return _load_plugin_file(plugin_py)
 
     if not raw.isidentifier():
         raise ValueError(
             f"Unknown harness {raw!r}; available built-in harnesses: {list_harnesses(harnesses_dir)}"
         )
+    expected_missing = {
+        "autoresearch.harnesses",
+        f"autoresearch.harnesses.{raw}",
+        f"autoresearch.harnesses.{raw}.plugin",
+    }
     try:
         mod = importlib.import_module(f"autoresearch.harnesses.{raw}.plugin")
     except ModuleNotFoundError as exc:
+        if exc.name not in expected_missing:
+            raise
         raise ValueError(
             f"Unknown harness {raw!r}; available built-in harnesses: {list_harnesses(harnesses_dir)}"
         ) from exc

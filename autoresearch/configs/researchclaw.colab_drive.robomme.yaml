@@ -82,7 +82,7 @@ experiment:
     use_opencode: false
     timeout_sec_per_cycle: 600
   colab_drive:
-    drive_root: "tmp/colab_drive_queue"
+    drive_root: "auto"
     poll_interval_sec: 10
     timeout_sec: 1800
     setup_script: >-

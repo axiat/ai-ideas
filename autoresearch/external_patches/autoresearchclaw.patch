@@ -1,5 +1,5 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..863702b 100644
+index 04bd730..8b43e0b 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
 @@ -101,6 +101,7 @@ EXPERIMENT_MODES = {
@@ -39,7 +39,7 @@ index 04bd730..863702b 100644
  
  
  @dataclass(frozen=True)
-@@ -295,6 +304,31 @@ class ColabDriveConfig:
+@@ -295,6 +304,33 @@ class ColabDriveConfig:
      poll_interval_sec: int = 30
      timeout_sec: int = 3600
      setup_script: str = ""  # commands to run before experiment, written to setup.sh
@@ -65,13 +65,15 @@ index 04bd730..863702b 100644
 +    remote_workdir: str = "/content/autoresearch_runs"
 +    setup_script: str = ""
 +    packages: tuple[str, ...] = ()
++    bootstrap_uploads: tuple[tuple[str, str], ...] = ()
++    state_file: str = ""
 +    timeout_sec: int = 1200
 +    idle_timeout_sec: float = 0.0
 +    env_vars: tuple[tuple[str, str], ...] = ()
  
  
  @dataclass(frozen=True)
-@@ -597,6 +631,7 @@ class ExperimentConfig:
+@@ -597,6 +633,7 @@ class ExperimentConfig:
      stat_agent: StatAgentConfig = field(default_factory=StatAgentConfig)
      ssh_remote: SshRemoteConfig = field(default_factory=SshRemoteConfig)
      colab_drive: ColabDriveConfig = field(default_factory=ColabDriveConfig)
@@ -79,7 +81,7 @@ index 04bd730..863702b 100644
      code_agent: CodeAgentConfig = field(default_factory=CodeAgentConfig)
      opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
      benchmark_agent: BenchmarkAgentConfig = field(default_factory=BenchmarkAgentConfig)
-@@ -969,6 +1004,7 @@ class RCConfig:
+@@ -969,6 +1006,7 @@ class RCConfig:
                  max_parallel_tasks=int(runtime.get("max_parallel_tasks", 1)),
                  approval_timeout_hours=int(runtime.get("approval_timeout_hours", 12)),
                  retry_limit=int(runtime.get("retry_limit", 0)),
@@ -87,7 +89,7 @@ index 04bd730..863702b 100644
              ),
              notifications=NotificationsConfig(
                  channel=notifications["channel"],
-@@ -1207,6 +1243,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
+@@ -1207,6 +1245,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
              session_name=acp_data.get("session_name", "researchclaw"),
              timeout_sec=int(acp_data.get("timeout_sec", 1800)),
              max_turns=_safe_int(acp_data.get("max_turns"), 1),
@@ -98,7 +100,7 @@ index 04bd730..863702b 100644
          ),
      )
  
-@@ -1341,6 +1381,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1341,6 +1383,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
      docker_data = data.get("docker") or {}
      ssh_data = data.get("ssh_remote") or {}
      colab_data = data.get("colab_drive") or {}
@@ -106,7 +108,7 @@ index 04bd730..863702b 100644
      return ExperimentConfig(
          mode=data.get("mode", "simulated"),
          time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
-@@ -1394,12 +1435,67 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1394,12 +1437,77 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
              setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
@@ -164,6 +166,16 @@ index 04bd730..863702b 100644
 +                for p in (colab_cli_data.get("packages") or ())
 +                if str(p).strip()
 +            ),
++            bootstrap_uploads=tuple(
++                (str(src).strip(), str(dst).strip())
++                for src, dst in (
++                    (colab_cli_data.get("bootstrap_uploads") or {}).items()
++                    if isinstance(colab_cli_data.get("bootstrap_uploads"), dict)
++                    else (colab_cli_data.get("bootstrap_uploads") or ())
++                )
++                if str(src).strip() and str(dst).strip()
++            ),
++            state_file=str(colab_cli_data.get("state_file", "") or ""),
 +            timeout_sec=_safe_int(colab_cli_data.get("timeout_sec"), 1200),
 +            idle_timeout_sec=_safe_float(colab_cli_data.get("idle_timeout_sec"), 0.0),
 +            env_vars=tuple(
@@ -175,10 +187,25 @@ index 04bd730..863702b 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..8291f62 100644
+index eec6ad7..a081e7a 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
-@@ -57,37 +57,61 @@ while True:
+@@ -42,7 +42,13 @@ from google.colab import drive
+ 
+ drive.mount("/content/drive")
+ 
+-DRIVE_ROOT = Path("/content/drive/MyDrive/researchclaw")
++_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"
++if os.environ.get("RC_COLAB_DRIVE_ROOT"):
++    DRIVE_ROOT = Path(os.environ["RC_COLAB_DRIVE_ROOT"])
++elif "__file__" in globals():
++    DRIVE_ROOT = Path(__file__).resolve().parent
++else:
++    DRIVE_ROOT = Path(_CONFIGURED_DRIVE_ROOT)
+ PENDING = DRIVE_ROOT / "pending"
+ RUNNING = DRIVE_ROOT / "running"
+ DONE = DRIVE_ROOT / "done"
+@@ -57,37 +63,61 @@ while True:
      for task_dir in sorted(PENDING.iterdir()):
          if not task_dir.is_dir():
              continue
@@ -245,7 +272,7 @@ index eec6ad7..8291f62 100644
                  )
                  result = {
                      "returncode": cp.returncode,
-@@ -95,10 +119,11 @@ while True:
+@@ -95,10 +125,11 @@ while True:
                      "stderr": cp.stderr,
                  }
              except subprocess.TimeoutExpired as e:
@@ -259,14 +286,16 @@ index eec6ad7..8291f62 100644
                      "timed_out": True,
                  }
              except Exception:
-@@ -108,12 +133,16 @@ while True:
+@@ -108,12 +139,18 @@ while True:
                      "stderr": traceback.format_exc(),
                  }
  
 -        # Write result and move to done
 -        (run_dir / "result.json").write_text(json.dumps(result))
-+        # Write result + _DONE_READY sentinel before atomic rename to done
-+        (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
++        # Write result atomically + _DONE_READY sentinel before atomic rename to done
++        tmp_res = run_dir / "result.json.tmp"
++        tmp_res.write_text(json.dumps(result), encoding="utf-8")
++        os.replace(tmp_res, run_dir / "result.json")
 +        (run_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
 +        if done_dir.exists():
 +            import shutil as _sh2
@@ -279,7 +308,7 @@ index eec6ad7..8291f62 100644
  '''
  
  
-@@ -149,6 +178,7 @@ class ColabDriveSandbox:
+@@ -149,6 +186,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -287,7 +316,7 @@ index eec6ad7..8291f62 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +235,19 @@ class ColabDriveSandbox:
+@@ -205,8 +243,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -307,7 +336,28 @@ index eec6ad7..8291f62 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -252,6 +293,28 @@ class ColabDriveSandbox:
+@@ -229,9 +278,18 @@ class ColabDriveSandbox:
+         return True, f"Google Drive accessible at {root}"
+ 
+     @staticmethod
+-    def write_worker_notebook(output_path: Path) -> None:
++    def write_worker_notebook(
++        output_path: Path, *, colab_drive_root: str = ""
++    ) -> None:
+         """Write the Colab worker template to a file for the user to upload."""
+-        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
++        content = COLAB_WORKER_TEMPLATE
++        if colab_drive_root.strip():
++            content = content.replace(
++                '_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"',
++                f"_CONFIGURED_DRIVE_ROOT = {colab_drive_root.strip()!r}",
++                1,
++            )
++        output_path.write_text(content, encoding="utf-8")
+         logger.info("Colab worker template written to %s", output_path)
+ 
+     @staticmethod
+@@ -252,6 +310,28 @@ class ColabDriveSandbox:
                  encoding="utf-8",
              )
  
@@ -336,7 +386,7 @@ index eec6ad7..8291f62 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -271,15 +334,20 @@ class ColabDriveSandbox:
+@@ -271,15 +351,20 @@ class ColabDriveSandbox:
          configurable poll_interval_sec. If the worker never picks up the task,
          the pending directory is cleaned up on timeout.
          """
@@ -362,17 +412,51 @@ index eec6ad7..8291f62 100644
          logger.info("Task %s submitted to %s", task_id, self.pending_dir)
  
          # Poll done/ for result
-@@ -322,6 +390,10 @@ class ColabDriveSandbox:
+@@ -322,19 +407,33 @@ class ColabDriveSandbox:
          format as the local and Docker sandboxes.
          """
          result_file = task_done / "result.json"
-+        # Google Drive Desktop may sync directory creation moments before result.json lands
+-        if not result_file.exists():
+-            return SandboxResult(
+-                returncode=-1, stdout="",
+-                stderr="Colab worker did not write result.json",
+-                elapsed_sec=elapsed, metrics={},
+-            )
+-
+-        try:
+-            data = json.loads(result_file.read_text(encoding="utf-8"))
+-        except (json.JSONDecodeError, OSError) as exc:
++        # Google Drive Desktop may sync directory creation or partial bytes moments before result.json completes
 +        wait_deadline = time.monotonic() + 15.0
-+        while not result_file.exists() and time.monotonic() < wait_deadline:
-+            time.sleep(0.5)
-         if not result_file.exists():
++        data: dict[str, object] | None = None
++        last_exc: Exception | None = None
++        while time.monotonic() < wait_deadline:
++            if result_file.is_file():
++                try:
++                    raw = result_file.read_text(encoding="utf-8")
++                    if raw.strip():
++                        parsed = json.loads(raw)
++                        if isinstance(parsed, dict):
++                            data = parsed
++                            break
++                except (json.JSONDecodeError, OSError) as exc:
++                    last_exc = exc
++            time.sleep(0.25)
++
++        if data is None:
++            if not result_file.exists():
++                return SandboxResult(
++                    returncode=-1, stdout="",
++                    stderr="Colab worker did not write result.json",
++                    elapsed_sec=elapsed, metrics={},
++                )
              return SandboxResult(
                  returncode=-1, stdout="",
+-                stderr=f"Failed to read result.json: {exc}",
++                stderr=f"Failed to read result.json: {last_exc or 'invalid JSON payload'}",
+                 elapsed_sec=elapsed, metrics={},
+             )
+ 
 diff --git a/researchclaw/experiment/factory.py b/researchclaw/experiment/factory.py
 index 08073bf..27ee57b 100644
 --- a/researchclaw/experiment/factory.py

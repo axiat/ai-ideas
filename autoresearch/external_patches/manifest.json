@@ -4,14 +4,14 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "researchclaw/experiment/colab_cli_sandbox.py": "5d1af3cba68cb553079467f03f6779601c35d9dd0ffa13c356d90cc9f90a208f",
-        "tests/test_agy_acp_and_ssh3.py": "abd24c172a25afa2d03d0b4ae55983eb62417bc68de06989ecdbd5d5ed79f720"
+        "researchclaw/experiment/colab_cli_sandbox.py": "4362e2cb3c18904c94cdb42ec64b9064a4dea52d5a62f8ab7c62e8820c321294",
+        "tests/test_agy_acp_and_ssh3.py": "9756d4a244c230a4d9e3be53ed46fac789eb477fe77ade250173890d0f1f82be"
       },
       "patch_file": "autoresearchclaw.patch",
-      "patch_sha256": "8060b38af1c17100db50223ca0fc7be9b1137f7c44947c85c8a1dbe1cfc17ef4",
+      "patch_sha256": "7013d038f90f3d3c013aa8259abcb99798faa3434ca7e56fddd5070e57f09ad5",
       "patched_files": {
-        "researchclaw/config.py": "25727ef0988b132712e3bc93e3d203f435aee0b5f52298dcba2b6bc233ad7d74",
-        "researchclaw/experiment/colab_sandbox.py": "6781cbdfc7c5f16e92d2e22b934ca86a1f01ef79f469f12fb55f9680df357ada",
+        "researchclaw/config.py": "9d5141a7c2dff5988be4daab42218ff34b3a6af8215894d298aaaaefd69ac016",
+        "researchclaw/experiment/colab_sandbox.py": "0170353e9d073ed76d4edecfb6b216483d90af12048c43b917d695e314c9eaba",
         "researchclaw/experiment/factory.py": "a806b62e018b50eb4c1ff52ab7ba0d9ffd9d8e744722e69158143005199cf95c",
         "researchclaw/experiment/ssh_sandbox.py": "1fd4151fd5b959f52d832088d2ac5a1e4d7da73c739dd774a50ce054911ec5ea",
         "researchclaw/llm/acp_client.py": "fa3bb73a52f38710f5b600d88ff407d6b7a4e369a8796d29badb5c5b4026dd08",
@@ -26,7 +26,7 @@
       "overlay_files": {
         "co_scientist/llm/cli_backend/agy.py": "e18a7f11dcc2f49dd6ed03a8e6a7966a2f5e475f15b7e97c9dbeb2850ef1cb96",
         "co_scientist/tests/unit/test_agy_backend.py": "c1fef8a65a29b375a38fa46f22c3f253f31380362f75ae3e361a884ad13ded14",
-        "co_scientist/tools/builtins/openalex.py": "4fa73ba0a3eed06b7aa1bbaa6e498b7dc0e045254397d19333390460e8562e19",
+        "co_scientist/tools/builtins/openalex.py": "305e53ab29acd73a354d9e42e6c33d6d0deb6e0d6ad44a23f84705b7dab0cab3",
         "co_scientist/tools/builtins/prior_ideas.py": "d354f66dac1e6ab5804681b1d4f51e66bb555c6a6912648bc477102e3bfe70b7"
       },
       "patch_file": "co-scientist.patch",

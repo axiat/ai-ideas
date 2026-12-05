@@ -407,3 +407,192 @@ def test_colab_drive_sandbox_atomic_ready_sentinel_and_delayed_result_sync(tmp_p
     assert pytest.approx(res.metrics["proxy_score"], rel=1e-5) == 0.912
     assert seen_spec.get("args") == ["--fast"]
     assert (seen_spec.get("env_vars") or {}).get("DRIVE_ENV") == "yes"
+
+    # Verify partial mid-sync JSON bytes recover cleanly once atomic write completes
+    done_partial = drive_root / "done" / "rc-partial1"
+    done_partial.mkdir(parents=True, exist_ok=True)
+    res_fp = done_partial / "result.json"
+    res_fp.write_text('{"returncode": 0, "stdout": ', encoding="utf-8")
+
+    def _finish_sync() -> None:
+        time.sleep(0.35)
+        res_fp.write_text(
+            json.dumps({"returncode": 0, "stdout": "proxy_score: 0.955\n", "stderr": ""}),
+            encoding="utf-8",
+        )
+
+    t2 = threading.Thread(target=_finish_sync, daemon=True)
+    t2.start()
+    partial_res = sb._collect_result(done_partial, 0.5)
+    t2.join(timeout=3)
+    assert partial_res.returncode == 0
+    assert pytest.approx(partial_res.metrics["proxy_score"], rel=1e-5) == 0.955
+
+    worker_out = tmp_path / "custom_worker.py"
+    ColabDriveSandbox.write_worker_notebook(
+        worker_out, colab_drive_root="/content/drive/MyDrive/autoresearch/custom_q"
+    )
+    assert "/content/drive/MyDrive/autoresearch/custom_q" in worker_out.read_text(encoding="utf-8")
+
+
+def test_colab_cli_session_loss_recovery_chunked_bootstrap_and_keep_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+
+    # Lower chunk threshold to 1 KiB to exercise multi-chunk upload & remote assembly
+    monkeypatch.setattr(ccs_mod, "_UPLOAD_CHUNK_BYTES", 1024)
+
+    vm_gen = tmp_path / "vm_gen.txt"
+    vm_gen.write_text("0", encoding="utf-8")
+    dead_flag = tmp_path / "kill_active_vm.flag"
+    log_file = tmp_path / "recovery_calls.jsonl"
+    fake_py = tmp_path / "fake_colab_recovery.py"
+    fake_py.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+
+ROOT = pathlib.Path({str(tmp_path)!r})
+GEN_FP = pathlib.Path({str(vm_gen)!r})
+DEAD_FP = pathlib.Path({str(dead_flag)!r})
+LOG_FP = pathlib.Path({str(log_file)!r})
+
+args = sys.argv[1:]
+with LOG_FP.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api", "--logtostderr"):
+        idx += 1
+    else:
+        break
+
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+
+if sub == "sessions":
+    sys.stdout.write("[colab] Pruned 1 stale local session(s).\\n")
+    sys.exit(0)
+
+if sub == "new":
+    gen = int(GEN_FP.read_text(encoding="utf-8")) + 1
+    GEN_FP.write_text(str(gen), encoding="utf-8")
+    vm_dir = ROOT / f"vm_{{gen}}" / "content"
+    if vm_dir.parent.exists():
+        shutil.rmtree(vm_dir.parent)
+    vm_dir.mkdir(parents=True, exist_ok=True)
+    sys.exit(0)
+
+if sub in ("stop", "restart-kernel", "install"):
+    sys.exit(0)
+
+gen = int(GEN_FP.read_text(encoding="utf-8"))
+vm_content = ROOT / f"vm_{{gen}}" / "content"
+
+if DEAD_FP.exists() and sub in ("upload", "exec"):
+    DEAD_FP.unlink()
+    sys.stderr.write("[colab] Session 'rc-warm' appears to be lost (404/401). Cleaning up.\\n")
+    sys.exit(1)
+
+if sub == "upload":
+    pos = []
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("-s", "--session"):
+            i += 2
+        else:
+            pos.append(rest[i])
+            i += 1
+    local_p = pathlib.Path(pos[0])
+    rel_remote = pos[1].lstrip("/")
+    if rel_remote.startswith("content/"):
+        rel_remote = rel_remote[len("content/"):]
+    dst = vm_content / rel_remote
+    if not dst.parent.is_dir():
+        sys.stdout.write("[colab] Upload failed: File or directory not found\\n")
+        sys.exit(1)
+    shutil.copy2(local_p, dst)
+    sys.exit(0)
+
+if sub == "exec":
+    f_path = ""
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("-s", "--session", "--timeout", "--output-image", "--env"):
+            i += 2
+        elif rest[i] in ("-f", "--file"):
+            f_path = rest[i + 1]
+            i += 2
+        else:
+            i += 1
+    code = pathlib.Path(f_path).read_text(encoding="utf-8").replace("/content", str(vm_content))
+    rfile = ROOT / f"_exec_{{gen}}.py"
+    rfile.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rfile)], cwd=str(vm_content), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    colab_bin = tmp_path / "colab_rec"
+    colab_bin.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8"
+    )
+    colab_bin.chmod(0o755)
+
+    # Create a 3.2 KiB bootstrap payload (> 1 KiB chunk limit -> 4 chunks)
+    boot_payload = tmp_path / "dataset_blob.bin"
+    raw_bytes = (b"AI-ULTRA-COLAB-CHUNK-" * 170)[:3300]
+    boot_payload.write_bytes(raw_bytes)
+
+    kept_state = tmp_path / "kept_sessions.json"
+    kept_state.write_text('{"rc": "alive"}\n', encoding="utf-8")
+
+    cfg = ColabCliConfig(
+        colab_binary=str(colab_bin),
+        gpu="L4",
+        gpu_fallbacks=("T4",),
+        reuse_session=True,
+        keep_alive=True,
+        state_file=str(kept_state),
+        auto_proxy=False,
+        bootstrap_uploads=((str(boot_payload), "/content/datasets/nested/blob.bin"),),
+        setup_script="test -f /content/datasets/nested/blob.bin",
+    )
+
+    sb = ColabCliSandbox(cfg, tmp_path / "work_rec")
+    proj = tmp_path / "proj_rec"
+    proj.mkdir()
+    (proj / "main.py").write_text(
+        "import pathlib\n"
+        "content_root = pathlib.Path(__file__).resolve().parents[2]\n"
+        "data = (content_root / 'datasets/nested/blob.bin').read_bytes()\n"
+        f"assert len(data) == {len(raw_bytes)}, len(data)\n"
+        "print('val_bpb: 0.880000')\n",
+        encoding="utf-8",
+    )
+    try:
+        r1 = sb.run_project(proj, entry_point="main.py", timeout_sec=30)
+        assert r1.returncode == 0, r1.stderr
+        assert pytest.approx(r1.metrics["val_bpb"], rel=1e-5) == 0.88
+
+        # Simulate remote Colab VM expiring (404/401) between iter 1 and iter 2
+        dead_flag.write_text("1", encoding="utf-8")
+        r2 = sb.run_project(proj, entry_point="main.py", timeout_sec=30)
+        assert r2.returncode == 0, r2.stderr
+        assert pytest.approx(r2.metrics["val_bpb"], rel=1e-5) == 0.88
+    finally:
+        sb.close()
+
+    # Verify session was re-provisioned onto vm_2 and keep_alive preserved state_file without calling stop
+    assert int(vm_gen.read_text(encoding="utf-8")) == 2
+    assert kept_state.is_file()
+    calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    assert not any("stop" in c for c in calls)
+    assert sum(1 for c in calls if "_up_part_" in " ".join(c)) >= 8

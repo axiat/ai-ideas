@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import importlib.util
 import json
 import os
 import pathlib
@@ -33,7 +34,9 @@ try:
     from autoresearch.colab_bridge import (
         colab_preflight_report,
         discover_local_google_drives,
+        ensure_rc_importable,
         main as colab_bridge_main,
+        write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
         export_from_compact_memory,
@@ -58,7 +61,9 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 autoresearch/l
     from autoresearch.colab_bridge import (
         colab_preflight_report,
         discover_local_google_drives,
+        ensure_rc_importable,
         main as colab_bridge_main,
+        write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
         export_from_compact_memory,
@@ -86,9 +91,16 @@ _CODEX_ISSUE_RE = re.compile(r"(?m)^\s*(?:[-*]\s*)?(CRITICAL_ISSUE|ISSUE)\b", re
 
 
 def _ensure_rc_importable() -> None:
-    rc_str = str(RC_DIR)
-    if rc_str not in sys.path:
-        sys.path.insert(0, rc_str)
+    ensure_rc_importable()
+
+
+def _resolve_local_sandbox_python() -> str:
+    if importlib.util.find_spec("torch") is not None:
+        return sys.executable
+    rc_py = RC_DIR / ".venv" / "bin" / "python"
+    if rc_py.is_file():
+        return str(rc_py)
+    return sys.executable
 
 
 def _extract_python_code(text: str) -> str:
@@ -146,6 +158,8 @@ def _load_and_customize_rc_config(
     colab_keep_alive: bool | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
+    eval_options: dict[str, Any] | None = None,
+    ensure_drive_queue: bool = False,
 ) -> Any:
     _ensure_rc_importable()
     from researchclaw.config import RCConfig
@@ -156,10 +170,12 @@ def _load_and_customize_rc_config(
     exp = rc_cfg.experiment
 
     if norm_backend == "local":
-        exp = dataclasses.replace(exp, mode="sandbox")
-        return dataclasses.replace(rc_cfg, experiment=exp)
-
-    if norm_backend == "colab_cli":
+        sb_cfg = dataclasses.replace(
+            exp.sandbox, python_path=_resolve_local_sandbox_python()
+        )
+        exp = dataclasses.replace(exp, mode="sandbox", sandbox=sb_cfg)
+        rc_cfg = dataclasses.replace(rc_cfg, experiment=exp)
+    elif norm_backend == "colab_cli":
         cc = exp.colab_cli
         updates: dict[str, Any] = {}
         if colab_gpu is not None:
@@ -173,21 +189,44 @@ def _load_and_customize_rc_config(
         if updates:
             cc = dataclasses.replace(cc, **updates)
         exp = dataclasses.replace(exp, mode="colab_cli", colab_cli=cc)
-        return dataclasses.replace(rc_cfg, experiment=exp)
-
-    if norm_backend == "colab_drive":
+        rc_cfg = dataclasses.replace(rc_cfg, experiment=exp)
+    elif norm_backend == "colab_drive":
         cd = exp.colab_drive
-        eff_root = colab_drive_root
-        if eff_root == "auto":
-            drives = discover_local_google_drives()
+        raw_root = (
+            colab_drive_root
+            or os.environ.get("COLAB_DRIVE_ROOT", "").strip()
+            or cd.drive_root
+            or ""
+        ).strip()
+        is_account_hint = (
+            bool(raw_root)
+            and raw_root.lower() != "auto"
+            and "@" in raw_root
+            and not os.path.isabs(raw_root)
+            and not pathlib.Path(raw_root).expanduser().exists()
+        )
+        if not raw_root or raw_root.lower() == "auto" or is_account_hint:
+            hint = raw_root if is_account_hint else ""
+            drives = discover_local_google_drives(account_hint=hint)
             if drives:
-                eff_root = str(drives[0] / "autoresearch" / "colab_queue")
-        if eff_root:
-            cd = dataclasses.replace(cd, drive_root=eff_root)
+                qdir = drives[0] / "autoresearch" / "colab_queue"
+                if ensure_drive_queue:
+                    try:
+                        qdir.mkdir(parents=True, exist_ok=True)
+                        if not (qdir / "colab_worker.py").is_file():
+                            write_colab_drive_worker(qdir)
+                    except OSError:
+                        pass
+                eff_root = str(qdir) if (ensure_drive_queue or qdir.is_dir()) else str(drives[0])
+            else:
+                eff_root = ""
+        else:
+            eff_root = raw_root
+        cd = dataclasses.replace(cd, drive_root=eff_root)
         exp = dataclasses.replace(exp, mode="colab_drive", colab_drive=cd)
-        return dataclasses.replace(rc_cfg, experiment=exp)
+        rc_cfg = dataclasses.replace(rc_cfg, experiment=exp)
 
-    return rc_cfg
+    return plugin.customize_rc_config(rc_cfg, norm_backend, eval_options or {})
 
 
 def update_coscientist_hypothesis_outcome(
@@ -326,7 +365,7 @@ def _build_empirical_preferences_text(
                 SELECT hypothesis_title, primary_metric_key, primary_metric_value,
                        proxy_score, memory_gain_pct, stage15_decision, failure_diagnosis
                 FROM empirical_runs
-                WHERE domain = ? OR domain = ''
+                WHERE domain = ?
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
@@ -448,8 +487,20 @@ def run_doctor(
         report["backend_detail"] = backend_msg
         report["local_google_drives"] = [str(p) for p in discover_local_google_drives()]
     else:
-        report["backend_ok"] = True
-        report["backend_detail"] = f"local python={sys.executable}"
+        local_py = rc_cfg.experiment.sandbox.python_path
+        cp_loc = subprocess.run(
+            [str(local_py), "-c", "import sys; print(sys.executable)"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        report["backend_ok"] = cp_loc.returncode == 0
+        report["backend_detail"] = (
+            f"local python={local_py}"
+            if cp_loc.returncode == 0
+            else f"local python check failed ({local_py}): {(cp_loc.stderr or cp_loc.stdout).strip()[:200]}"
+        )
 
     # 5. Domain harness check
     h_check = plugin.doctor_check(norm_backend, rc_cfg)
@@ -563,7 +614,7 @@ def run_ideate(
     post_sessions = _list_cosci_sessions(eff_cosci_db)
     new_session_id = next((sid for sid in post_sessions if sid not in prior_sessions), None)
     if new_session_id is not None:
-        fresh = export_from_coscientist(
+        return export_from_coscientist(
             cosci_db=eff_cosci_db,
             session_id=new_session_id,
             limit=num_ideas,
@@ -572,10 +623,9 @@ def run_ideate(
             harness=plugin,
             backend=backend,
         )
-        if fresh:
-            return fresh
     return export_from_coscientist(
         cosci_db=eff_cosci_db,
+        expected_goal=eff_goal,
         limit=num_ideas,
         only_untested=only_untested,
         compact_db=compact_db,
@@ -614,6 +664,16 @@ def evaluate_brief_with_autoresearchclaw(
     from researchclaw.experiment.factory import create_sandbox
     from researchclaw.llm.acp_client import ACPClient
 
+    eval_options: dict[str, Any] = {
+        "epochs": epochs,
+        "train_eps": train_eps,
+        "val_eps": val_eps,
+        "dataset_root": dataset_root,
+        "allow_synthetic_dataset": allow_synthetic_dataset,
+    }
+    if min_free_vram_mb is not None:
+        eval_options["min_free_vram_mb"] = min_free_vram_mb
+
     rc_acp_cwd = ROOT / "tmp" / "rc_acp_cwd"
     rc_acp_cwd.mkdir(parents=True, exist_ok=True)
     rc_cfg = _load_and_customize_rc_config(
@@ -624,6 +684,8 @@ def evaluate_brief_with_autoresearchclaw(
         colab_keep_alive=colab_keep_alive,
         colab_proxy_url=colab_proxy_url,
         colab_drive_root=colab_drive_root,
+        eval_options=eval_options,
+        ensure_drive_queue=True,
     )
 
     run_id = f"{plugin.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
@@ -650,16 +712,6 @@ def evaluate_brief_with_autoresearchclaw(
         exec_timeout = rc_cfg.experiment.colab_drive.timeout_sec
     else:
         exec_timeout = rc_cfg.experiment.time_budget_sec
-
-    eval_options: dict[str, Any] = {
-        "epochs": epochs,
-        "train_eps": train_eps,
-        "val_eps": val_eps,
-        "dataset_root": dataset_root,
-        "allow_synthetic_dataset": allow_synthetic_dataset,
-    }
-    if min_free_vram_mb is not None:
-        eval_options["min_free_vram_mb"] = min_free_vram_mb
 
     try:
         for iteration in range(1, max_iterations + 1):
@@ -998,6 +1050,7 @@ def run_cycle(
                 b
                 for b in export_from_coscientist(
                     cosci_db=eff_cosci_db,
+                    expected_goal=eff_goal,
                     limit=evals_per_round + len(evaluated_ids),
                     only_untested=True,
                     compact_db=db_path,
@@ -1037,6 +1090,7 @@ def run_cycle(
                 *ideated_briefs,
                 *export_from_coscientist(
                     cosci_db=eff_cosci_db,
+                    expected_goal=eff_goal,
                     limit=evals_per_round + len(evaluated_ids) + 4,
                     only_untested=True,
                     compact_db=db_path,
@@ -1069,45 +1123,74 @@ def run_cycle(
         eval_results: list[dict[str, Any]] = []
         stopped_early = False
 
-        for brief in selected:
-            bid = str(brief.get("item_id") or "")
-            if bid:
-                evaluated_ids.add(bid)
-            res = eval_fn(
-                brief,
-                harness=plugin,
-                backend=norm_backend,
-                max_iterations=max_iterations,
-                epochs=epochs,
-                train_eps=train_eps,
-                val_eps=val_eps,
-                min_free_vram_mb=min_free_vram_mb,
-                dataset_root=dataset_root,
-                allow_synthetic_dataset=allow_synthetic_dataset,
-                colab_gpu=colab_gpu,
-                colab_session=colab_session,
-                colab_keep_alive=colab_keep_alive,
-                colab_proxy_url=colab_proxy_url,
-                colab_drive_root=colab_drive_root,
-                model=model,
-                verify_with_codex=verify_with_codex,
-                db_path=db_path,
-                cosci_db=eff_cosci_db,
-            )
-            eval_results.append(res)
-            dec = str(res.get("decision") or "PIVOT").upper()
-            counts[dec] = counts.get(dec, 0) + 1
-            cur_score = _extract_run_score(plugin, res)
-            if cur_score is not None and (
-                best_run is None
-                or best_run_score is None
-                or plugin.is_better_score(cur_score, best_run_score)
-            ):
-                best_run = res
-                best_run_score = cur_score
-            if stop_on_proceed and dec == "PROCEED":
-                stopped_early = True
-                break
+        round_shared_colab_session: str | None = None
+        eff_colab_session = colab_session
+        eff_colab_keep = colab_keep_alive
+        if (
+            eval_fn is evaluate_brief_with_autoresearchclaw
+            and norm_backend == "colab_cli"
+            and len(selected) > 1
+            and not colab_session
+            and not colab_keep_alive
+        ):
+            round_shared_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
+            eff_colab_session = round_shared_colab_session
+            eff_colab_keep = True
+
+        try:
+            for brief in selected:
+                bid = str(brief.get("item_id") or "")
+                if bid:
+                    evaluated_ids.add(bid)
+                res = eval_fn(
+                    brief,
+                    harness=plugin,
+                    backend=norm_backend,
+                    max_iterations=max_iterations,
+                    epochs=epochs,
+                    train_eps=train_eps,
+                    val_eps=val_eps,
+                    min_free_vram_mb=min_free_vram_mb,
+                    dataset_root=dataset_root,
+                    allow_synthetic_dataset=allow_synthetic_dataset,
+                    colab_gpu=colab_gpu,
+                    colab_session=eff_colab_session,
+                    colab_keep_alive=eff_colab_keep,
+                    colab_proxy_url=colab_proxy_url,
+                    colab_drive_root=colab_drive_root,
+                    model=model,
+                    verify_with_codex=verify_with_codex,
+                    db_path=db_path,
+                    cosci_db=eff_cosci_db,
+                )
+                eval_results.append(res)
+                dec = str(res.get("decision") or "PIVOT").upper()
+                counts[dec] = counts.get(dec, 0) + 1
+                cur_score = _extract_run_score(plugin, res)
+                if cur_score is not None and (
+                    best_run is None
+                    or best_run_score is None
+                    or plugin.is_better_score(cur_score, best_run_score)
+                ):
+                    best_run = res
+                    best_run_score = cur_score
+                if stop_on_proceed and dec == "PROCEED":
+                    stopped_early = True
+                    break
+        finally:
+            if round_shared_colab_session is not None:
+                _ensure_rc_importable()
+                from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+                cleanup_cfg = _load_and_customize_rc_config(
+                    plugin,
+                    norm_backend,
+                    colab_gpu=colab_gpu,
+                    colab_proxy_url=colab_proxy_url,
+                )
+                ColabCliSandbox.stop_named_session(
+                    cleanup_cfg.experiment.colab_cli, round_shared_colab_session
+                )
 
         round_reports.append(
             {
@@ -1180,36 +1263,24 @@ def _add_execution_args(p: argparse.ArgumentParser, *, default_iters: int) -> No
     p.add_argument("--allow-synthetic-dataset", action="store_true")
     p.add_argument("--colab-gpu", type=str, default=None, help="Colab GPU (`H100`, `A100`, `L4`, `G4`, `T4`, or empty for CPU).")
     p.add_argument("--colab-session", type=str, default=None, help="Optional Colab session name to create or attach to.")
-    p.add_argument("--colab-keep-alive", action="store_true", help="Keep Colab session running after evaluation completes.")
+    p.add_argument(
+        "--colab-keep-alive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep Colab session running after evaluation completes (defaults to config setting).",
+    )
     p.add_argument("--colab-proxy-url", type=str, default=None, help="Explicit HTTP/HTTPS proxy URL for Colab CLI.")
-    p.add_argument("--colab-drive-root", type=str, default=None, help="Local Google Drive queue path (or `auto`) for `colab_drive`.")
+    p.add_argument("--colab-drive-root", type=str, default=None, help="Local Google Drive queue path, account email hint, or `auto` for `colab_drive`.")
     p.add_argument("--model", type=str, default="gemini-4-neon-high")
     p.add_argument("--verify-with-codex", action="store_true")
 
 
 def main(argv: list[str] | None = None) -> int:
-    try:
-        import yaml as _unused_yaml  # noqa: F401
-    except ImportError:
-        rc_py = RC_DIR / ".venv" / "bin" / "python"
-        if rc_py.is_file() and pathlib.Path(sys.executable).resolve() != rc_py.resolve():
-            existing_pp = os.environ.get("PYTHONPATH", "")
-            os.environ["PYTHONPATH"] = (
-                f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT)
-            )
-            os.execv(
-                str(rc_py),
-                [
-                    str(rc_py),
-                    "-m",
-                    "autoresearch.loop_controller",
-                    *(argv if argv is not None else sys.argv[1:]),
-                ],
-            )
-
     raw_argv = list(argv if argv is not None else sys.argv[1:])
     if raw_argv and raw_argv[0] == "colab":
-        return colab_bridge_main(raw_argv[1:])
+        return colab_bridge_main(
+            raw_argv[1:], prog="python3 -m autoresearch.loop_controller colab"
+        )
 
     parser = argparse.ArgumentParser(description="Domain-general Closed-Loop Autoresearch Controller.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1306,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
                         limit=1,
                         harness=plugin,
                         backend=args.backend,
+                        enforce_domain_keywords=(args.query is None),
                     )
             if not cands:
                 raise SystemExit(f"No candidate briefs found for source={args.source!r}.")

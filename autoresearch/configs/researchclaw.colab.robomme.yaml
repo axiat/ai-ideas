@@ -96,9 +96,15 @@ experiment:
     timeout_sec: 900
     idle_timeout_sec: 0.0
     setup_script: >-
-      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] && [ -f /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz ]; then
-        mkdir -p /content/datasets/robomme-tttrm-all &&
-        tar -xzf /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz -C /content/datasets/robomme-tttrm-all;
+      if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ]; then
+        for _arc in /content/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz; do
+          if [ -f "$_arc" ]; then
+            mkdir -p /content/datasets/robomme-tttrm-all &&
+            tar -xzf "$_arc" -C /content/datasets/robomme-tttrm-all &&
+            break;
+          fi;
+        done;
+        rm -f /content/datasets/robomme-proxy.tar.gz;
       fi
     env_vars:
       XLA_PYTHON_CLIENT_PREALLOCATE: "false"

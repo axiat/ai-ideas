@@ -114,6 +114,15 @@ class HarnessPlugin(abc.ABC):
     def decide_outcome(self, best_metrics: dict[str, float]) -> OutcomeVerdict:
         """Produce Stage-15 `PROCEED` / `REFINE` / `PIVOT` decision from `best_metrics`."""
 
+    def customize_rc_config(
+        self,
+        rc_cfg: Any,
+        backend: str,
+        eval_options: dict[str, Any],
+    ) -> Any:
+        """Apply optional domain-specific runtime customizations (e.g. dataset staging)."""
+        return rc_cfg
+
     def doctor_check(self, backend: str, rc_cfg: Any) -> dict[str, Any]:
         """Run optional domain-specific preflight checks for `doctor`."""
         return {"harness_ok": True, "detail": f"harness={self.name} backend={backend}"}
