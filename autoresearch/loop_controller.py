@@ -17,6 +17,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import importlib.util
+import inspect
 import json
 import os
 import pathlib
@@ -1141,6 +1142,18 @@ def _extract_run_score(plugin: HarnessPlugin, res: dict[str, Any]) -> float | No
     return None
 
 
+def _eval_fn_accepts_output_dir(eval_fn: Callable[..., Any]) -> bool:
+    if eval_fn is evaluate_brief_with_autoresearchclaw:
+        return True
+    try:
+        params = inspect.signature(eval_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "output_dir" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def run_cycle(
     goal: str | None = None,
     *,
@@ -1308,34 +1321,41 @@ def run_cycle(
             eff_colab_session = round_shared_colab_session
             eff_colab_keep = True
 
+        pass_eval_output_dir = (
+            cycle_output_dir is not None and _eval_fn_accepts_output_dir(eval_fn)
+        )
         try:
-            for brief in selected:
+            for eval_idx, brief in enumerate(selected, start=1):
                 bid = str(brief.get("item_id") or "")
                 if bid:
                     evaluated_ids.add(bid)
-                res = eval_fn(
-                    brief,
-                    harness=plugin,
-                    backend=norm_backend,
-                    max_iterations=max_iterations,
-                    epochs=epochs,
-                    train_eps=train_eps,
-                    val_eps=val_eps,
-                    min_free_vram_mb=min_free_vram_mb,
-                    dataset_root=dataset_root,
-                    allow_synthetic_dataset=allow_synthetic_dataset,
-                    colab_gpu=colab_gpu,
-                    colab_high_mem=colab_high_mem,
-                    colab_session=eff_colab_session,
-                    colab_keep_alive=eff_colab_keep,
-                    colab_proxy_url=colab_proxy_url,
-                    colab_drive_root=colab_drive_root,
-                    colab_account_hint=colab_account_hint,
-                    model=model,
-                    verify_with_codex=verify_with_codex,
-                    db_path=db_path,
-                    cosci_db=eff_cosci_db,
-                )
+                eval_kwargs: dict[str, Any] = {
+                    "harness": plugin,
+                    "backend": norm_backend,
+                    "max_iterations": max_iterations,
+                    "epochs": epochs,
+                    "train_eps": train_eps,
+                    "val_eps": val_eps,
+                    "min_free_vram_mb": min_free_vram_mb,
+                    "dataset_root": dataset_root,
+                    "allow_synthetic_dataset": allow_synthetic_dataset,
+                    "colab_gpu": colab_gpu,
+                    "colab_high_mem": colab_high_mem,
+                    "colab_session": eff_colab_session,
+                    "colab_keep_alive": eff_colab_keep,
+                    "colab_proxy_url": colab_proxy_url,
+                    "colab_drive_root": colab_drive_root,
+                    "colab_account_hint": colab_account_hint,
+                    "model": model,
+                    "verify_with_codex": verify_with_codex,
+                    "db_path": db_path,
+                    "cosci_db": eff_cosci_db,
+                }
+                if pass_eval_output_dir:
+                    eval_kwargs["output_dir"] = (
+                        work_dir / f"round_{round_idx}_eval_{eval_idx}"
+                    )
+                res = eval_fn(brief, **eval_kwargs)
                 eval_results.append(res)
                 dec = str(res.get("decision") or "PIVOT").upper()
                 counts[dec] = counts.get(dec, 0) + 1
@@ -1360,6 +1380,9 @@ def run_cycle(
                     norm_backend,
                     colab_gpu=colab_gpu,
                     colab_proxy_url=colab_proxy_url,
+                    project_root=work_dir.expanduser().resolve()
+                    if cycle_output_dir is not None
+                    else ROOT,
                 )
                 ColabCliSandbox.stop_named_session(
                     cleanup_cfg.experiment.colab_cli, round_shared_colab_session

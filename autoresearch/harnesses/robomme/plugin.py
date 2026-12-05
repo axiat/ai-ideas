@@ -48,23 +48,27 @@ def discover_local_robomme_proxy_tar(
 
     candidates: list[pathlib.Path] = []
     raw_drive = str(drive_root or "").strip()
-    if raw_drive and raw_drive.lower() != "auto":
-        candidates.append(
-            resolve_drive_dataset_dest(
-                "robomme-proxy.tar.gz",
-                drive_root=drive_root,
-                account_hint=account_hint,
-                home=home,
+    explicit_drive = bool(raw_drive and raw_drive.lower() != "auto")
+    strict_hint = bool((account_hint or "").strip())
+    if explicit_drive:
+        mount = resolve_drive_mount_root(
+            drive_root, home=home, account_hint=account_hint
+        )
+        if mount is not None and mount.is_dir():
+            candidates.extend(
+                [
+                    mount / "autoresearch" / "datasets" / "robomme-proxy.tar.gz",
+                    mount / "datasets" / "robomme-proxy.tar.gz",
+                ]
+            )
+    else:
+        candidates.extend(
+            drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
+            for drive in discover_local_google_drives(
+                home=home, account_hint=account_hint, strict_hint=strict_hint
             )
         )
-    strict_hint = bool((account_hint or "").strip())
-    candidates.extend(
-        drive / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
-        for drive in discover_local_google_drives(
-            home=home, account_hint=account_hint, strict_hint=strict_hint
-        )
-    )
-    if not strict_hint and not (raw_drive and raw_drive.lower() != "auto"):
+    if not strict_hint and not explicit_drive:
         candidates.append(ROOT / "tmp" / "robomme-proxy.tar.gz")
     for cand in candidates:
         if cand.is_file():
@@ -679,16 +683,36 @@ class RobommeHarnessPlugin(HarnessPlugin):
         norm_backend = normalize_backend(backend)
         account_hint = str(eval_options.get("account_hint", "") or "")
         drive_root = eval_options.get("drive_root")
+        dataset_root = str(eval_options.get("dataset_root", "") or "")
+        opt_home = eval_options.get("home")
+
+        def _attach_opts(cfg_obj: Any) -> Any:
+            try:
+                object.__setattr__(
+                    cfg_obj,
+                    "_robomme_eval_options",
+                    {
+                        "account_hint": account_hint,
+                        "drive_root": drive_root,
+                        "dataset_root": dataset_root,
+                        "home": opt_home,
+                    },
+                )
+            except (AttributeError, TypeError):
+                pass
+            return cfg_obj
+
         if norm_backend != "colab_cli":
-            return rc_cfg
-        if eval_options.get("dataset_root"):
-            return rc_cfg
+            return _attach_opts(rc_cfg)
+        if dataset_root:
+            return _attach_opts(rc_cfg)
         local_tar = discover_local_robomme_proxy_tar(
+            home=opt_home,
             account_hint=account_hint,
             drive_root=drive_root,
         )
         if local_tar is None:
-            return rc_cfg
+            return _attach_opts(rc_cfg)
         cc = rc_cfg.experiment.colab_cli
         existing = list(getattr(cc, "bootstrap_uploads", ()) or ())
         markers = dict(getattr(cc, "bootstrap_upload_markers", ()) or ())
@@ -707,8 +731,8 @@ class RobommeHarnessPlugin(HarnessPlugin):
                 bootstrap_upload_markers=tuple(markers.items()),
             )
             exp = dataclasses.replace(rc_cfg.experiment, colab_cli=cc)
-            return dataclasses.replace(rc_cfg, experiment=exp)
-        return rc_cfg
+            return _attach_opts(dataclasses.replace(rc_cfg, experiment=exp))
+        return _attach_opts(rc_cfg)
 
     def export_dataset_slice(
         self,
@@ -733,19 +757,33 @@ class RobommeHarnessPlugin(HarnessPlugin):
             feature_dtype=str(kwargs.get("feature_dtype") or "float16"),
         )
 
-    def doctor_check(self, backend: str, rc_cfg: Any) -> dict[str, Any]:
+    def doctor_check(
+        self,
+        backend: str,
+        rc_cfg: Any,
+        *,
+        account_hint: str = "",
+        drive_root: str | pathlib.Path | None = None,
+        home: pathlib.Path | None = None,
+    ) -> dict[str, Any]:
         from autoresearch.harnesses.robomme import prepare_eval
 
         seal_ok, seal_msg = prepare_eval.verify_seal()
         norm_backend = normalize_backend(backend)
         if norm_backend != "ssh3":
-            unpacked_ok = (DEFAULT_LOCAL_EXTRACTED_DIR / "PatternLock" / "train").is_dir()
+            saved_opts = getattr(rc_cfg, "_robomme_eval_options", None) or {}
+            eff_home = home if home is not None else saved_opts.get("home")
+            cfg_ds_root = str(saved_opts.get("dataset_root", "") or "").strip()
+            unpacked_ok = (DEFAULT_LOCAL_EXTRACTED_DIR / "PatternLock" / "train").is_dir() or (
+                bool(cfg_ds_root)
+                and (pathlib.Path(cfg_ds_root).expanduser() / "PatternLock" / "train").is_dir()
+            )
             if norm_backend == "colab_drive":
                 cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
-                drive_root = getattr(cd_cfg, "drive_root", "") or ""
+                dr_val = getattr(cd_cfg, "drive_root", "") or ""
                 mount = (
-                    resolve_drive_mount_root(drive_root)
-                    if drive_root
+                    resolve_drive_mount_root(dr_val, home=eff_home)
+                    if dr_val
                     else None
                 )
                 drive_tar: pathlib.Path | None = None
@@ -779,10 +817,32 @@ class RobommeHarnessPlugin(HarnessPlugin):
                         if p_s.is_file():
                             configured_tar = p_s.resolve()
                             break
-                local_tar = configured_tar or discover_local_robomme_proxy_tar()
-                staged_ok = local_tar is not None
+                local_tar = configured_tar
+                staged_ok = local_tar is not None or (
+                    bool(cfg_ds_root)
+                    and (pathlib.Path(cfg_ds_root).expanduser() / "PatternLock" / "train").is_dir()
+                )
             else:
-                local_tar = discover_local_robomme_proxy_tar()
+                cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
+                eff_hint = (
+                    account_hint or str(saved_opts.get("account_hint", "") or "")
+                ).strip()
+                raw_saved_dr = saved_opts.get("drive_root")
+                raw_cd_dr = getattr(cd_cfg, "drive_root", "") or ""
+                eff_drive: str | pathlib.Path | None
+                if drive_root is not None and str(drive_root).strip():
+                    eff_drive = drive_root
+                elif raw_saved_dr is not None and str(raw_saved_dr).strip():
+                    eff_drive = raw_saved_dr
+                elif raw_cd_dr.strip() and raw_cd_dr.strip().lower() != "auto":
+                    eff_drive = raw_cd_dr.strip()
+                else:
+                    eff_drive = os.environ.get("COLAB_DRIVE_ROOT", "").strip() or None
+                local_tar = discover_local_robomme_proxy_tar(
+                    home=eff_home,
+                    account_hint=eff_hint,
+                    drive_root=eff_drive,
+                )
                 staged_ok = (local_tar is not None) or unpacked_ok
             return {
                 "harness_ok": seal_ok,

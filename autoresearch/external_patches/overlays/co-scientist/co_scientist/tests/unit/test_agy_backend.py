@@ -168,6 +168,41 @@ def test_agy_routing_preserves_thinking_budget_and_schema_sanitizer() -> None:
     }
 
 
+def test_sanitize_gemini_schema_non_int_str_const_and_multi_element_numeric_enum() -> None:
+    cleaned = sanitize_gemini_schema(
+        {
+            "type": "object",
+            "properties": {
+                "bool_const_bare": {"const": True},
+                "bool_const_typed": {"type": "boolean", "const": False},
+                "float_const": {"const": 0.25},
+                "none_const_bare": {"const": None},
+                "none_const_typed": {"type": "null", "const": None},
+                "nullable_union": {"anyOf": [{"type": "string"}, {"const": None}]},
+                "int_multi_enum_typed": {"type": "integer", "enum": [1, 2, 4, 8]},
+                "int_multi_enum_bare": {"enum": [5, 2, 3]},
+                "float_multi_enum": {"type": "number", "enum": [0.1, 0.5, 1.0]},
+                "mixed_num_enum": {"enum": [1, 2.5]},
+                "bool_enum": {"enum": [True, False]},
+                "str_enum": {"type": "string", "enum": ["fast", "accurate"]},
+            },
+        }
+    )
+    props = cleaned["properties"]
+    assert props["bool_const_bare"] == {"type": "boolean"}
+    assert props["bool_const_typed"] == {"type": "boolean"}
+    assert props["float_const"] == {"type": "number", "minimum": 0.25, "maximum": 0.25}
+    assert props["none_const_bare"] == {}
+    assert props["none_const_typed"] == {"type": "null"}
+    assert props["nullable_union"] == {"anyOf": [{"type": "string"}, {}]}
+    assert props["int_multi_enum_typed"] == {"type": "integer", "minimum": 1, "maximum": 8}
+    assert props["int_multi_enum_bare"] == {"type": "integer", "minimum": 2, "maximum": 5}
+    assert props["float_multi_enum"] == {"type": "number", "minimum": 0.1, "maximum": 1.0}
+    assert props["mixed_num_enum"] == {"type": "number", "minimum": 1, "maximum": 2.5}
+    assert props["bool_enum"] == {"type": "boolean"}
+    assert props["str_enum"] == {"type": "string", "enum": ["fast", "accurate"]}
+
+
 def test_agy_omits_conflicting_effort_flag_when_model_id_has_tier_suffix(tmp_path: Path) -> None:
     fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.24')\n")
     cfg = Config()

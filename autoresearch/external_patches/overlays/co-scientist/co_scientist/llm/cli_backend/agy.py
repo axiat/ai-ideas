@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -248,25 +249,49 @@ def _clean_node(node: Any) -> Any:
         if k in ("$schema", "default", "additionalProperties", "title"):
             continue
         if k == "const":
-            if isinstance(v, int) and not isinstance(v, bool):
+            if isinstance(v, bool):
+                out.setdefault("type", "boolean")
+                continue
+            if isinstance(v, int):
                 out["minimum"] = v
                 out["maximum"] = v
                 out.setdefault("type", "integer")
+                continue
+            if isinstance(v, float):
+                if math.isfinite(v):
+                    out["minimum"] = v
+                    out["maximum"] = v
+                out.setdefault("type", "number")
                 continue
             if isinstance(v, str):
                 out["enum"] = [v]
                 out.setdefault("type", "string")
                 continue
-        if (
-            k == "enum"
-            and isinstance(v, list)
-            and len(v) == 1
-            and isinstance(v[0], int)
-            and not isinstance(v[0], bool)
-        ):
-            out["minimum"] = v[0]
-            out["maximum"] = v[0]
+            if v is None:
+                continue
+            if isinstance(v, list):
+                out.setdefault("type", "array")
+                continue
+            if isinstance(v, dict):
+                out.setdefault("type", "object")
+                continue
             continue
+        if k == "enum" and isinstance(v, list):
+            if v and all(isinstance(x, bool) for x in v):
+                out.setdefault("type", "boolean")
+                continue
+            if v and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in v
+            ):
+                out["minimum"] = min(v)
+                out["maximum"] = max(v)
+                inferred_type = (
+                    "integer"
+                    if all(isinstance(x, int) and not isinstance(x, bool) for x in v)
+                    else "number"
+                )
+                out.setdefault("type", inferred_type)
+                continue
         if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
             out[k] = {pk: _clean_node(pv) for pk, pv in v.items()}
         elif k == "items" and isinstance(v, (dict, list)):
@@ -275,6 +300,10 @@ def _clean_node(node: Any) -> Any:
             out[k] = [_clean_node(elem) for elem in v]
         elif k == "not" and isinstance(v, dict):
             out["not"] = _clean_node(v)
+        elif k == "minimum" and "minimum" in out and isinstance(v, (int, float)):
+            out["minimum"] = max(out["minimum"], v)
+        elif k == "maximum" and "maximum" in out and isinstance(v, (int, float)):
+            out["maximum"] = min(out["maximum"], v)
         else:
             out[k] = v
     if (

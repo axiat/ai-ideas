@@ -922,7 +922,7 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..b1cc3fa 100644
+index 20f0336..2698f0b 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,8 +10,11 @@ Key advantage: a single persistent session maintains context across all
@@ -1136,7 +1136,7 @@ index 20f0336..b1cc3fa 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +323,312 @@ class ACPClient:
+@@ -205,6 +323,319 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -1151,7 +1151,7 @@ index 20f0336..b1cc3fa 100644
 +        return f" | stderr: {joined[-600:]}"
 +
 +    def _stdio_rpc(
-+        self, method: str, params: dict[str, Any], *, timeout_sec: int | None = None
++        self, method: str, params: dict[str, Any], *, timeout_sec: float | None = None
 +    ) -> tuple[dict[str, Any], str]:
 +        proc = self._stdio_proc
 +        q = self._stdio_queue
@@ -1172,13 +1172,16 @@ index 20f0336..b1cc3fa 100644
 +                f"agent needs reconnect: stdin write failed ({exc}){self._format_stderr_tail()}"
 +            ) from exc
 +
-+        deadline = time.monotonic() + (timeout_sec or self.config.timeout_sec)
++        eff_timeout = timeout_sec if timeout_sec is not None else self.config.timeout_sec
++        expected_sid = params.get("sessionId")
++        deadline = time.monotonic() + eff_timeout
 +        chunks: list[str] = []
 +        while True:
 +            remaining = deadline - time.monotonic()
 +            if remaining <= 0:
++                self.close()
 +                raise RuntimeError(
-+                    f"ACP stdio {method} timed out after {timeout_sec or self.config.timeout_sec}s"
++                    f"ACP stdio {method} timed out after {eff_timeout}s"
 +                    f"{self._format_stderr_tail()}"
 +                )
 +            try:
@@ -1204,8 +1207,12 @@ index 20f0336..b1cc3fa 100644
 +            except json.JSONDecodeError:
 +                continue
 +            if msg.get("method") == "session/update":
-+                upd = (msg.get("params") or {}).get("update") or {}
-+                if upd.get("sessionUpdate") == "agent_message_chunk":
++                msg_params = msg.get("params")
++                msg_params_dict = msg_params if isinstance(msg_params, dict) else {}
++                if expected_sid and msg_params_dict.get("sessionId") != expected_sid:
++                    continue
++                upd = msg_params_dict.get("update") or {}
++                if isinstance(upd, dict) and upd.get("sessionUpdate") == "agent_message_chunk":
 +                    cblock = upd.get("content") or {}
 +                    if isinstance(cblock, dict) and cblock.get("type") == "text":
 +                        chunks.append(str(cblock.get("text") or ""))

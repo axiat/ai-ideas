@@ -719,6 +719,13 @@ class ColabCliSandbox:
                 except OSError:
                     pass
 
+    def _ensure_ephemeral_state_file(self) -> None:
+        """Switch to an isolated ephemeral session state file so user stores are never mutated."""
+        if not self._ephemeral_state_file or self._state_file is None:
+            self._use_default_store = False
+            self._state_file = self.workdir / f"_colab_cli_sessions_{uuid.uuid4().hex[:6]}.json"
+            self._ephemeral_state_file = True
+
     def _invalidate_dead_session(self) -> None:
         """Clear cached warm-session state when the remote Colab VM has expired or disconnected."""
         stale = self._active_session
@@ -729,8 +736,8 @@ class ColabCliSandbox:
         self._allocated_hardware = ""
         if stale and not was_owned:
             self._invalidated_attached_sessions.add(stale)
-        if stale and self._colab_bin:
-            if was_owned and not self.config.keep_alive:
+        if stale and self._colab_bin and was_owned:
+            if not self.config.keep_alive:
                 try:
                     self._run_colab(["stop", "-s", stale], timeout_sec=30.0)
                 except Exception:  # noqa: BLE001
@@ -739,11 +746,8 @@ class ColabCliSandbox:
                 self._run_colab(["sessions"], timeout_sec=20.0)
             except Exception:  # noqa: BLE001
                 pass
-        explicit_state = (getattr(self.config, "state_file", "") or "").strip()
-        if not was_owned and not self.config.keep_alive and not explicit_state:
-            self._use_default_store = False
-            self._state_file = self.workdir / f"_colab_cli_sessions_{uuid.uuid4().hex[:6]}.json"
-            self._ephemeral_state_file = True
+        if stale and not was_owned and not self.config.keep_alive:
+            self._ensure_ephemeral_state_file()
 
     # ------------------------------------------------------------------
     # Internal session & execution plumbing
@@ -888,13 +892,15 @@ class ColabCliSandbox:
                     self._run_session_bootstrap_once(self._active_session)
                     return self._active_session
 
+        attached_invalidated = bool(
+            self.config.session_name
+            and self.config.session_name in self._invalidated_attached_sessions
+        )
+        if attached_invalidated and not self.config.keep_alive:
+            self._ensure_ephemeral_state_file()
         sess_name = (
             f"rc-{uuid.uuid4().hex[:8]}"
-            if (
-                self.config.session_name
-                and self.config.session_name in self._invalidated_attached_sessions
-                and self._ephemeral_state_file
-            )
+            if attached_invalidated
             else (self.config.session_name or f"rc-{uuid.uuid4().hex[:8]}")
         )
         validate_colab_session_name(sess_name)

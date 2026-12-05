@@ -1180,3 +1180,298 @@ sys.exit(2)
     stop_targets = [c[c.index("-s") + 1] for c in calls2 if "stop" in c and "-s" in c]
     assert "my-warm" not in stop_targets
     assert len(stop_targets) == 1 and stop_targets[0].startswith("rc-")
+
+
+def test_colab_cli_attached_session_recovery_with_keep_alive_and_explicit_state_file(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "proj_att_rec"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.944')\n", encoding="utf-8")
+
+    # Case A: keep_alive=True (default store + explicit state_file) — when attached `user-warm`
+    # fails with 404, _ensure_session() MUST switch to `rc-<hex>` and NEVER run `colab new -s user-warm`.
+    vm_ka = tmp_path / "vm_ka" / "content"
+    vm_ka.mkdir(parents=True)
+    log_ka = tmp_path / "ka_calls.jsonl"
+    fake_ka = tmp_path / "fake_ka.py"
+    fake_ka.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_ka)!r})
+LOG = pathlib.Path({str(log_ka)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.stdout.write("[user-warm] ep-dead | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    if sess == "user-warm":
+        sys.stderr.write("FATAL: overwrote user-warm session!\\n")
+        sys.exit(99)
+    sys.exit(0)
+if sub == "upload":
+    if sess == "user-warm":
+        sys.stderr.write("[colab] Upload failed: 404 Client Error for runtime proxy\\n")
+        sys.exit(1)
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    assert sess.startswith("rc-") and sess != "user-warm", sess
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_ka = tmp_path / "colab_ka"
+    bin_ka.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_ka}" "$@"\n', encoding="utf-8"
+    )
+    bin_ka.chmod(0o755)
+
+    sb_ka = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_ka),
+            session_name="user-warm",
+            keep_alive=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_ka",
+    )
+    try:
+        r_ka = sb_ka.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_ka.returncode == 0, r_ka.stderr
+        assert pytest.approx(r_ka.metrics["proxy_score"], rel=1e-5) == 0.944
+        assert sb_ka._active_session is not None and sb_ka._active_session.startswith("rc-")
+    finally:
+        sb_ka.close()
+
+    ka_calls = [json.loads(ln) for ln in log_ka.read_text(encoding="utf-8").splitlines()]
+    ka_new_targets = [c[c.index("-s") + 1] for c in ka_calls if "new" in c and "-s" in c]
+    assert len(ka_new_targets) == 1 and ka_new_targets[0].startswith("rc-")
+    assert "user-warm" not in ka_new_targets
+    assert not any("stop" in c for c in ka_calls)
+
+    # Case B: keep_alive=False AND explicit user state_file — recovery MUST switch to an
+    # ephemeral state file + `rc-<hex>`, stop `rc-<hex>` via that ephemeral file on close(),
+    # and leave the user's `state_file` completely untouched!
+    user_state = tmp_path / "user_sessions.json"
+    original_state_bytes = b'{"sessions": {"user-warm": "ep-user-123"}}\n'
+    user_state.write_bytes(original_state_bytes)
+    vm_sf = tmp_path / "vm_sf" / "content"
+    vm_sf.mkdir(parents=True)
+    log_sf = tmp_path / "sf_calls.jsonl"
+    fake_sf = tmp_path / "fake_sf.py"
+    fake_sf.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_sf)!r})
+LOG = pathlib.Path({str(log_sf)!r})
+USER_SF = str(pathlib.Path({str(user_state)!r}).resolve())
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+cfg_arg = ""
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--config", "-c"):
+        cfg_arg = str(pathlib.Path(args[idx + 1]).resolve())
+        idx += 2
+    elif args[idx] in ("--auth", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    if cfg_arg == USER_SF:
+        sys.stdout.write("[user-warm] ep-user-123 | Hardware: A100 | Shape: High-RAM | Variant: GPU\\n")
+    else:
+        sys.stdout.write("[colab] No active sessions found on server.\\n")
+    sys.exit(0)
+if sub == "new":
+    assert sess.startswith("rc-") and sess != "user-warm", sess
+    assert cfg_arg and cfg_arg != USER_SF, cfg_arg
+    pathlib.Path(cfg_arg).write_text(json.dumps({{"ephemeral": sess}}), encoding="utf-8")
+    sys.exit(0)
+if sub == "upload":
+    if sess == "user-warm":
+        sys.stderr.write("[colab] Upload failed: 404 Client Error for runtime proxy\\n")
+        sys.exit(1)
+    assert cfg_arg and cfg_arg != USER_SF, cfg_arg
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    assert sess.startswith("rc-") and cfg_arg != USER_SF
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    assert sess.startswith("rc-") and sess != "user-warm", sess
+    assert cfg_arg and cfg_arg != USER_SF, cfg_arg
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_sf = tmp_path / "colab_sf"
+    bin_sf.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_sf}" "$@"\n', encoding="utf-8"
+    )
+    bin_sf.chmod(0o755)
+
+    sb_sf = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_sf),
+            session_name="user-warm",
+            keep_alive=False,
+            state_file=str(user_state),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_sf",
+    )
+    ephemeral_path: Path | None = None
+    try:
+        r_sf = sb_sf.run_project(proj, entry_point="main.py", timeout_sec=20)
+        assert r_sf.returncode == 0, r_sf.stderr
+        assert pytest.approx(r_sf.metrics["proxy_score"], rel=1e-5) == 0.944
+        assert sb_sf._ephemeral_state_file is True
+        ephemeral_path = sb_sf._state_file
+        assert ephemeral_path is not None and ephemeral_path != user_state.resolve()
+    finally:
+        sb_sf.close()
+
+    assert user_state.read_bytes() == original_state_bytes
+    assert ephemeral_path is not None and not ephemeral_path.exists()
+    sf_calls = [json.loads(ln) for ln in log_sf.read_text(encoding="utf-8").splitlines()]
+    sf_stops = [c[c.index("-s") + 1] for c in sf_calls if "stop" in c and "-s" in c]
+    assert len(sf_stops) == 1 and sf_stops[0].startswith("rc-")
+
+
+def test_acp_stdio_rpc_timeout_terminates_child_and_filters_session_update_by_session_id(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    pids_file = tmp_path / "spawned_pids.txt"
+    server_py = tmp_path / "timeout_and_filter_agy.py"
+    server_py.write_text(
+        f"""
+import json, os, pathlib, sys, time
+
+with pathlib.Path({str(pids_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(f"{{os.getpid()}}\\n")
+
+sess_counter = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sess_counter += 1
+        sid = f"ses-{{os.getpid()}}-{{sess_counter}}"
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "models": {{"currentModelId": "gemini-4-neon-high"}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        txt = params["prompt"][0]["text"]
+        sid = params["sessionId"]
+        if "HANG_FOREVER" in txt:
+            sys.stderr.write("hung_backend_diag_marker\\n")
+            sys.stderr.flush()
+            time.sleep(60)
+            continue
+        # Emit mismatched sessionId and missing-sessionId chunks BEFORE the valid chunk
+        for bad_params in (
+            {{"sessionId": "stale-foreign-sid", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "POISON_FOREIGN "}}}}}},
+            {{"update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "POISON_MISSING_SID "}}}}}},
+        ):
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": bad_params}}) + "\\n")
+        good_params = {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ISOLATED_CLEAN_OK"}}}}}}
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": good_params}}) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}) + "\\n")
+        sys.stdout.flush()
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+        sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "agy"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{server_py}" "$@"\n', encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+
+    client = ACPClient(
+        ACPConfig(
+            agent=str(wrapper),
+            cwd=str(tmp_path),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            timeout_sec=1,
+            keep_session=True,
+        )
+    )
+    try:
+        with pytest.raises(RuntimeError, match=r"ACP stdio session/prompt timed out.*hung_backend_diag_marker"):
+            client.chat([{"role": "user", "content": "HANG_FOREVER"}])
+
+        # Hung child must have been closed and terminated immediately on timeout
+        assert client._stdio_proc is None
+        assert client._stdio_queue is None
+        first_pids = [
+            int(p) for p in pids_file.read_text(encoding="utf-8").splitlines() if p.strip()
+        ]
+        assert len(first_pids) == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(first_pids[0], 0)
+
+        # Next call on the same client spawns a fresh process and filters foreign sessionId chunks
+        client.config.timeout_sec = 15
+        resp = client.chat([{"role": "user", "content": "VERIFY_SESSION_ID_FILTER"}])
+        assert resp.content == "ISOLATED_CLEAN_OK"
+        all_pids = [
+            int(p) for p in pids_file.read_text(encoding="utf-8").splitlines() if p.strip()
+        ]
+        assert len(all_pids) == 2 and all_pids[1] != first_pids[0]
+    finally:
+        client.close()

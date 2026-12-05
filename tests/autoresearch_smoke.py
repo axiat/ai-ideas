@@ -1596,6 +1596,298 @@ def get_harness(): return MiniLm()
             self.assertEqual(int(turn_fp.read_text(encoding="utf-8")), 1)
             self.assertEqual(res_multi["coscientist_writeback"]["new_state"], "in_tournament")
 
+    def test_run_cycle_output_dir_isolates_child_eval_artifacts_and_acp_cwd(self) -> None:
+        from unittest import mock
+        from autoresearch.loop_controller import evaluate_brief_with_autoresearchclaw
+
+        schema_sql = (
+            ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+        ).read_text(encoding="utf-8")
+
+        def _snapshot_root_tmp() -> set[pathlib.Path]:
+            tmp_root = ROOT / "tmp"
+            if not tmp_root.exists():
+                return set()
+            return set(tmp_root.rglob("*"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pdir = root / "iso_dom"
+            pdir.mkdir()
+            (pdir / "cand.py").write_text("VAL = 1.0\n", encoding="utf-8")
+            cosci_store = root / "cosci_store"
+            cosci_store.mkdir()
+            (pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{cosci_store.as_posix()}"\n', encoding="utf-8"
+            )
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: iso\n  mode: full-auto\n"
+                "research:\n  topic: iso\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: sandbox\n",
+                encoding="utf-8",
+            )
+            (pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class IsoDom(HarnessPlugin):\n"
+                "    name = 'iso_dom'\n"
+                "    default_theme = 'Systems'\n"
+                "    default_goal = 'Isolate cycle output dir'\n"
+                "    default_query = 'iso_dom'\n"
+                "    awr_theme_keywords = ('Systems',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'score'\n"
+                "    metric_direction = 'maximize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='local'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='local'): return 'iso_dom'\n"
+                "    def target_repo_label(self, backend='local'): return 'iso_dom'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return 'synth'\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw):\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        (d / 'main.py').write_text(\"print('score: 0.95')\\n\", encoding='utf-8')\n"
+                "        return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a > b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['score'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['score'])\n"
+                "def get_harness(): return IsoDom()\n",
+                encoding="utf-8",
+            )
+            plugin = load_harness(str(pdir))
+            cosci_db = cosci_store / "co_scientist.db"
+            compact_db = root / "compact.sqlite3"
+            cconn = sqlite3.connect(str(cosci_db))
+            cconn.executescript(schema_sql)
+            with cconn:
+                cconn.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_iso', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'Isolate cycle output dir', '{}', '{}', 1000, 1.0)"
+                )
+                for idx in (1, 2):
+                    cconn.execute(
+                        "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                        "VALUES (?, 's_iso', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', ?, 'Summary', 'Body', '', ?, 2, 'in_tournament')",
+                        (f"h_iso_{idx}", f"Iso Idea {idx}", 1260.0 - idx),
+                    )
+            cconn.close()
+
+            fake_bin = root / "fake_bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '```python\\nVAL = 2.0\\n```'}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+
+            cycle_dir = root / "isolated_cycle_out"
+            pre_tmp = _snapshot_root_tmp()
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ):
+                cyc = run_cycle(
+                    harness=plugin,
+                    backend="local",
+                    rounds=1,
+                    ideas_per_round=2,
+                    evals_per_round=2,
+                    max_iterations=1,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=compact_db,
+                    cosci_db=cosci_db,
+                    cycle_output_dir=cycle_dir,
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=evaluate_brief_with_autoresearchclaw,
+                )
+            post_tmp = _snapshot_root_tmp()
+            self.assertEqual(post_tmp - pre_tmp, set())
+
+            for eval_idx, ev in enumerate(cyc["rounds"][0]["evaluations"], start=1):
+                expected_eval_dir = (cycle_dir / f"round_1_eval_{eval_idx}").resolve()
+                self.assertEqual(pathlib.Path(ev["artifact_dir"]).resolve(), expected_eval_dir)
+                self.assertTrue((expected_eval_dir / "closed_loop_summary.json").is_file())
+                self.assertTrue((expected_eval_dir / "_rc_acp_cwd").is_dir())
+                self.assertTrue((expected_eval_dir / "tmp" / "rc_kb").is_dir())
+
+            # Also verify a strict eval_fn WITHOUT `output_dir` or `**kwargs` still works without TypeError
+            def strict_eval_no_output_dir(
+                brief: dict[str, Any],
+                *,
+                harness: Any,
+                backend: str,
+                max_iterations: int,
+                epochs: int,
+                train_eps: int,
+                val_eps: int,
+                min_free_vram_mb: int | None,
+                dataset_root: str,
+                allow_synthetic_dataset: bool,
+                colab_gpu: str | None,
+                colab_high_mem: bool | None,
+                colab_session: str | None,
+                colab_keep_alive: bool | None,
+                colab_proxy_url: str | None,
+                colab_drive_root: str | None,
+                colab_account_hint: str,
+                model: str,
+                verify_with_codex: bool,
+                db_path: pathlib.Path,
+                cosci_db: pathlib.Path,
+            ) -> dict[str, Any]:
+                return {"item_id": brief["item_id"], "decision": "REFINE", "primary_score": 0.5}
+
+            cconn2 = sqlite3.connect(str(cosci_db))
+            with cconn2:
+                cconn2.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h_iso_3', 's_iso', '2026-12-05T00:00:40Z', 'generation', 'literature', '[]', 'Iso Idea 3', 'Summary', 'Body', '', 1270.0, 2, 'in_tournament')"
+                )
+            cconn2.close()
+            cyc_strict = run_cycle(
+                harness=plugin,
+                backend="local",
+                rounds=1,
+                evals_per_round=1,
+                reuse_untested=True,
+                fallback_awr=False,
+                db_path=compact_db,
+                cosci_db=cosci_db,
+                cycle_output_dir=root / "strict_cycle_out",
+                ideate_fn=lambda *_a, **_kw: [],
+                eval_fn=strict_eval_no_output_dir,
+            )
+            self.assertEqual(cyc_strict["decision_counts"]["REFINE"], 1)
+
+    def test_robomme_doctor_check_cross_account_isolation_on_colab_cli_and_local(self) -> None:
+        from unittest import mock
+        import autoresearch.harnesses.robomme.plugin as robo_mod
+        from autoresearch.loop_controller import _load_and_customize_rc_config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            fake_home = root / "home"
+            gmail_md = (
+                fake_home
+                / "Library"
+                / "CloudStorage"
+                / "GoogleDrive-alpha@gmail.com"
+                / "My Drive"
+            )
+            usc_md = (
+                fake_home
+                / "Library"
+                / "CloudStorage"
+                / "GoogleDrive-qinningx@usc.edu"
+                / "My Drive"
+            )
+            (gmail_md / "autoresearch" / "datasets").mkdir(parents=True)
+            (gmail_md / "autoresearch" / "datasets" / "robomme-proxy.tar.gz").write_bytes(
+                b"gmail-tar"
+            )
+            usc_md.mkdir(parents=True)
+
+            robo_p = load_harness("robomme")
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("ROBOMME_PROXY_TAR_GZ", "COLAB_DRIVE_ROOT")
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(
+                    robo_mod, "DEFAULT_LOCAL_EXTRACTED_DIR", root / "no_unpacked_ds"
+                ),
+            ):
+                # 1. colab_cli with `--colab-account-hint qinningx@usc.edu` must NOT false-positive on alpha@gmail.com
+                rc_colab_usc = _load_and_customize_rc_config(
+                    robo_p,
+                    "colab_cli",
+                    colab_account_hint="qinningx@usc.edu",
+                    eval_options={"home": fake_home},
+                    project_root=root / "proj_c1",
+                )
+                self.assertEqual(rc_colab_usc.experiment.colab_cli.bootstrap_uploads, ())
+                rep_colab_usc = robo_p.doctor_check("colab_cli", rc_colab_usc)
+                self.assertFalse(rep_colab_usc["local_proxy_dataset_staged"], rep_colab_usc)
+                self.assertEqual(rep_colab_usc["local_proxy_dataset_tar"], "")
+
+                # colab_cli with `alpha@gmail.com` DOES find its staged tarball
+                rc_colab_gmail = _load_and_customize_rc_config(
+                    robo_p,
+                    "colab_cli",
+                    colab_account_hint="alpha@gmail.com",
+                    eval_options={"home": fake_home},
+                    project_root=root / "proj_c2",
+                )
+                rep_colab_gmail = robo_p.doctor_check("colab_cli", rc_colab_gmail)
+                self.assertTrue(rep_colab_gmail["local_proxy_dataset_staged"], rep_colab_gmail)
+
+                # 2. local with `account_hint` or `drive_root` pointing to usc_md must NOT false-positive on alpha@gmail.com
+                rc_local_usc = _load_and_customize_rc_config(
+                    robo_p,
+                    "local",
+                    colab_account_hint="qinningx@usc.edu",
+                    eval_options={"home": fake_home},
+                    project_root=root / "proj_l1",
+                )
+                rep_local_usc = robo_p.doctor_check("local", rc_local_usc)
+                self.assertFalse(rep_local_usc["local_proxy_dataset_staged"], rep_local_usc)
+
+                rc_local_dr = _load_and_customize_rc_config(
+                    robo_p,
+                    "local",
+                    colab_drive_root=str(usc_md),
+                    eval_options={"home": fake_home},
+                    project_root=root / "proj_l2",
+                )
+                rep_local_dr = robo_p.doctor_check("local", rc_local_dr)
+                self.assertFalse(rep_local_dr["local_proxy_dataset_staged"], rep_local_dr)
+
+                # Once staged inside usc_md, both colab_cli and local report True for usc_md!
+                usc_tar = usc_md / "autoresearch" / "datasets" / "robomme-proxy.tar.gz"
+                usc_tar.parent.mkdir(parents=True, exist_ok=True)
+                usc_tar.write_bytes(b"usc-tar")
+
+                rc_colab_usc_ok = _load_and_customize_rc_config(
+                    robo_p,
+                    "colab_cli",
+                    colab_account_hint="qinningx@usc.edu",
+                    eval_options={"home": fake_home},
+                    project_root=root / "proj_c3",
+                )
+                self.assertTrue(
+                    robo_p.doctor_check("colab_cli", rc_colab_usc_ok)["local_proxy_dataset_staged"]
+                )
+                rep_local_usc_ok = robo_p.doctor_check("local", rc_local_usc)
+                self.assertTrue(rep_local_usc_ok["local_proxy_dataset_staged"])
+                self.assertEqual(
+                    rep_local_usc_ok["local_proxy_dataset_tar"], str(usc_tar.resolve())
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
