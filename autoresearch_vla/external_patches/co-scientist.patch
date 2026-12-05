@@ -1,0 +1,283 @@
+diff --git a/co_scientist/agents/generation.py b/co_scientist/agents/generation.py
+index 70b2d67..9e018bd 100644
+--- a/co_scientist/agents/generation.py
++++ b/co_scientist/agents/generation.py
+@@ -51,9 +51,12 @@ class GenerationAgent(BaseAgent):
+ 
+         # 1. Render the prompt and run the tool loop with `record_hypothesis` available.
+         articles_block = (
+-            "You will gather literature using the available tools (web_search, "
+-            "pubmed_search, arxiv_search, europe_pmc_search, web_fetch). Pull "
+-            "abstracts for the most relevant items, then synthesize. After you "
++            "You will gather literature and check prior evaluated ideas using the "
++            "available tools (literature_prior_ideas, literature_openalex, arxiv_search, "
++            "web_search, pubmed_search, europe_pmc_search, web_fetch). First check "
++            "`literature_prior_ideas` to avoid repeating rejected ideas and to build "
++            "on empirical findings, then pull literature abstracts via `literature_openalex` "
++            "or `arxiv_search` and synthesize. After you "
+             "have surveyed the literature, call `record_hypothesis` exactly once "
+             "with your proposed hypothesis.\n\n"
+             "IMPORTANT — interpreting empty search results: an empty result set "
+diff --git a/co_scientist/config.py b/co_scientist/config.py
+index bec90a1..394ddc1 100644
+--- a/co_scientist/config.py
++++ b/co_scientist/config.py
+@@ -313,6 +313,14 @@ class CodexCliCfg(_Section):
+     max_parallel: PositiveInt = 3
+ 
+ 
++class AgyCliCfg(_Section):
++    """Settings for the `agy -p` backend (Antigravity / Gemini CLI, subscription auth)."""
++
++    binary: str = "agy"
++    timeout_seconds: PositiveInt = 900
++    max_parallel: PositiveInt = 3
++
++
+ ThinkingLevel = Literal["default", "minimal", "low", "medium", "high"]
+ 
+ # The keys the agents route by: "agent.mode", or the bare agent where it has no
+@@ -411,6 +419,7 @@ class LLMCfg(_Section):
+     gemini: GeminiProviderCfg = Field(default_factory=GeminiProviderCfg)
+     claude_cli: ClaudeCliCfg = Field(default_factory=ClaudeCliCfg)
+     codex_cli: CodexCliCfg = Field(default_factory=CodexCliCfg)
++    agy_cli: AgyCliCfg = Field(default_factory=AgyCliCfg)
+ 
+     @field_validator("provider")
+     @classmethod
+@@ -664,6 +673,8 @@ def backend_binary(cfg: Config) -> str:
+         return cfg.llm.codex_cli.binary
+     if name == "claude_cli":
+         return cfg.llm.claude_cli.binary
++    if name == "agy_cli":
++        return cfg.llm.agy_cli.binary
+     return ""
+ 
+ 
+@@ -684,6 +695,7 @@ _PROVIDER_ENV_VARS: dict[str, str] = {
+     "ollama":             "",   # keyless — local endpoint
+     "claude_cli":         "",   # keyless — Claude Code subscription login
+     "codex_cli":          "",   # keyless — ChatGPT subscription login
++    "agy_cli":            "",   # keyless — Antigravity / Gemini CLI subscription login
+ }
+ 
+ 
+diff --git a/co_scientist/llm/cli_backend/base.py b/co_scientist/llm/cli_backend/base.py
+index 54435ca..370145b 100644
+--- a/co_scientist/llm/cli_backend/base.py
++++ b/co_scientist/llm/cli_backend/base.py
+@@ -76,6 +76,8 @@ BILLING_ENV_VARS = (
+     "CODEX_API_KEY",
+     "CODEX_ACCESS_TOKEN",
+     "AWS_BEARER_TOKEN_BEDROCK",
++    "GEMINI_API_KEY",
++    "GOOGLE_API_KEY",
+ )
+ BILLING_ENV_PREFIXES = (
+     "ANTHROPIC_",
+@@ -214,7 +216,7 @@ class AgentCliProvider(ABC):
+             actual_usd=cost_usd,
+         )
+ 
+-        message = build_message(spec, outcome, capture)
++        message = self._assemble_message(spec, outcome, capture)
+ 
+         # One-off callers (the eval judge) have no session and no DB. Skip
+         # persistence rather than forcing them to fabricate a session row.
+@@ -283,6 +285,12 @@ class AgentCliProvider(ABC):
+             capture=capture,
+         )
+ 
++    def _assemble_message(
++        self, spec: AgentCallSpec, outcome: CliOutcome, capture: CaptureBundle
++    ) -> SynthMessage:
++        """Build the Anthropic-shaped response message from CLI output."""
++        return build_message(spec, outcome, capture)
++
+     # ----------------------------- execution ----------------------------- #
+ 
+     async def _run_with_retry(
+diff --git a/co_scientist/llm/provider.py b/co_scientist/llm/provider.py
+index cd20f8f..a6e7d6b 100644
+--- a/co_scientist/llm/provider.py
++++ b/co_scientist/llm/provider.py
+@@ -69,7 +69,7 @@ class LLMProvider(Protocol):
+ 
+ 
+ # Backends that drive a local agent CLI on a subscription login.
+-CLI_BACKENDS = frozenset({"claude_cli", "codex_cli"})
++CLI_BACKENDS = frozenset({"claude_cli", "codex_cli", "agy_cli"})
+ 
+ # Backends that call a metered HTTP API with a key.
+ API_PROVIDERS = frozenset({
+@@ -210,6 +210,11 @@ def get_provider(
+ 
+         return CodexCliProvider(cfg, db=db, budget=budget, retry_policy=retry_policy)
+ 
++    if name == "agy_cli":
++        from .cli_backend.agy import AgyCliProvider
++
++        return AgyCliProvider(cfg, db=db, budget=budget, retry_policy=retry_policy)
++
+     if name == "anthropic":
+         from .anthropic_client import AnthropicClient
+ 
+@@ -347,6 +352,9 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
+     if name == "codex_cli":
+         binary = cfg.llm.codex_cli.binary
+         auth_cmd = [binary, "login", "status"]
++    elif name == "agy_cli":
++        binary = cfg.llm.agy_cli.binary
++        auth_cmd = None
+     else:
+         name = "claude_cli"
+         binary = cfg.llm.claude_cli.binary
+@@ -366,6 +374,19 @@ def _check_cli_backend(cfg, name: str) -> BackendStatus:
+     if auth_cmd is not None:
+         code, status_text = _probe(subprocess, [path, *auth_cmd[1:]])
+         authenticated, detail = _codex_login(code, status_text)
++    elif name == "agy_cli":
++        from .cli_backend.agy import MIN_VERSION as AGY_MIN_VERSION
++        from .cli_backend.agy import is_too_old as agy_is_too_old
++
++        if agy_is_too_old(version):
++            supported = False
++            authenticated = False
++            detail = (
++                f"agy CLI is too old ({version}): update to "
++                f"{'.'.join(map(str, AGY_MIN_VERSION))} or newer."
++            )
++        else:
++            authenticated, detail = _agy_login(subprocess, path)
+     else:
+         from .cli_backend.claude_code import MIN_VERSION, is_too_old
+ 
+@@ -410,6 +431,7 @@ _EXPECTS_VENDOR_PREFIX: dict[str, bool | None] = {
+     "ollama": False,
+     "claude_cli": False,
+     "codex_cli": False,
++    "agy_cli": False,
+ }
+ 
+ 
+@@ -550,6 +572,15 @@ def _codex_login(code: int | None, status_text: str) -> tuple[bool, str]:
+     return signed_in, status_text or "no auth status reported"
+ 
+ 
++def _agy_login(subprocess_mod, path: str) -> tuple[bool, str]:
++    """Check whether `agy models` succeeds under scrubbed subscription auth."""
++    code, text = _probe(subprocess_mod, [path, "models"])
++    if code == 0 and text:
++        first = text.splitlines()[0].split()[0] if text.splitlines() else ""
++        return True, f"agy subscription catalog ready (e.g. {first})"
++    return False, text or "agy models failed — run `agy acp --login` on local Mac."
++
++
+ def _probe(
+     subprocess_mod, argv: list[str], *, cwd: str | None = None
+ ) -> tuple[int | None, str]:
+diff --git a/co_scientist/llm/routing.py b/co_scientist/llm/routing.py
+index 79ecf64..ec28c62 100644
+--- a/co_scientist/llm/routing.py
++++ b/co_scientist/llm/routing.py
+@@ -74,7 +74,24 @@ PRICE_TABLE: dict[str, dict[str, float]] = {
+     "o3-mini":                    {"input":  1.1,  "output":  4.4,  "cache_write":  1.1,  "cache_read": 0.55},
+     "o1":                         {"input": 15.0,  "output": 60.0,  "cache_write": 15.0,  "cache_read": 7.5},
+     "o1-mini":                    {"input":  3.0,  "output": 12.0,  "cache_write":  3.0,  "cache_read": 1.5},
+-    # Google (native short names AND OpenAI-compat short names)
++    # Google (native short names AND OpenAI-compat short names + Agy CLI catalog)
++    "gemini-4-neon":              {"input":  0.5,  "output":  2.5,  "cache_write":  0.5,  "cache_read": 0.125},
++    "gemini-4-carbon":            {"input":  2.0,  "output": 12.0,  "cache_write":  2.0,  "cache_read": 0.5},
++    "gemini-4-hydrogen":          {"input":  1.0,  "output":  5.0,  "cache_write":  1.0,  "cache_read": 0.25},
++    "gemini-4-neon-low":          {"input":  0.15, "output":  0.6,  "cache_write":  0.15, "cache_read": 0.04},
++    "gemini-4-neon-medium":       {"input":  0.3,  "output":  1.5,  "cache_write":  0.3,  "cache_read": 0.075},
++    "gemini-4-neon-high":         {"input":  0.5,  "output":  2.5,  "cache_write":  0.5,  "cache_read": 0.125},
++    "gemini-4-neon-xhigh":        {"input":  0.8,  "output":  4.0,  "cache_write":  0.8,  "cache_read": 0.2},
++    "gemini-4-carbon-low":        {"input":  1.25, "output":  6.0,  "cache_write":  1.25, "cache_read": 0.3},
++    "gemini-4-carbon-medium":     {"input":  1.5,  "output":  8.0,  "cache_write":  1.5,  "cache_read": 0.35},
++    "gemini-4-carbon-high":       {"input":  2.0,  "output": 12.0,  "cache_write":  2.0,  "cache_read": 0.5},
++    "gemini-4-hydrogen-low":      {"input":  0.3,  "output":  1.5,  "cache_write":  0.3,  "cache_read": 0.075},
++    "gemini-4-hydrogen-medium":   {"input":  0.6,  "output":  3.0,  "cache_write":  0.6,  "cache_read": 0.15},
++    "gemini-4-hydrogen-high":     {"input":  1.0,  "output":  5.0,  "cache_write":  1.0,  "cache_read": 0.25},
++    "gemini-4-hydrogen-xhigh":    {"input":  1.5,  "output":  7.5,  "cache_write":  1.5,  "cache_read": 0.35},
++    "gemini-pro-orchestrator-neon":  {"input": 1.0, "output": 5.0,  "cache_write":  1.0,  "cache_read": 0.25},
++    "gemini-pro-orchestrator":       {"input": 2.5, "output": 12.5, "cache_write":  2.5,  "cache_read": 0.5},
++    "gemini-pro-orchestrator-argon": {"input": 2.5, "output": 12.5, "cache_write":  2.5,  "cache_read": 0.5},
+     "gemini-3-pro":               {"input":  2.0,  "output": 12.0,  "cache_write":  2.0,  "cache_read": 0.5},
+     "gemini-3-pro-preview":       {"input":  2.0,  "output": 12.0,  "cache_write":  2.0,  "cache_read": 0.5},
+     "gemini-3-flash":             {"input":  0.3,  "output":  2.5,  "cache_write":  0.3,  "cache_read": 0.075},
+@@ -191,6 +208,8 @@ DEGRADE_CHAINS: tuple[list[str], ...] = (
+         "anthropic/claude-sonnet-4-6",
+         "anthropic/claude-haiku-4.5",
+     ],
++    ["gemini-4-carbon-high", "gemini-4-neon-high", "gemini-4-neon-low"],
++    ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-low"],
+ )
+ 
+ # The canonical chain, for callers that just want the default family.
+@@ -296,10 +315,10 @@ def route(cfg: Config, agent: str, mode: str | None = None, *, degraded: bool =
+         model = degrade_model(model)
+ 
+     th = thinking_budget_for(cfg, full_mode) if not degraded else 0
+-    # Thinking only on Opus by convention. Substring rather than prefix so the
+-    # CLI backends' bare aliases ("opus") match alongside API ids
+-    # ("claude-opus-5").
+-    if "opus" not in model.lower():
++    # Preserve thinking budgets on Opus and under the Agy CLI backend (which maps
++    # token budgets onto `--effort low|medium|high|xhigh|max`).
++    prov = getattr(getattr(cfg, "llm", None), "provider", "") or ""
++    if "opus" not in model.lower() and prov.strip().lower() != "agy_cli":
+         th = 0
+ 
+     return ModelRoute(agent=agent, mode=mode or "", model=model, thinking_tokens=th)
+diff --git a/co_scientist/resources/default.toml b/co_scientist/resources/default.toml
+index e874280..0a197a0 100644
+--- a/co_scientist/resources/default.toml
++++ b/co_scientist/resources/default.toml
+@@ -254,6 +254,11 @@ sandbox = "read-only"
+ timeout_seconds = 900
+ max_parallel = 3
+ 
++[llm.agy_cli]
++binary = "agy"
++timeout_seconds = 900
++max_parallel = 3
++
+ # --- metered API providers ------------------------------------------------- #
+ 
+ [llm.openai]
+diff --git a/co_scientist/tests/conftest.py b/co_scientist/tests/conftest.py
+index 5105064..8e797e2 100644
+--- a/co_scientist/tests/conftest.py
++++ b/co_scientist/tests/conftest.py
+@@ -19,7 +19,7 @@ _ENDPOINT_ENV_VARS = ("OPENAI_BASE_URL",)
+ # The agent CLIs the subscription backends drive. Only some machines have them
+ # installed, so a test supplies its own fake (by absolute path) instead of finding
+ # the real one.
+-_AGENT_CLIS = ("claude", "codex")
++_AGENT_CLIS = ("claude", "codex", "agy")
+ 
+ # Secrets that no LLM backend reads: the embedding and data-source keys.
+ _NON_LLM_SECRETS = (
+diff --git a/co_scientist/tools/registry.py b/co_scientist/tools/registry.py
+index cbc7199..619ab3d 100644
+--- a/co_scientist/tools/registry.py
++++ b/co_scientist/tools/registry.py
+@@ -12,6 +12,8 @@ from ..config import Config
+ from .base import Tool, ToolCtx, ToolResult, to_anthropic_tool
+ from .builtins.arxiv import ArxivSearchTool
+ from .builtins.europe_pmc import EuropePMCSearchTool
++from .builtins.openalex import OpenAlexSearchTool
++from .builtins.prior_ideas import PriorIdeasSearchTool
+ from .builtins.pubmed import PubmedSearchTool
+ from .science_skills import ScienceSkillTool, discover_skills
+ from .web_fetch import WebFetchTool
+@@ -53,6 +55,8 @@ class ToolRegistry:
+             PubmedSearchTool(self._cfg),
+             ArxivSearchTool(),
+             EuropePMCSearchTool(),
++            OpenAlexSearchTool(self._cfg),
++            PriorIdeasSearchTool(),
+         ):
+             self._register(t)
+         # web_search only registers if a backing search API key is set.

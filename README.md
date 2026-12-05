@@ -25,13 +25,14 @@ The main loop writes live state under `tmp/round/`, canonical history to `.ai-id
 
 The default run requires Bash, Git, an authenticated Codex CLI, network
 access, and an authenticated `gh` session for publication. Hunt supports
-Codex, Kimi, Grok, and Claude for its internal stages. Selecting a non-Codex
+Codex, Kimi, Grok, Agy, and Claude for its internal stages. Selecting a non-Codex
 internal provider does not change the Codex default used by selector,
-prescreen, external research, and report stages; a host without Codex must
+prescreen, external research, and report stages unless handled below; a host without Codex must
 configure compatible `AGENT_CMD` / `FRONT_CMD` / `BACK_CMD` values. With
 `HUNT_PROVIDER=kimi` and no Codex executable on `PATH`, those stages fall
-back to the kimi CLI automatically; with a Codex binary present but
-unauthenticated, set `AGENT_CMD` explicitly instead.
+back to the kimi CLI automatically; with `HUNT_PROVIDER=agy` and `AGENT_CMD`
+unset, external stages route to `./agy-worker.sh` automatically; with a Codex
+binary present but unauthenticated on other providers, set `AGENT_CMD` explicitly.
 
 ```bash
 git clone git@github.com:axiat/ai-ideas.git
@@ -128,10 +129,10 @@ the Codex, Kimi, Grok, and Claude defaults. OpenCode omission requires a safe ho
 configuration probe and launches with that effective model pinned; agy
 requires an explicit model. Every OpenCode/agy model must exactly match the
 current bounded local `models` catalog, whose identity is checked again before
-launch. Hunt accepts `codex`, `kimi`, `grok`, and `claude`; AwR additionally
-accepts `opencode` and `agy`.
+launch. Hunt accepts `codex`, `kimi`, `grok`, `agy`, and `claude`; AwR additionally
+accepts `opencode`.
 
-AwR with agy requires Agy 1.1.8+ and an explicit catalog model. Claude and Agy
+Hunt and AwR with agy require Agy 1.1.8+ and an explicit catalog model. Claude and Agy
 use structured JSON transports; the contracts are in
 [docs/backends.md](docs/backends.md).
 
@@ -170,6 +171,14 @@ GROK_MODEL=grok-4.7 \
 GROK_REASONING_EFFORT=high \
 ./hunt.sh
 
+HUNT_PROVIDER=agy \
+HUNT_MODEL=gemini-4-neon-high \
+HUNT_REASONING_EFFORT=high \
+AGENT_CMD='./agy-worker.sh' \
+AGY_MODEL=gemini-4-neon-high \
+AGY_EFFORT=high \
+./hunt.sh
+
 HUNT_PROVIDER=claude \
 HUNT_MODEL=sonnet \
 HUNT_REASONING_EFFORT=high \
@@ -183,7 +192,7 @@ AwR provider examples:
 
 ```bash
 AWR_PROVIDER=opencode AWR_MODEL=openai/gpt-6-astra AWR_REASONING_EFFORT=high SIDE_POLL_SEC=0 ./awr-side.sh
-AWR_PROVIDER=agy AWR_MODEL=gemini-3.6-flash-high SIDE_POLL_SEC=0 ./awr-side.sh
+AWR_PROVIDER=agy AWR_MODEL=gemini-4-neon-high SIDE_POLL_SEC=0 ./awr-side.sh
 AWR_PROVIDER=claude AWR_MODEL=sonnet SIDE_POLL_SEC=0 ./awr-side.sh
 ```
 
@@ -202,6 +211,20 @@ Frozen panels test verdict logic against fixed evidence; end-to-end negative con
 
 Both commands invoke configured backends. The deterministic offline ABI gate is `bash tests/calibration_abi_smoke.sh`. Case semantics and the expectation DSL are canonical in [`calib/README.md`](calib/README.md).
 
+## Multi-Round Tournament Ideation and Autoresearch
+
+[`autoresearch_vla/`](autoresearch_vla/README.md) integrates `Kaimen-Inc/Co-Scientist` (multi-round tournament ideation with Elo debate, evolution, and bounded SQLite RRF prior-idea lookup) and `aiming-lab/AutoResearchClaw` (code synthesis, optional Codex static critique, remote `ssh3` execution, and Stage 15 `PROCEED`/`REFINE`/`PIVOT` feedback writeback) on local `agy` subscription auth:
+
+```bash
+# Pure multi-round tournament ideation (local agy only, zero experiment execution)
+python3 -m autoresearch_vla.loop_controller ideate --n 3 --max-wall-min 12
+
+# End-to-end ideation + code synthesis + remote ssh3 evaluation + SQLite writeback
+python3 -m autoresearch_vla.loop_controller cycle --rounds 2 --n 2 --evals-per-round 1 --max-iterations 2 --verify-with-codex
+```
+
+Setup, architecture invariants, patch replay (`bootstrap_external.py`), and remote harness contracts are documented in [`autoresearch_vla/README.md`](autoresearch_vla/README.md).
+
 ## Recovery and Trust Boundaries
 
 Valid interrupted front-stage artifacts resume with fresh review ballots. Decision archives live outside the workspace by default; an incomplete Strong Accept archive creates `tmp/HALTED-ARCHIVE-FAIL` and blocks restart and publication until the archive or ledger state is repaired. Repository guards, disposable mirrors, local hooks, and CI path checks reduce accidental cross-surface writes; they are not an adversarial process or host boundary.
@@ -216,6 +239,7 @@ Recovery details are in [`docs/getting-started.md`](docs/getting-started.md). Fi
 - [`docs/trust-boundaries.md`](docs/trust-boundaries.md) — enforced boundaries and their limits
 - [`PROGRAM.md`](PROGRAM.md) — canonical runtime protocol and ledger schema
 - [`calib/README.md`](calib/README.md) — calibration cases, tracks, and interpretation
+- [`autoresearch_vla/README.md`](autoresearch_vla/README.md) — Co-Scientist tournament ideation, bounded SQLite memory, and AutoResearchClaw remote experiment loop
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — local validation and change conventions
 
 ## Scope

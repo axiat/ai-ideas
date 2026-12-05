@@ -33,7 +33,7 @@
 #
 # Examples:
 #   AWR_PROVIDER=opencode ./awr-side.sh
-#   AWR_PROVIDER=agy AWR_MODEL=gemini-3.6-flash-high \
+#   AWR_PROVIDER=agy AWR_MODEL=gemini-4-neon-high \
 #     AWR_REASONING_EFFORT=high ./awr-side.sh
 #
 # Every backend receives the same artifact validation, random launch throttle,

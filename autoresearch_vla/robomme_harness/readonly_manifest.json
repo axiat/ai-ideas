@@ -1,0 +1,21 @@
+{
+  "prepare_eval_sha256": "ac255495e07f159991fd970d235400d4bd35bd60dff6f630cb12c935e0db1f47",
+  "schema_version": "robomme-readonly-seal-v1",
+  "split_spec": {
+    "action_dim": 8,
+    "action_horizon": 20,
+    "proxy_tasks": [
+      "VideoUnmask",
+      "ButtonUnmaskSwap",
+      "PickXtimes",
+      "PatternLock"
+    ],
+    "seeds": [
+      7,
+      42
+    ],
+    "train_glob": "train/episode_*.npz",
+    "val_glob": "val/episode_*.npz"
+  },
+  "split_spec_sha256": "21ab27c8cc8f75b0d37cfedc29354654155f94fab15cc9ad02fb16b0f20848c7"
+}

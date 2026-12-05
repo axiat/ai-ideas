@@ -27,7 +27,7 @@ except ImportError:
 
 _PROVIDERS = ("codex", "kimi", "grok", "opencode", "agy", "claude")
 _SURFACES = {
-    "hunt": ("codex", "kimi", "grok", "claude"),
+    "hunt": ("codex", "kimi", "grok", "agy", "claude"),
     "awr": _PROVIDERS,
 }
 _INLINE_STRUCTURED_JSON_PROVIDERS = frozenset({"agy", "claude"})
@@ -114,10 +114,11 @@ _CLAUDE_MAX_OUTPUT_TOKENS = 128_000
 _AGY_VERSION_PATTERN = re.compile(
     rb"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\n"
 )
+_AGY_TIER_SUFFIX_PATTERN = re.compile(r".*-(low|medium|high|xhigh|max)\Z")
 _HOST_CATALOG_MODEL_LIMIT = 4096
 _MULTI_BACKEND_PROVIDERS = frozenset({"opencode", "agy"})
 _PROVIDER_REGISTRY_V1_SHA256 = (
-    "dcd5021256e04a2d300f934c6621cb57b417ef329303108775bfe11ad5b61712"
+    "c2acdc4478a481ef2f78589d4145fee6e10e59d961047db982083786f6343ebc"
 )
 _DYNAMIC_MODEL_ROUTE_MARKERS = frozenset(
     {"auto", "default", "current", "configured"}
@@ -981,6 +982,18 @@ def _validate_grammar_request(registry, surface, provider, model, reasoning):
         raise ProviderResolutionError(
             f"{provider} reasoning override is unsupported"
         )
+    if provider == "agy" and model is not None and reasoning is not None:
+        if model == "gemini-pro-orchestrator" or model.startswith(
+            "gemini-pro-orchestrator-"
+        ):
+            raise ProviderResolutionError(
+                "agy orchestrator models do not accept reasoning overrides"
+            )
+        tier_match = _AGY_TIER_SUFFIX_PATTERN.fullmatch(model)
+        if tier_match is not None and tier_match.group(1) != reasoning:
+            raise ProviderResolutionError(
+                "agy model tier suffix conflicts with reasoning override"
+            )
     try:
         executable = registry["providers"][provider]["executable"]
     except (KeyError, TypeError) as exc:

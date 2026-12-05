@@ -1,0 +1,666 @@
+diff --git a/researchclaw/config.py b/researchclaw/config.py
+index 04bd730..d09d080 100644
+--- a/researchclaw/config.py
++++ b/researchclaw/config.py
+@@ -151,6 +151,7 @@ class RuntimeConfig:
+     max_parallel_tasks: int = 1
+     approval_timeout_hours: int = 12
+     retry_limit: int = 0
++    stop_after_stage: int = 0  # 0 = full 23 stages; e.g. 15 stops after RESEARCH_DECISION
+ 
+ 
+ @dataclass(frozen=True)
+@@ -189,6 +190,10 @@ class AcpConfig:
+     session_name: str = "researchclaw"
+     timeout_sec: int = 1800
+     max_turns: int = 1
++    transport: str = "auto"  # "auto" | "stdio" | "acpx"
++    model: str = ""
++    args: tuple[str, ...] = ()
++    keep_session: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -285,6 +290,9 @@ class SshRemoteConfig:
+     timeout_sec: int = 600  # default 10 min for experiment execution
+     scp_timeout_sec: int = 300  # default 5 min for file uploads
+     setup_timeout_sec: int = 300  # default 5 min for setup commands
++    isolate_network: bool = True
++    override_home: bool = True
++    env_vars: tuple[tuple[str, str], ...] = ()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -969,6 +977,7 @@ class RCConfig:
+                 max_parallel_tasks=int(runtime.get("max_parallel_tasks", 1)),
+                 approval_timeout_hours=int(runtime.get("approval_timeout_hours", 12)),
+                 retry_limit=int(runtime.get("retry_limit", 0)),
++                stop_after_stage=_safe_int(runtime.get("stop_after_stage"), 0),
+             ),
+             notifications=NotificationsConfig(
+                 channel=notifications["channel"],
+@@ -1207,6 +1216,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
+             session_name=acp_data.get("session_name", "researchclaw"),
+             timeout_sec=int(acp_data.get("timeout_sec", 1800)),
+             max_turns=_safe_int(acp_data.get("max_turns"), 1),
++            transport=str(acp_data.get("transport", "auto") or "auto"),
++            model=str(acp_data.get("model") or data.get("primary_model") or ""),
++            args=tuple(str(a) for a in (acp_data.get("args") or ())),
++            keep_session=bool(acp_data.get("keep_session", False)),
+         ),
+     )
+ 
+@@ -1394,6 +1407,13 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+             timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
+             scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
+             setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
++            isolate_network=bool(ssh_data.get("isolate_network", True)),
++            override_home=bool(ssh_data.get("override_home", True)),
++            env_vars=tuple(
++                (str(k), str(v))
++                for k, v in (ssh_data.get("env_vars") or {}).items()
++                if str(k).strip()
++            ),
+         ),
+         colab_drive=ColabDriveConfig(
+             drive_root=colab_data.get("drive_root", ""),
+diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
+index 768ad22..0218363 100644
+--- a/researchclaw/experiment/ssh_sandbox.py
++++ b/researchclaw/experiment/ssh_sandbox.py
+@@ -250,7 +250,15 @@ class SshRemoteSandbox:
+         # 5. Parse metrics from stdout
+         metrics = parse_metrics(result.stdout)
+ 
+-        # 6. Clean up remote directory
++        # 6. Terminate any lingering remote worker in remote_dir on timeout, then clean up
++        if timed_out:
++            self._ssh_run(
++                f'for p in /proc/[0-9]*/cwd; do '
++                f'[ "$(readlink "$p" 2>/dev/null)" = {remote_dir_q} ] '
++                f'&& kill -TERM "$(basename "$(dirname "$p")")" 2>/dev/null || true; '
++                f'done',
++                timeout_sec=10,
++            )
+         self._ssh_run(f"rm -rf {remote_dir_q}", timeout_sec=15)
+ 
+         return SandboxResult(
+@@ -278,9 +286,12 @@ class SshRemoteSandbox:
+         arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
+         arg_suffix = f" {arg_text}" if arg_text else ""
+         _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++        merged_env: dict[str, str] = dict(getattr(cfg, "env_vars", ()) or ())
++        if env_overrides:
++            merged_env.update(env_overrides)
+         env_parts = [
+             f"{name}={shlex.quote(value)}"
+-            for name, value in sorted((env_overrides or {}).items())
++            for name, value in sorted(merged_env.items())
+             if value and _SAFE_ENV_NAME.match(name)
+         ]
+         env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
+@@ -289,25 +300,29 @@ class SshRemoteSandbox:
+         if cfg.gpu_ids:
+             gpu_env = f"CUDA_VISIBLE_DEVICES={','.join(str(g) for g in cfg.gpu_ids)} "
+ 
+-        # Security layers:
+-        # 1. HOME override — prevents reading ~/.ssh, ~/.bashrc, etc.
+-        # 2. unshare --net — drops network access (Linux only).
+-        # 3. If unshare unavailable, still runs with HOME override but
+-        #    logs a warning so the user knows network isolation is missing.
++        home_prefix = f"HOME={rd} " if getattr(cfg, "override_home", True) else ""
++        if getattr(cfg, "isolate_network", True):
++            return (
++                f"cd {rd} && "
++                f"if command -v unshare >/dev/null 2>&1; then "
++                f"{home_prefix}"
++                f"{gpu_env}"
++                f"{env_prefix}"
++                f"unshare --net {py} -u {ep}{arg_suffix}; "
++                f"else "
++                f"echo 'WARNING: unshare not available, running without network isolation' >&2; "
++                f"{home_prefix}"
++                f"{gpu_env}"
++                f"{env_prefix}"
++                f"{py} -u {ep}{arg_suffix}; "
++                f"fi"
++            )
+         return (
+             f"cd {rd} && "
+-            f"if command -v unshare >/dev/null 2>&1; then "
+-            f"HOME={rd} "
+-            f"{gpu_env}"
+-            f"{env_prefix}"
+-            f"unshare --net {py} -u {ep}{arg_suffix}; "
+-            f"else "
+-            f"echo 'WARNING: unshare not available, running without network isolation' >&2; "
+-            f"HOME={rd} "
++            f"{home_prefix}"
+             f"{gpu_env}"
+             f"{env_prefix}"
+-            f"{py} -u {ep}{arg_suffix}; "
+-            f"fi"
++            f"{py} -u {ep}{arg_suffix}"
+         )
+ 
+     def _build_docker_exec_cmd(
+diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
+index 20f0336..35754de 100644
+--- a/researchclaw/llm/acp_client.py
++++ b/researchclaw/llm/acp_client.py
+@@ -10,8 +10,10 @@ Key advantage: a single persistent session maintains context across all
+ from __future__ import annotations
+ 
+ import atexit
++import json
+ import logging
+ import os
++import queue
+ import re
+ import shutil
+ import subprocess
+@@ -31,6 +33,15 @@ _DONE_RE = re.compile(r"^\[done\]")
+ _CLIENT_RE = re.compile(r"^\[client\]")
+ _ACPX_RE = re.compile(r"^\[acpx\]")
+ _TOOL_RE = re.compile(r"^\[tool\]")
++_SCRUBBED_ENV_KEYS = frozenset(
++    {
++        "GEMINI_API_KEY",
++        "GOOGLE_API_KEY",
++        "ANTHROPIC_API_KEY",
++        "OPENAI_API_KEY",
++        "CODEX_API_KEY",
++    }
++)
+ 
+ 
+ @dataclass
+@@ -43,6 +54,10 @@ class ACPConfig:
+     session_name: str = "researchclaw"
+     timeout_sec: int = 1800  # per-prompt timeout
+     max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
++    transport: str = "auto"  # "auto" | "stdio" | "acpx"
++    model: str = ""
++    args: tuple[str, ...] = ()
++    keep_session: bool = False
+ 
+ 
+ def _find_acpx() -> str | None:
+@@ -75,6 +90,12 @@ class ACPClient:
+         self.config = acp_config
+         self._acpx: str | None = acp_config.acpx_command or None
+         self._session_ready = False
++        self._stdio_proc: subprocess.Popen[str] | None = None
++        self._stdio_queue: queue.Queue[str | None] | None = None
++        self._stdio_session_id: str | None = None
++        self._stdio_active_model: str = ""
++        self._rpc_id: int = 0
++        self._last_usage: dict[str, int] = {}
+         # Prune dead weakrefs, then track this instance
+         ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
+         ACPClient._live_instances.append(weakref.ref(self))
+@@ -86,13 +107,34 @@ class ACPClient:
+     def from_rc_config(cls, rc_config: Any) -> ACPClient:
+         """Build from a ResearchClaw ``RCConfig``."""
+         acp = rc_config.llm.acp
++        raw_transport = getattr(acp, "transport", "auto")
++        transport = raw_transport if isinstance(raw_transport, str) and raw_transport else "auto"
++        raw_model = getattr(acp, "model", "")
++        if not isinstance(raw_model, str) or not raw_model:
++            pm = getattr(rc_config.llm, "primary_model", "")
++            raw_model = pm if isinstance(pm, str) else ""
++        raw_args = getattr(acp, "args", ())
++        extra_args = (
++            tuple(str(a) for a in raw_args)
++            if isinstance(raw_args, (list, tuple))
++            else ()
++        )
++        raw_acpx = getattr(acp, "acpx_command", "")
++        raw_session = getattr(acp, "session_name", "researchclaw")
++        raw_timeout = getattr(acp, "timeout_sec", 1800)
++        raw_turns = getattr(acp, "max_turns", 1)
++        raw_keep = getattr(acp, "keep_session", False)
+         return cls(ACPConfig(
+             agent=acp.agent,
+             cwd=acp.cwd,
+-            acpx_command=getattr(acp, "acpx_command", ""),
+-            session_name=getattr(acp, "session_name", "researchclaw"),
+-            timeout_sec=getattr(acp, "timeout_sec", 1800),
+-            max_turns=getattr(acp, "max_turns", 1),
++            acpx_command=raw_acpx if isinstance(raw_acpx, str) else "",
++            session_name=raw_session if isinstance(raw_session, str) else "researchclaw",
++            timeout_sec=int(raw_timeout) if isinstance(raw_timeout, (int, float)) else 1800,
++            max_turns=int(raw_turns) if isinstance(raw_turns, (int, float)) else 1,
++            transport=transport,
++            model=raw_model,
++            args=extra_args,
++            keep_session=bool(raw_keep) if isinstance(raw_keep, bool) else False,
+         ))
+ 
+     # ------------------------------------------------------------------
+@@ -124,28 +166,64 @@ class ACPClient:
+         when the reasoning trace itself is what you want.
+         """
+         prompt_text = self._messages_to_prompt(messages, system=system)
+-        content = self._send_prompt(prompt_text)
++        if json_mode:
++            prompt_text += (
++                "\n\nRespond ONLY with a valid JSON object. "
++                "Do not wrap it in markdown code fences or add commentary."
++            )
++        requested_model = (
++            model
++            if isinstance(model, str) and model and not model.startswith("acp:")
++            else self.config.model
++        )
++        self._last_usage = {}
++        if self._is_stdio_mode():
++            content = self._send_prompt_stdio(prompt_text, model=requested_model)
++        else:
++            content = self._send_prompt(prompt_text)
+         if strip_thinking:
+             from researchclaw.utils.thinking_tags import strip_thinking_tags
+             content = strip_thinking_tags(content)
++        model_label = (
++            f"acp:{self.config.agent}:{requested_model}"
++            if requested_model
++            else f"acp:{self.config.agent}"
++        )
+         return LLMResponse(
+             content=content,
+-            model=f"acp:{self.config.agent}",
++            model=model_label,
++            prompt_tokens=self._last_usage.get("inputTokens", 0),
++            completion_tokens=self._last_usage.get("outputTokens", 0),
++            total_tokens=self._last_usage.get("totalTokens", 0),
+             finish_reason="stop",
+         )
+ 
++    def _is_stdio_mode(self) -> bool:
++        mode = (self.config.transport or "auto").strip().lower()
++        if mode == "stdio":
++            return True
++        if mode == "acpx":
++            return False
++        return os.path.basename(self.config.agent) == "agy"
++
+     def preflight(self) -> tuple[bool, str]:
+-        """Check that acpx and the agent are available."""
++        """Check that the ACP transport and agent are available."""
++        agent = self.config.agent
++        agent_path = shutil.which(agent) if not os.path.isabs(agent) else (agent if os.access(agent, os.X_OK) else None)
++        if not agent_path:
++            return False, f"ACP agent CLI not found: {agent!r} (not on PATH)"
++        if self._is_stdio_mode():
++            try:
++                self._ensure_stdio_session(model=self.config.model)
++                return True, f"OK - Native stdio ACP session ready ({agent}, model={self._stdio_active_model or 'default'})"
++            except Exception as exc:  # noqa: BLE001
++                return False, f"Native stdio ACP session init failed: {exc}"
+         acpx = self._resolve_acpx()
+         if not acpx:
+             return False, (
+                 "acpx not found. Install it: npm install -g acpx  "
+                 "or set llm.acp.acpx_command in config."
+             )
+-        # Check the agent binary exists
+-        agent = self.config.agent
+-        if not shutil.which(agent):
+-            return False, f"ACP agent CLI not found: {agent!r} (not on PATH)"
+         # Create the session
+         try:
+             self._ensure_session()
+@@ -154,7 +232,33 @@ class ACPClient:
+             return False, f"ACP session init failed: {exc}"
+ 
+     def close(self) -> None:
+-        """Close the acpx session."""
++        """Close the ACP session (stdio or acpx)."""
++        if self._stdio_proc is not None:
++            proc = self._stdio_proc
++            sid = self._stdio_session_id
++            self._stdio_proc = None
++            self._stdio_session_id = None
++            self._stdio_queue = None
++            self._session_ready = False
++            try:
++                if sid and proc.poll() is None and proc.stdin:
++                    self._rpc_id += 1
++                    close_msg = json.dumps(
++                        {"jsonrpc": "2.0", "id": self._rpc_id, "method": "session/close", "params": {"sessionId": sid}}
++                    ) + "\n"
++                    proc.stdin.write(close_msg)
++                    proc.stdin.flush()
++            except Exception:  # noqa: BLE001
++                pass
++            try:
++                proc.terminate()
++                proc.wait(timeout=5)
++            except Exception:  # noqa: BLE001
++                try:
++                    proc.kill()
++                except Exception:  # noqa: BLE001
++                    pass
++            return
+         if not self._session_ready:
+             return
+         acpx = self._resolve_acpx()
+@@ -205,6 +309,277 @@ class ACPClient:
+     def _abs_cwd(self) -> str:
+         return os.path.abspath(self.config.cwd)
+ 
++    # ------------------------------------------------------------------
++    # Direct JSON-RPC 2.0 stdio transport (e.g. `agy acp --stdio`)
++    # ------------------------------------------------------------------
++
++    def _stdio_rpc(
++        self, method: str, params: dict[str, Any], *, timeout_sec: int | None = None
++    ) -> tuple[dict[str, Any], str]:
++        proc = self._stdio_proc
++        q = self._stdio_queue
++        if proc is None or q is None or proc.poll() is not None or proc.stdin is None:
++            raise RuntimeError("agent needs reconnect: stdio process not running")
++        self._rpc_id += 1
++        req_id = self._rpc_id
++        payload = json.dumps(
++            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
++        )
++        try:
++            proc.stdin.write(payload + "\n")
++            proc.stdin.flush()
++        except OSError as exc:
++            raise RuntimeError(f"agent needs reconnect: stdin write failed ({exc})") from exc
++
++        deadline = time.monotonic() + (timeout_sec or self.config.timeout_sec)
++        chunks: list[str] = []
++        while True:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                raise RuntimeError(f"ACP stdio {method} timed out after {timeout_sec or self.config.timeout_sec}s")
++            try:
++                line = q.get(timeout=min(remaining, 5.0))
++            except queue.Empty:
++                if proc.poll() is not None:
++                    raise RuntimeError(f"agent needs reconnect: process exited ({proc.returncode})")
++                continue
++            if line is None:
++                raise RuntimeError("agent needs reconnect: stdout EOF")
++            text = line.strip()
++            if not text.startswith("{"):
++                continue
++            try:
++                msg = json.loads(text)
++            except json.JSONDecodeError:
++                continue
++            if msg.get("method") == "session/update":
++                upd = (msg.get("params") or {}).get("update") or {}
++                if upd.get("sessionUpdate") == "agent_message_chunk":
++                    cblock = upd.get("content") or {}
++                    if isinstance(cblock, dict) and cblock.get("type") == "text":
++                        chunks.append(str(cblock.get("text") or ""))
++                continue
++            # Respond immediately to any server-to-client JSON-RPC request so the
++            # ACP server never blocks waiting on client tool/permission callbacks.
++            if "method" in msg and "id" in msg and msg.get("id") != req_id:
++                srv_id = msg["id"]
++                srv_method = str(msg.get("method") or "")
++                if srv_method == "session/request_permission":
++                    options = (msg.get("params") or {}).get("options") or []
++                    reject_opt = next(
++                        (
++                            o.get("optionId")
++                            for o in options
++                            if isinstance(o, dict)
++                            and (
++                                "reject" in str(o.get("kind", "")).lower()
++                                or "reject" in str(o.get("optionId", "")).lower()
++                            )
++                        ),
++                        None,
++                    )
++                    outcome_obj = (
++                        {"outcome": "selected", "optionId": reject_opt}
++                        if reject_opt
++                        else {"outcome": "cancelled"}
++                    )
++                    reply_obj: dict[str, Any] = {
++                        "jsonrpc": "2.0",
++                        "id": srv_id,
++                        "result": {"outcome": outcome_obj},
++                    }
++                else:
++                    reply_obj = {
++                        "jsonrpc": "2.0",
++                        "id": srv_id,
++                        "error": {
++                            "code": -32601,
++                            "message": (
++                                f"Client method {srv_method!r} is disabled in text-only ACP mode; "
++                                "output your full answer directly as message text."
++                            ),
++                        },
++                    }
++                try:
++                    proc.stdin.write(json.dumps(reply_obj) + "\n")
++                    proc.stdin.flush()
++                except OSError:
++                    pass
++                continue
++            if msg.get("id") == req_id:
++                if "error" in msg:
++                    err = msg["error"]
++                    raise RuntimeError(f"ACP RPC error in {method}: {err}")
++                return msg.get("result") or {}, "".join(chunks)
++
++    def _ensure_stdio_proc(self) -> None:
++        if self._stdio_proc is not None and self._stdio_proc.poll() is None:
++            return
++        self.close()
++        agent = self.config.agent
++        agent_bin = shutil.which(agent) if not os.path.isabs(agent) else agent
++        if not agent_bin:
++            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
++
++        default_args = (
++            ("acp", "--stdio", "--dangerously-skip-permissions", "--include-default-customizations=false")
++            if os.path.basename(agent_bin) == "agy" and not self.config.args
++            else (self.config.args or ("acp", "--stdio"))
++        )
++        cmd = [agent_bin, *default_args]
++        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_ENV_KEYS}
++        cwd = self._abs_cwd()
++        os.makedirs(cwd, exist_ok=True)
++
++        proc = subprocess.Popen(
++            cmd,
++            cwd=cwd,
++            env=env,
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            encoding="utf-8",
++            errors="replace",
++            bufsize=1,
++        )
++        q: queue.Queue[str | None] = queue.Queue()
++
++        def _stdout_pump() -> None:
++            assert proc.stdout is not None
++            try:
++                for line in proc.stdout:
++                    q.put(line)
++            except Exception:  # noqa: BLE001
++                pass
++            finally:
++                q.put(None)
++
++        threading.Thread(target=_stdout_pump, daemon=True).start()
++        self._stdio_proc = proc
++        self._stdio_queue = q
++
++        self._stdio_rpc(
++            "initialize",
++            {
++                "protocolVersion": 1,
++                "clientCapabilities": {},
++                "clientInfo": {"name": "autoresearchclaw", "version": "0.5.0"},
++            },
++            timeout_sec=30,
++        )
++
++    def _open_stdio_session(self, *, model: str = "") -> str:
++        self._ensure_stdio_proc()
++        cwd = self._abs_cwd()
++        sres, _ = self._stdio_rpc(
++            "session/new",
++            {"cwd": cwd, "mcpServers": []},
++            timeout_sec=30,
++        )
++        sid = str(sres.get("sessionId") or "")
++        if not sid:
++            raise RuntimeError(f"ACP session/new returned no sessionId: {sres}")
++        cur_model = str((sres.get("models") or {}).get("currentModelId") or "")
++        target_model = model or self.config.model
++        if target_model and target_model != cur_model:
++            self._stdio_rpc(
++                "session/set_model",
++                {"sessionId": sid, "modelId": target_model},
++                timeout_sec=30,
++            )
++            cur_model = target_model
++        self._stdio_active_model = cur_model
++        return sid
++
++    def _close_stdio_session_id(self, sid: str) -> None:
++        if not sid or self._stdio_proc is None or self._stdio_proc.poll() is not None:
++            return
++        try:
++            self._stdio_rpc("session/close", {"sessionId": sid}, timeout_sec=5)
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _ensure_stdio_session(self, *, model: str = "") -> None:
++        if (
++            self._session_ready
++            and self._stdio_proc is not None
++            and self._stdio_proc.poll() is None
++            and self._stdio_session_id
++        ):
++            if model and model != self._stdio_active_model:
++                self._stdio_rpc(
++                    "session/set_model",
++                    {"sessionId": self._stdio_session_id, "modelId": model},
++                    timeout_sec=30,
++                )
++                self._stdio_active_model = model
++            return
++
++        sid = self._open_stdio_session(model=model)
++        if self.config.keep_session:
++            self._stdio_session_id = sid
++            self._session_ready = True
++        else:
++            self._close_stdio_session_id(sid)
++            self._stdio_session_id = None
++            self._session_ready = True
++        logger.info(
++            "ACP stdio ready (%s, model=%s, keep_session=%s)",
++            self.config.agent,
++            self._stdio_active_model or "default",
++            self.config.keep_session,
++        )
++
++    def _send_prompt_stdio(self, prompt: str, *, model: str = "") -> str:
++        guarded_prompt = (
++            "IMPORTANT: Act strictly as a text-only LLM backend. Do NOT call any "
++            "file-write, shell, bash, or search tools. Emit the complete answer "
++            "directly in your message text.\n\n"
++            + prompt.replace("\x00", "")
++        )
++        last_exc: Exception | None = None
++        for attempt in range(1 + self._MAX_RECONNECT_ATTEMPTS):
++            temp_sid: str | None = None
++            try:
++                if self.config.keep_session:
++                    self._ensure_stdio_session(model=model)
++                    assert self._stdio_session_id is not None
++                    sid = self._stdio_session_id
++                else:
++                    sid = self._open_stdio_session(model=model)
++                    temp_sid = sid
++                res, text = self._stdio_rpc(
++                    "session/prompt",
++                    {
++                        "sessionId": sid,
++                        "prompt": [{"type": "text", "text": guarded_prompt}],
++                    },
++                    timeout_sec=self.config.timeout_sec,
++                )
++                usage = res.get("usage")
++                if isinstance(usage, dict):
++                    self._last_usage = {
++                        k: int(v) for k, v in usage.items() if isinstance(v, (int, float))
++                    }
++                return text.strip()
++            except Exception as exc:  # noqa: BLE001
++                last_exc = exc
++                if not any(pat in str(exc) for pat in self._RECONNECT_ERRORS):
++                    raise RuntimeError(str(exc)) from exc
++                if attempt < self._MAX_RECONNECT_ATTEMPTS:
++                    logger.warning(
++                        "ACP stdio session died (%s), reconnecting (%d/%d)...",
++                        exc,
++                        attempt + 1,
++                        self._MAX_RECONNECT_ATTEMPTS,
++                    )
++                    self._force_reconnect()
++            finally:
++                if temp_sid is not None:
++                    self._close_stdio_session_id(temp_sid)
++        raise RuntimeError(f"ACP stdio failed after reconnects: {last_exc}") from last_exc
++
+     def _ensure_session(self) -> None:
+         """Find or create the named acpx session.
+ 
+diff --git a/researchclaw/pipeline/runner.py b/researchclaw/pipeline/runner.py
+index 2e58835..6b05e2f 100644
+--- a/researchclaw/pipeline/runner.py
++++ b/researchclaw/pipeline/runner.py
+@@ -448,6 +448,11 @@ def execute_pipeline(
+     started = False
+     total_stages = len(STAGE_SEQUENCE)
+ 
++    if to_stage is None:
++        stop_num = getattr(getattr(config, "runtime", None), "stop_after_stage", 0)
++        if isinstance(stop_num, int) and 1 <= stop_num <= 23:
++            to_stage = Stage(stop_num)
++
+     # Force the domain detector to honor a deployed profile (if any) so
+     # every stage picks the same adapter.  Safe no-op when empty.
+     try:
+@@ -551,7 +556,7 @@ def execute_pipeline(
+         # ── ExperimentSpec: generate after design, validate after analysis ──
+         if stage == Stage.EXPERIMENT_DESIGN and result.status == StageStatus.DONE:
+             try:
+-                from researchclaw.pipeline.experiment_spec import ExperimentSpec, MetricDef, generate_spec
++                from researchclaw.pipeline.experiment_spec import generate_spec
+                 spec_text = generate_spec(config.research.topic, "")
+                 spec_path = run_dir / f"stage-{int(stage):02d}" / "experiment_spec.md"
+                 spec_path.write_text(spec_text, encoding="utf-8")
+@@ -765,6 +770,7 @@ def execute_pipeline(
+                     config=config,
+                     adapters=adapters,
+                     from_stage=rollback_target,
++                    to_stage=to_stage,
+                     auto_approve_gates=auto_approve_gates,
+                     stop_on_gate=stop_on_gate,
+                     skip_noncritical=skip_noncritical,
+@@ -1224,7 +1230,6 @@ def _package_deliverables(
+             if compile_result.success:
+                 logger.info("IMP-18: paper.tex compiles successfully")
+                 # Keep the generated PDF
+-                pdf_path = dest / tex_path.stem
+                 pdf_file = dest / (tex_path.stem + ".pdf")
+                 if pdf_file.exists():
+                     packaged.append(f"{tex_path.stem}.pdf")

@@ -12,8 +12,9 @@
 #   AGY_REPO           Absolute repository/mirror root; defaults to this script's
 #                      directory. hunt.sh sets it to the disposable mirror.
 #   AGY_MODEL          Full model ID printed by `agy models`; default
-#                      `gemini-3.6-flash-high`. Verify the selected-model line
+#                      `gemini-4-neon-high`. Verify the selected-model line
 #                      in the CLI log.
+#   AGY_EFFORT         Optional reasoning effort (`low|medium|high|xhigh|max`).
 #   AGY_PRINT_TIMEOUT  Default 8m.
 #   AGY_LAUNCH_ROOT    Shared launch-gate root; defaults to this adapter's
 #                      repository so per-seat AGY_REPO mirrors share one gap.
@@ -34,11 +35,34 @@ case "$launch_root" in
 esac
 [ -d "$launch_root" ] || { echo "agy-worker: launch root is not a directory: $launch_root" >&2; exit 2; }
 launch_root="$(cd "$launch_root" && pwd)"
-model=${AGY_MODEL:-gemini-3.6-flash-high}
+model=${AGY_MODEL:-gemini-4-neon-high}
+effort=${AGY_EFFORT:-}
 ptimeout=${AGY_PRINT_TIMEOUT:-8m}
 gap=${AGY_LAUNCH_GAP_SEC:-0}
 prompt=${1:?usage: agy-worker.sh <prompt>}
 case "$gap" in ''|*[!0-9]*) echo "agy-worker: AGY_LAUNCH_GAP_SEC must be a nonnegative integer: $gap" >&2; exit 2 ;; esac
+case "$effort" in ''|low|medium|high|xhigh|max) ;; *) echo "agy-worker: unsupported AGY_EFFORT: $effort" >&2; exit 2 ;; esac
+if [ -n "$effort" ]; then
+  if [ -z "${AGY_MODEL:-}" ]; then
+    case "$effort" in
+      low|medium|high|xhigh) model="gemini-4-neon-${effort}" ;;
+      max) model="gemini-4-neon" ;;
+    esac
+  fi
+  case "$model" in
+    gemini-pro-orchestrator|gemini-pro-orchestrator-*)
+      echo "agy-worker: model $model does not accept AGY_EFFORT=$effort" >&2
+      exit 2
+      ;;
+    *-low|*-medium|*-high|*-xhigh|*-max)
+      model_tier=${model##*-}
+      if [ "$model_tier" != "$effort" ]; then
+        echo "agy-worker: AGY_MODEL=$model conflicts with AGY_EFFORT=$effort" >&2
+        exit 2
+      fi
+      ;;
+  esac
+fi
 
 # Read no more than 65 bytes from a nonblocking, no-follow descriptor. Invalid,
 # foreign-owned, and multiply linked stamps are ignored. Writes use a fresh
@@ -159,9 +183,13 @@ fi
 # AGY_OUT_HINT changes the allowed output location while retaining the launch
 # gate. Its default preserves the hunt stage's tmp/round location.
 out=${AGY_OUT_HINT:-tmp/round/}
-pre="Repository root (absolute path): ${repo}. The current working directory is under this root. Resolve every read and write path (${out}…, roles/…, rubric.md, brainstorming_policy.md, research_context.md, ledger.tsv) relative to this root. Write artifacts only under ${repo}/${out}. Never write to ~/.gemini, any scratch directory, per-run audit archives (~/.ai-ideas-runs/ or any *ai-ideas-runs* path), or any other location under \$HOME."
+ledger_ref=""
+[ -f "$repo/ledger.tsv" ] && ledger_ref=", ledger.tsv"
+pre="Repository root (absolute path): ${repo}. The current working directory is under this root. Resolve every read and write path (${out}…, roles/…, rubric.md, brainstorming_policy.md, research_context.md${ledger_ref}) relative to this root. Write artifacts only under ${repo}/${out}. Never write to ~/.gemini, any scratch directory, per-run audit archives (~/.ai-ideas-runs/ or any *ai-ideas-runs* path), or any other location under \$HOME."
 
 cd "$repo" || { echo "agy-worker: cannot enter repository root $repo" >&2; exit 1; }
-exec agy --model "$model" --add-dir "$repo" --print-timeout "$ptimeout" -p "${pre}
+agy_args=(--dangerously-skip-permissions --disable-slash-commands --model "$model" --add-dir "$repo" --print-timeout "$ptimeout")
+[ -n "$effort" ] && agy_args+=(--effort "$effort")
+exec agy "${agy_args[@]}" -p "${pre}
 
 ${prompt}"

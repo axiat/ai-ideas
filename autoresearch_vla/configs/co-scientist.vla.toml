@@ -1,0 +1,70 @@
+# Co-Scientist preset for Embodied AI / VLA hypothesis generation on local Mac `agy`
+# Runs 100% on local Mac subscription (`agy_cli`), keeping `ssh3` free of subscription auth.
+# Fast high-volume roles use `gemini-4-neon-*`; deep synthesis/verification uses `neon-xhigh` / `carbon-high`.
+
+[run]
+concurrency = 3
+max_ideas = 16
+max_matches_per_idea = 8
+wall_clock_seconds = 3600
+budget_tokens = 4_000_000
+budget_usd = 50.0
+
+[storage]
+data_dir = "../../tmp/coscientist_vla_data"
+
+[embeddings]
+provider = "hash"
+model = "hash-v1"
+dim = 1024
+
+[evolution]
+min_mature = 6
+top_k = 3
+
+[models]
+parse_goal          = "gemini-4-neon-medium"
+generation          = "gemini-4-neon-high"
+reflection          = "gemini-4-neon-high"
+evolution           = "gemini-4-carbon-high"
+ranking_pairwise    = "gemini-4-neon-medium"
+ranking_debate      = "gemini-4-neon-high"
+ranking_priority    = "gemini-4-neon-medium"
+metareview_feedback = "gemini-4-neon-high"
+metareview_final    = "gemini-4-neon-xhigh"
+classifier          = "gemini-4-neon-low"
+judge               = "gemini-4-neon-medium"
+
+[thinking]
+generation_literature   = 8000
+generation_debate       = 8000
+reflection_full         = 4000
+reflection_verification = 12000
+reflection_observation  = 6000
+ranking_pairwise        = 2000
+ranking_debate          = 6000
+evolution_combine       = 8000
+evolution_out_of_box    = 8000
+evolution_feasibility   = 4000
+evolution_simplify      = 2000
+metareview_feedback     = 6000
+metareview_final        = 12000
+
+[tool_loop]
+generation_max_iters = 4
+reflection_max_iters = 3
+evolution_max_iters  = 3
+parallel_cap         = 3
+tool_timeout_seconds = 30
+
+[safety]
+enable_classifier = false
+enable_citation_verifier = true
+
+[llm]
+provider = "agy_cli"
+
+[llm.agy_cli]
+binary = "agy"
+timeout_seconds = 600
+max_parallel = 3

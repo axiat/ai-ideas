@@ -72,8 +72,8 @@ BACKEND_DEFAULTS = {
     "hunt.sh": (
         "AGENT_CMD",
         "codex --search -c approval_policy=never -c sandbox_workspace_write.network_access=true exec -s workspace-write",
-        # Kimi-only hosts get the kimi CLI routed in ahead of the codex default.
-        ("  AGENT_CMD='kimi --output-format text -p'",),
+        # Kimi-only and explicit agy hosts route external stages ahead of the codex default.
+        ("  AGENT_CMD='kimi --output-format text -p'", "  AGENT_CMD='./agy-worker.sh'"),
     ),
     "litwatch.sh": (
         "LITWATCH_CMD",
@@ -96,7 +96,7 @@ BACKEND_DEFAULTS = {
         (),
     ),
 }
-AGY_MODEL_DEFAULT = "gemini-3.6-flash-high"
+AGY_MODEL_DEFAULT = "gemini-4-neon-high"
 SHELL_ASSIGNMENT = re.compile(
     r"^\s*(?:(?:export|readonly|local)\s+)*([A-Za-z_][A-Za-z0-9_]*)=(.*)$"
 )
@@ -553,7 +553,7 @@ def assert_awr_provider_usage():
         "OpenCode model omission uses a safe host configuration probe and pins "
         "the resolved model.",
         "agy has no trusted default-identity probe and requires an explicit model.",
-        "AWR_PROVIDER=agy AWR_MODEL=gemini-3.6-flash-high "
+        "AWR_PROVIDER=agy AWR_MODEL=gemini-4-neon-high "
         "AWR_REASONING_EFFORT=high ./awr-side.sh",
     )
     for statement in required:
@@ -810,7 +810,7 @@ def verify_provider_registry():
     if list(registry["providers"]) != expected_providers:
         raise AssertionError("provider registry set or order changed")
     if registry["surfaces"] != {
-        "hunt": ["codex", "kimi", "grok", "claude"],
+        "hunt": ["codex", "kimi", "grok", "agy", "claude"],
         "awr": expected_providers,
     }:
         raise AssertionError("provider surface eligibility changed")

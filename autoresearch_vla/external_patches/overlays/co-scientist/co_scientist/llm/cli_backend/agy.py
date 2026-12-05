@@ -1,0 +1,374 @@
+"""Antigravity / Gemini CLI backend — `agy -p` on subscription auth.
+
+Runs in driven tool-loop mode (`runs_own_loop = False`):
+- Co-Scientist's in-process `ToolRegistry` dispatches literature/prior-idea tools
+  and records `seen_urls` directly for citation verification.
+- Each LLM turn invokes `agy --dangerously-skip-permissions --disable-slash-commands
+  --output-format json --model <model> [--effort <effort>]` in an isolated temporary
+  directory with metered API keys stripped from the environment.
+- Structured tool calls and final `record_*` schemas are enforced natively via
+  `--json-schema <file>` with Gemini function-declaration schema normalization.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from ...config import Config
+from ..retry import CliBackendError, classify_failure
+from ..routing import effort_for_thinking_tokens
+from ..types import (
+    AgentCallSpec,
+    CallContext,
+    CaptureBundle,
+    SynthMessage,
+    TextBlock,
+    ToolUseBlock,
+    Usage,
+)
+from .base import AgentCliProvider, CliInvocation, CliOutcome
+from .claude_code import _extract_json_object, build_system_prompt
+
+MIN_VERSION = (1, 1, 8)
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_NO_EFFORT_MODEL_RE = re.compile(
+    r"(?:-(low|medium|high|xhigh|max)$|^gemini-pro-orchestrator(?:$|-))",
+    re.I,
+)
+_PROMPT_FILE_THRESHOLD_BYTES = 520_000 if sys.platform == "darwin" else 95_000
+
+
+def is_too_old(version_text: str | None) -> bool:
+    match = _VERSION.search(version_text or "")
+    return match is not None and tuple(int(g) for g in match.groups()) < MIN_VERSION
+
+
+class AgyCliProvider(AgentCliProvider):
+    backend_name = "agy_cli"
+    runs_own_loop = False
+
+    def _resolve_backend_cfg(self, cfg: Config) -> Any:
+        return cfg.llm.agy_cli
+
+    def build_invocation(
+        self, spec: AgentCallSpec, ctx: CallContext, capture_dir: Path
+    ) -> CliInvocation:
+        timeout_sec = max(60, int(getattr(self._resolve_backend_cfg(self._cfg), "timeout_seconds", 600)))
+        argv = [
+            self._binary,
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{timeout_sec}s",
+            "--add-dir",
+            str(capture_dir),
+            "--model",
+            spec.route.model,
+        ]
+        if spec.route.thinking_tokens > 0 and not _NO_EFFORT_MODEL_RE.search(spec.route.model):
+            effort = effort_for_thinking_tokens(spec.route.thinking_tokens, top="max")
+            argv += ["--effort", effort]
+
+        forced_tool = _forced_single_tool(spec)
+        mode_meta: dict[str, Any] = {"mode": "text"}
+
+        if forced_tool is not None:
+            tool_def = next(t for t in spec.tools if t["name"] == forced_tool)
+            schema = sanitize_gemini_schema(tool_def.get("input_schema", {"type": "object"}))
+            schema_path = capture_dir / "response-schema.json"
+            schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            argv += ["--json-schema", str(schema_path)]
+            mode_meta = {"mode": "forced_tool", "tool_name": forced_tool}
+        elif spec.tools:
+            schema = _build_multi_tool_schema(spec.tools)
+            schema_path = capture_dir / "response-schema.json"
+            schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            argv += ["--json-schema", str(schema_path)]
+            mode_meta = {
+                "mode": "multi_tool",
+                "tool_names": [str(t["name"]) for t in spec.tools],
+            }
+
+        (capture_dir / "_agy_mode.json").write_text(
+            json.dumps(mode_meta), encoding="utf-8"
+        )
+
+        prompt = _render_agy_prompt(spec, mode_meta)
+        if len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES:
+            req_file = capture_dir / "request_prompt.md"
+            req_file.write_text(prompt, encoding="utf-8")
+            cli_prompt = (
+                f"Read {req_file.name} in the workspace and follow every instruction "
+                "in it. Do not modify files or run shell commands."
+            )
+        else:
+            cli_prompt = prompt
+
+        argv += ["-p", cli_prompt]
+        return CliInvocation(argv=argv, stdin="", cwd=str(capture_dir))
+
+    def parse_outcome(
+        self, *, stdout: str, stderr: str, returncode: int, capture_dir: Path
+    ) -> CliOutcome:
+        payload = _extract_json_object(stdout)
+        if payload is None:
+            detail = (stderr or stdout or "no output").strip()[:800]
+            raise classify_failure(
+                f"agy did not emit parseable JSON (exit {returncode}): {detail}"
+            )
+
+        status = str(payload.get("status") or "")
+        if returncode != 0 or (status and status.upper() != "SUCCESS"):
+            detail = str(
+                payload.get("error") or payload.get("response") or stderr or "unknown agy error"
+            )[:800]
+            raise classify_failure(f"agy failed (status={status}, exit={returncode}): {detail}")
+
+        mode_meta = json.loads((capture_dir / "_agy_mode.json").read_text(encoding="utf-8"))
+        mode = mode_meta.get("mode", "text")
+        structured = payload.get("structured_output")
+        response_text = str(payload.get("response") or "").strip()
+
+        tool_uses: list[dict[str, Any]] = []
+        stop_reason = "end_turn"
+        text_out = response_text
+
+        if mode == "forced_tool":
+            if not isinstance(structured, dict):
+                parsed_fallback = _extract_json_object(response_text)
+                if not isinstance(parsed_fallback, dict):
+                    raise CliBackendError(
+                        f"agy forced tool {mode_meta['tool_name']!r} missing structured_output"
+                    )
+                structured = parsed_fallback
+            tool_uses.append(
+                {
+                    "name": mode_meta["tool_name"],
+                    "input": structured,
+                }
+            )
+            stop_reason = "tool_use"
+            text_out = ""
+        elif mode == "multi_tool":
+            if not isinstance(structured, dict):
+                parsed_fallback = _extract_json_object(response_text)
+                if isinstance(parsed_fallback, dict):
+                    structured = parsed_fallback
+            if isinstance(structured, dict):
+                raw_calls = structured.get("tool_calls") or []
+                for item in raw_calls:
+                    if not isinstance(item, dict):
+                        continue
+                    tname = item.get("tool_name")
+                    if not isinstance(tname, str) or not tname:
+                        continue
+                    targs = item.get(tname)
+                    if not isinstance(targs, dict):
+                        targs = {}
+                    tool_uses.append({"name": tname, "input": targs})
+                text_out = str(structured.get("final_response") or "").strip()
+            if tool_uses:
+                stop_reason = "tool_use"
+
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        input_tokens = int(usage.get("input_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        cache_read = int(usage.get("cache_read_tokens") or 0)
+        num_turns = max(1, int(payload.get("num_turns") or 1))
+
+        return CliOutcome(
+            text=text_out,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read=cache_read,
+            cache_write=0,
+            num_turns=num_turns,
+            reported_cost_usd=None,
+            stop_reason=stop_reason,
+            raw={"agy_payload": payload, "tool_uses": tool_uses},
+        )
+
+    def _assemble_message(
+        self, spec: AgentCallSpec, outcome: CliOutcome, capture: CaptureBundle
+    ) -> SynthMessage:
+        content: list[Any] = []
+        if outcome.text:
+            content.append(TextBlock(text=outcome.text))
+        for idx, tu in enumerate(outcome.raw.get("tool_uses") or [], start=1):
+            content.append(
+                ToolUseBlock(
+                    name=tu["name"],
+                    input=tu["input"],
+                    id=f"agy_tool_{idx}",
+                )
+            )
+        return SynthMessage(
+            content=content,
+            stop_reason=outcome.stop_reason,
+            usage=Usage(
+                input_tokens=outcome.input_tokens,
+                output_tokens=outcome.output_tokens,
+                cache_read_input_tokens=outcome.cache_read,
+                cache_creation_input_tokens=outcome.cache_write,
+            ),
+            model=spec.route.model,
+        )
+
+
+def _forced_single_tool(spec: AgentCallSpec) -> str | None:
+    if spec.tool_choice and spec.tool_choice.get("type") == "tool":
+        name = spec.tool_choice.get("name")
+        if any(t.get("name") == name for t in spec.tools):
+            return str(name)
+    if len(spec.tools) == 1 and str(spec.tools[0].get("name", "")).startswith("record_"):
+        return str(spec.tools[0]["name"])
+    return None
+
+
+def sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalize JSON Schema for Agy / Gemini function-declaration compatibility."""
+    node = copy.deepcopy(schema)
+    return _clean_node(node)
+
+
+def _clean_node(node: Any) -> Any:
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in ("$schema", "default", "additionalProperties", "title"):
+            continue
+        if k == "enum" and isinstance(v, list) and len(v) == 1 and isinstance(v[0], int) and not isinstance(v[0], bool):
+            out["minimum"] = v[0]
+            out["maximum"] = v[0]
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out["properties"] = {pk: _clean_node(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out["items"] = _clean_node(v)
+        else:
+            out[k] = v
+    if out.get("type") == "object" and not out.get("properties"):
+        out["properties"] = {"_note": {"type": "string"}}
+    return out
+
+
+def _build_multi_tool_schema(tools: list[dict[str, Any]]) -> dict[str, Any]:
+    tool_names = [str(t["name"]) for t in tools]
+    item_props: dict[str, Any] = {
+        "tool_name": {
+            "type": "string",
+            "enum": tool_names,
+            "description": "Exact name of the tool to invoke.",
+        }
+    }
+    for t in tools:
+        tname = str(t["name"])
+        raw_schema = t.get("input_schema") or {"type": "object"}
+        cleaned = sanitize_gemini_schema(raw_schema)
+        if t.get("description"):
+            cleaned["description"] = str(t["description"])[:400]
+        item_props[tname] = cleaned
+
+    return {
+        "type": "object",
+        "properties": {
+            "tool_calls": {
+                "type": "array",
+                "description": (
+                    "List of tool calls to execute on this turn. Populate the property "
+                    "matching `tool_name` with that tool's arguments."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": item_props,
+                    "required": ["tool_name"],
+                },
+            },
+            "final_response": {
+                "type": "string",
+                "description": "Plain-text final response when no tool call is needed.",
+            },
+        },
+        "required": ["tool_calls"],
+    }
+
+
+def _render_agy_prompt(spec: AgentCallSpec, mode_meta: dict[str, Any]) -> str:
+    parts: list[str] = [
+        "IMPORTANT: Do NOT invoke built-in shell, bash, file-write, or web tools. "
+        "Respond directly in a single turn using ONLY the structured output schema.",
+    ]
+    sys_text = build_system_prompt(spec)
+    if sys_text:
+        parts.append(f"## System Instructions\n{sys_text}")
+
+    user_body = "\n\n".join(b.text for b in spec.user_blocks if b.text.strip())
+    if user_body:
+        parts.append(f"## Task\n{user_body}")
+
+    if spec.extra_messages:
+        parts.append("## Prior Conversation & Tool Outputs\n" + _render_agy_thread(spec.extra_messages))
+
+    mode = mode_meta.get("mode")
+    if mode == "forced_tool":
+        tname = mode_meta["tool_name"]
+        tdef = next((t for t in spec.tools if t["name"] == tname), {})
+        parts.append(
+            f"## Required Output (`{tname}`)\n"
+            f"{tdef.get('description', '')}\n"
+            "Emit a single JSON object matching the schema."
+        )
+    elif mode == "multi_tool":
+        catalog_lines = ["## Available Tools (invoke via `tool_calls` in your JSON output)"]
+        for t in spec.tools:
+            catalog_lines.append(f"- `{t['name']}`: {t.get('description', '')}")
+        catalog_lines.append(
+            "\nTo call a tool, add an entry to `tool_calls` with `tool_name` set to "
+            "that tool's name and populate the matching `<tool_name>` object with its "
+            "required arguments. When ready to commit your final structured record "
+            "(e.g. `record_hypothesis` or `record_review`), emit a single `tool_calls` "
+            "entry for that `record_*` tool."
+        )
+        parts.append("\n".join(catalog_lines))
+
+    return "\n\n".join(parts)
+
+
+def _render_agy_thread(messages: list[dict[str, Any]]) -> str:
+    out: list[str] = []
+    for msg in messages:
+        role = str(msg.get("role", "user")).capitalize()
+        content = msg.get("content")
+        if isinstance(content, str):
+            out.append(f"### {role}\n{content}")
+            continue
+        chunks: list[str] = []
+        for block in content or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                chunks.append(str(block.get("text", "")))
+            elif btype == "tool_use":
+                chunks.append(
+                    f"[called {block.get('name')} with "
+                    f"{json.dumps(block.get('input', {}), default=str)[:3000]}]"
+                )
+            elif btype == "tool_result":
+                body = block.get("content")
+                text = body if isinstance(body, str) else json.dumps(body, default=str)
+                chunks.append(f"[tool_result id={block.get('tool_use_id', '')}]\n{text[:8000]}")
+        if chunks:
+            out.append(f"### {role}\n" + "\n\n".join(chunks))
+    return "\n\n".join(out)
+
+
+__all__ = ["MIN_VERSION", "AgyCliProvider", "is_too_old", "sanitize_gemini_schema"]

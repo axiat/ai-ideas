@@ -178,7 +178,7 @@ SIDE_POLL_SEC=0 \
 ./awr-side.sh
 
 AWR_PROVIDER=agy \
-AWR_MODEL=gemini-3.6-flash-high \
+AWR_MODEL=gemini-4-neon-high \
 AWR_REASONING_EFFORT=high \
 SIDE_POLL_SEC=0 \
 ./awr-side.sh
@@ -307,7 +307,7 @@ HUNT_REASONING_EFFORT=high \
 ```
 
 The accepted AwR-specific reasoning values are OpenCode `high`, agy
-`low|medium|high`, and Claude `low|medium|high|xhigh|max`. OpenCode
+`low|medium|high|xhigh|max`, and Claude `low|medium|high|xhigh|max`. OpenCode
 `max|minimal` may appear in CLI examples but are not verified by this adapter
 revision. Omitted reasoning uses the CLI default.
 
@@ -322,7 +322,7 @@ AWR_REASONING_EFFORT=high \
 AWR_PRIORWORK_MODEL=openai/gpt-6-astra \
 AWR_PRIORWORK_REASONING_EFFORT=high \
 AWR_JUDGE_PROVIDER=agy \
-AWR_JUDGE_MODEL=gemini-3.6-flash-high \
+AWR_JUDGE_MODEL=gemini-4-neon-high \
 SIDE_POLL_SEC=0 \
 ./awr-side.sh
 ```

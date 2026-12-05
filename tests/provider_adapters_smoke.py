@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-import dataclasses
 import copy
+import dataclasses
 import hashlib
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
+try:
+    from lib import portable_agent, provider_adapters
+except ModuleNotFoundError:  # pragma: no cover - direct `python3 tests/provider_adapters_smoke.py`
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from lib import portable_agent, provider_adapters
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-import sys
-sys.path.insert(0, str(ROOT))
-
-from lib import portable_agent
-from lib import provider_adapters
 
 
 REGISTRY = ROOT / "history/provider-adapters-v1.json"
@@ -98,14 +99,58 @@ class ProviderAdaptersSmoke(unittest.TestCase):
             version_probe=probe_fn,
         )
 
-    def test_hunt_accepts_exactly_codex_kimi_grok_claude(self):
+    def test_hunt_accepts_exactly_codex_kimi_grok_agy_claude(self):
         accepted = []
-        for name in ("codex", "kimi", "grok", "claude"):
+        for name in ("codex", "kimi", "grok", "agy", "claude"):
             accepted.append(self._resolve("hunt", name).provider)
-        self.assertEqual(accepted, ["codex", "kimi", "grok", "claude"])
-        for name in ("opencode", "agy", "unknown"):
+        self.assertEqual(accepted, ["codex", "kimi", "grok", "agy", "claude"])
+        for name in ("opencode", "unknown"):
             with self.assertRaises(self._error()):
                 self._resolve("hunt", name)
+
+    def test_agy_hunt_supports_xhigh_and_max_reasoning(self):
+        render = self._api(provider_adapters, "render_command")
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            model_id = "gemini-4-neon" if effort == "max" else f"gemini-4-neon-{effort}"
+            intent = provider_adapters._resolve_command_intent_for_test(
+                self._registry(),
+                "hunt",
+                "agy",
+                model=model_id,
+                reasoning=effort,
+                executable_lookup=lambda _: str(FAKE),
+                model_catalog_probe=lambda *_, mid=model_id: catalog("agy", mid),
+                version_probe=lambda *_: b"1.5.24\n",
+            )
+            argv, _ = render(
+                intent,
+                pathlib.Path("/mirror"),
+                "PROMPT",
+                response_schema={"type": "object"},
+            )
+            self.assertEqual(argv[argv.index("--effort") + 1], effort)
+        with self.assertRaises(self._error()):
+            provider_adapters._resolve_command_intent_for_test(
+                self._registry(),
+                "hunt",
+                "agy",
+                model="gemini-4-neon-high",
+                reasoning="xhigh",
+                executable_lookup=lambda _: str(FAKE),
+                model_catalog_probe=lambda *_: catalog("agy", "gemini-4-neon-high"),
+                version_probe=lambda *_: b"1.5.24\n",
+            )
+        with self.assertRaises(self._error()):
+            provider_adapters._resolve_command_intent_for_test(
+                self._registry(),
+                "hunt",
+                "agy",
+                model="gemini-pro-orchestrator",
+                reasoning="high",
+                executable_lookup=lambda _: str(FAKE),
+                model_catalog_probe=lambda *_: catalog("agy", "gemini-pro-orchestrator"),
+                version_probe=lambda *_: b"1.5.24\n",
+            )
 
     def test_awr_adds_opencode_agy_and_claude(self):
         providers = ["codex", "kimi", "grok", "opencode", "agy", "claude"]
@@ -707,16 +752,16 @@ class ProviderAdaptersSmoke(unittest.TestCase):
         )
         self.assertEqual(
             list(registry["surfaces"]["hunt"]),
-            ["codex", "kimi", "grok", "claude"],
+            ["codex", "kimi", "grok", "agy", "claude"],
         )
         render = self._api(provider_adapters, "render_command")
         for name in ("codex", "kimi", "grok", "opencode", "agy", "claude"):
             surface = (
                 "hunt"
-                if name in ("codex", "kimi", "grok", "claude")
+                if name in ("codex", "kimi", "grok", "agy", "claude")
                 else "awr"
             )
-            model = None if surface == "hunt" else "safe-provider/model"
+            model = None if name not in ("opencode", "agy") else "safe-provider/model"
             if name in ("opencode", "agy"):
                 resolved = provider_adapters._resolve_command_intent_for_test(
                     registry,

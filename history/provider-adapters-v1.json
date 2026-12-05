@@ -1,6 +1,6 @@
 {
   "schema_version": "provider-adapters-v1",
-  "registry_revision": "2026-08-09",
+  "registry_revision": "2026-12-04",
   "providers": {
     "codex": {
       "executable": "codex",
@@ -30,7 +30,7 @@
       "executable": "agy",
       "grammar_revision": "agy-portable-v2",
       "output_token_limit": {"binding": "unsupported"},
-      "reasoning_values": ["low", "medium", "high"]
+      "reasoning_values": ["low", "medium", "high", "xhigh", "max"]
     },
     "claude": {
       "executable": "claude",
@@ -48,6 +48,7 @@
       "codex",
       "kimi",
       "grok",
+      "agy",
       "claude"
     ],
     "awr": [

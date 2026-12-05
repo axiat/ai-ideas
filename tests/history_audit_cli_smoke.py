@@ -157,6 +157,10 @@ class ProviderCommandCliSmoke(unittest.TestCase):
             with self.subTest(surface="awr", provider=provider):
                 self.assertEqual(self._payload("awr", provider)["provider"], provider)
         self.assertEqual(
+            self._payload("hunt", "agy", model="gemini/fixture-model")["provider"],
+            "agy",
+        )
+        self.assertEqual(
             self._payload("awr", "agy", model="gemini/fixture-model")["provider"],
             "agy",
         )

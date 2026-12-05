@@ -1,0 +1,257 @@
+"""Unit tests for the Agy CLI backend (`agy_cli`) and PriorIdeasSearchTool."""
+
+from __future__ import annotations
+
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+
+from co_scientist.config import Config
+from co_scientist.llm.budgets import TokenBudget
+from co_scientist.llm.cli_backend.agy import AgyCliProvider, sanitize_gemini_schema
+from co_scientist.llm.provider import check_backend, get_provider
+from co_scientist.llm.routing import route
+from co_scientist.llm.tool_loop import run_tool_loop
+from co_scientist.llm.types import AgentCallSpec, CachedBlock, CallContext
+from co_scientist.tools.base import ToolCtx, ToolResult
+from co_scientist.tools.registry import ToolRegistry
+
+
+def _make_fake_agy(tmp_path: Path, script_body: str) -> Path:
+    py_script = tmp_path / "fake_agy.py"
+    py_script.write_text(script_body, encoding="utf-8")
+    launcher = tmp_path / "fake-agy"
+    launcher.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    return launcher
+
+
+async def _session(conn, cfg: Config, sid: str) -> TokenBudget:
+    from co_scientist.models import ResearchPlan, Session
+    from co_scientist.storage.repos import sessions as sess_repo
+
+    now = datetime.now(UTC)
+    await sess_repo.insert(
+        conn,
+        Session(
+            id=sid,
+            created_at=now,
+            updated_at=now,
+            status="running",
+            research_goal="embodied VLA memory",
+            research_plan=ResearchPlan(objective="embodied VLA memory"),
+            config_snapshot={},
+            budget_tokens=1_000_000,
+            budget_usd=10.0,
+            wall_deadline=now + timedelta(hours=1),
+        ),
+    )
+    return TokenBudget(cfg=cfg, budget_tokens=1_000_000, budget_usd=10.0)
+
+
+def test_agy_check_backend_rejects_old_version_and_accepts_modern(tmp_path: Path) -> None:
+    old_bin = _make_fake_agy(
+        tmp_path / "old",
+        'import os, sys\n'
+        'os.makedirs(os.path.dirname(__file__), exist_ok=True)\n'
+        'if "--version" in sys.argv: print("1.0.6"); sys.exit(0)\n',
+    ) if False else None
+    old_dir = tmp_path / "old_dir"
+    old_dir.mkdir()
+    old_bin = _make_fake_agy(
+        old_dir,
+        'import sys\nif "--version" in sys.argv:\n    print("1.0.6")\n    sys.exit(0)\n',
+    )
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(old_bin)
+    st_old = check_backend(cfg)
+    assert not st_old.ok
+    assert not st_old.supported
+
+    ok_dir = tmp_path / "ok_dir"
+    ok_dir.mkdir()
+    ok_bin = _make_fake_agy(
+        ok_dir,
+        'import os, sys\n'
+        'if os.environ.get("GEMINI_API_KEY"):\n    sys.exit(9)\n'
+        'if "--version" in sys.argv:\n    print("1.5.24")\n    sys.exit(0)\n'
+        'if "models" in sys.argv:\n    print("gemini-4-neon-high\\tNeon High")\n    sys.exit(0)\n',
+    )
+    cfg.llm.agy_cli.binary = str(ok_bin)
+    st_ok = check_backend(cfg)
+    assert st_ok.ok
+    assert st_ok.version == "1.5.24"
+
+
+def test_agy_routing_preserves_thinking_budget_and_schema_sanitizer() -> None:
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.models.generation = "gemini-4-neon-xhigh"
+    r = route(cfg, "generation", "literature")
+    assert r.model == "gemini-4-neon-xhigh"
+    assert r.thinking_tokens == cfg.thinking.generation_literature
+
+    cleaned = sanitize_gemini_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "schema_version": {"type": "integer", "enum": [1], "default": 1},
+            },
+        }
+    )
+    assert "additionalProperties" not in cleaned
+    assert cleaned["properties"]["schema_version"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1,
+    }
+
+
+def test_agy_omits_conflicting_effort_flag_when_model_id_has_tier_suffix(tmp_path: Path) -> None:
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.24')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    cfg.models.generation = "gemini-4-neon-medium"
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap = tmp_path / "cap"
+    cap.mkdir()
+    spec = AgentCallSpec(
+        route=route(cfg, "generation", "literature"),
+        system_blocks=[],
+        user_blocks=[CachedBlock("hi")],
+        tools=[],
+        max_output_tokens=256,
+    )
+    inv = provider.build_invocation(
+        spec,
+        CallContext(session_id="s", task_id=None, agent="generation", action="a"),
+        cap,
+    )
+    assert "--effort" not in inv.argv
+
+    cfg.models.generation = "gemini-pro-orchestrator"
+    spec_orch = AgentCallSpec(
+        route=route(cfg, "generation", "literature"),
+        system_blocks=[],
+        user_blocks=[CachedBlock("hi")],
+        tools=[],
+        max_output_tokens=256,
+    )
+    inv_orch = provider.build_invocation(
+        spec_orch,
+        CallContext(session_id="s", task_id=None, agent="generation", action="a"),
+        cap,
+    )
+    assert "--effort" not in inv_orch.argv
+
+    cfg.models.generation = "gemini-4-neon"
+    spec_base = AgentCallSpec(
+        route=route(cfg, "generation", "literature"),
+        system_blocks=[],
+        user_blocks=[CachedBlock("hi")],
+        tools=[],
+        max_output_tokens=256,
+    )
+    inv_base = provider.build_invocation(
+        spec_base,
+        CallContext(session_id="s", task_id=None, agent="generation", action="a"),
+        cap,
+    )
+    assert "--effort" in inv_base.argv
+
+
+@pytest.mark.asyncio
+async def test_agy_driven_multi_turn_tool_loop_and_env_scrubbing(
+    tmp_cfg: Config, conn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_file = tmp_path / "turn_count.txt"
+    fake_bin = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, pathlib, sys
+if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+    sys.stderr.write("metered key leaked\\n")
+    sys.exit(99)
+sf = pathlib.Path({str(state_file)!r})
+turn = int(sf.read_text()) + 1 if sf.exists() else 1
+sf.write_text(str(turn))
+if turn == 1:
+    out = {{"tool_calls": [{{"tool_name": "arxiv_search", "arxiv_search": {{"query": "robomme memory"}}}}]}}
+else:
+    out = {{"tool_calls": [{{"tool_name": "record_hypothesis", "record_hypothesis": {{"title": "Gated Episodic VLA Memory"}}}}]}}
+print(json.dumps({{
+    "status": "SUCCESS",
+    "response": json.dumps(out),
+    "structured_output": out,
+    "num_turns": 1,
+    "usage": {{"input_tokens": 120, "output_tokens": 40, "cache_read_tokens": 0}},
+}}))
+""",
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "should-be-scrubbed")
+    monkeypatch.setenv("GOOGLE_API_KEY", "should-be-scrubbed")
+    tmp_cfg.llm.provider = "agy_cli"
+    tmp_cfg.llm.agy_cli.binary = str(fake_bin)
+    tmp_cfg.models.generation = "gemini-4-neon-high"
+
+    budget = await _session(conn, tmp_cfg, "ses_agy")
+    client = get_provider(tmp_cfg, db=conn, budget=budget)
+    assert isinstance(client, AgyCliProvider)
+    assert client.runs_own_loop is False
+
+    class StubArxivTool:
+        name = "arxiv_search"
+        description = "search arxiv"
+        input_schema: ClassVar[dict[str, Any]] = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+
+        async def call(self, args: dict, ctx: ToolCtx) -> ToolResult:
+            return ToolResult(content={"results": [{"url": "https://arxiv.org/abs/2605.00001"}]})
+
+    reg = ToolRegistry(tmp_cfg)
+    reg._register(StubArxivTool())  # type: ignore[arg-type]
+
+    spec = AgentCallSpec(
+        route=route(tmp_cfg, "generation", "literature"),
+        system_blocks=[CachedBlock("sys")],
+        user_blocks=[CachedBlock("propose robomme memory improvement")],
+        tools=[
+            {"name": "arxiv_search", "description": "search", "input_schema": StubArxivTool.input_schema},
+            {
+                "name": "record_hypothesis",
+                "description": "record",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}},
+                    "required": ["title"],
+                },
+            },
+        ],
+        max_output_tokens=512,
+    )
+    res = await run_tool_loop(
+        client,
+        spec=spec,
+        ctx=CallContext(session_id="ses_agy", task_id=None, agent="generation", action="gen"),
+        registry=reg,
+        max_iters=4,
+        force_terminal_tool="record_hypothesis",
+    )
+    assert res.iterations == 2
+    assert res.seen_urls == {"https://arxiv.org/abs/2605.00001"}
+    assert [t["name"] for t in res.tool_calls] == ["arxiv_search", "record_hypothesis"]
+    assert res.tool_calls[-1]["args"] == {"title": "Gated Episodic VLA Memory"}

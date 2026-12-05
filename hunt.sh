@@ -237,6 +237,9 @@ if [ -z "${AGENT_CMD+x}" ] && [ "${HUNT_PROVIDER:-codex}" = kimi ] \
   # Prompt mode runs unattended on kimi 0.40+; --auto is rejected there.
   AGENT_CMD='kimi --output-format text -p'
 fi
+if [ -z "${AGENT_CMD+x}" ] && [ "${HUNT_PROVIDER:-codex}" = agy ]; then
+  AGENT_CMD='./agy-worker.sh'
+fi
 AGENT_CMD=${AGENT_CMD:-codex --search -c approval_policy=never -c sandbox_workspace_write.network_access=true exec -s workspace-write}
 FRONT_CMD=${FRONT_CMD:-$AGENT_CMD}
 BACK_CMD=${BACK_CMD:-$AGENT_CMD}
@@ -1680,10 +1683,14 @@ run_external_stage() {
   started=$(date '+%F %T')
   log "Starting external stage [$stage] in a disposable mirror"
   # Wrapper root overrides keep every documented backend in the disposable mirror.
+  agy_out_hint="tmp/round/"
+  [ "$stage" = report ] && agy_out_hint="ideas/"
   if (
     cd "$mirror" \
       && PWD="$mirror" OLDPWD="$mirror" \
         GROK_REPO="$mirror" CLAUDE_REPO="$mirror" AGY_REPO="$mirror" \
+        AGY_OUT_HINT="$agy_out_hint" \
+        AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-gemini-4-neon-high}}" \
         "${argv[@]}" "$final_prompt"
   ) > "$stage_log" 2>&1; then
     rc=0
