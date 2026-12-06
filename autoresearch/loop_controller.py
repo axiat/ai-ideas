@@ -42,6 +42,7 @@ try:
         write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
+        DEFAULT_MAX_ERROR_RETRIES,
         cosci_db_from_config,
         export_from_compact_memory,
         export_from_coscientist,
@@ -72,6 +73,7 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 autoresearch/l
         write_colab_drive_worker,
     )
     from autoresearch.export_experiment_brief import (
+        DEFAULT_MAX_ERROR_RETRIES,
         cosci_db_from_config,
         export_from_compact_memory,
         export_from_coscientist,
@@ -106,6 +108,7 @@ _HARD_INFRA_STDERR_TOKENS = (
     "tamper_detected",
     "storage guard blocked",
     "failed to provision colab session",
+    "failed to probe existing colab session",
     "colab cli binary",
     "colab bundle upload failed",
     "colab bootstrap upload",
@@ -814,6 +817,72 @@ def run_ideate(
     )
 
 
+def _record_colab_session_tracker(
+    tracker: dict[str, list[str]] | list[str],
+    sandbox: Any,
+    *,
+    live_active_sess: str | None,
+    has_active_attr: bool,
+) -> None:
+    """Record healthy active and pending-stop Colab sessions separately in `tracker`."""
+    provisioned = [
+        str(s) for s in (getattr(sandbox, "_provisioned_sessions", ()) or ()) if s
+    ]
+    pending = [
+        str(s) for s in (getattr(sandbox, "_pending_stop_sessions", ()) or ()) if s
+    ]
+    invalidated = {
+        str(s)
+        for s in (getattr(sandbox, "_invalidated_attached_sessions", ()) or ())
+        if s
+    }
+    pending_set = set(pending)
+    live_str = str(live_active_sess) if live_active_sess else ""
+
+    if isinstance(tracker, dict):
+        active_list = tracker.setdefault("active_sessions", [])
+        pending_list = tracker.setdefault("pending_stop_sessions", [])
+
+        def _add_unique(dst: list[str], name: str) -> None:
+            if name and name not in dst:
+                dst.append(name)
+
+        for s in pending:
+            _add_unique(pending_list, s)
+            if s in active_list:
+                active_list.remove(s)
+
+        for s in invalidated:
+            if s in active_list:
+                active_list.remove(s)
+            _add_unique(pending_list, s)
+
+        for s in provisioned:
+            if s in pending_set:
+                continue
+            if has_active_attr:
+                if live_str and s == live_str:
+                    if s in active_list:
+                        active_list.remove(s)
+                    active_list.append(s)
+                else:
+                    if s in active_list:
+                        active_list.remove(s)
+                    _add_unique(pending_list, s)
+            else:
+                _add_unique(active_list, s)
+
+        if live_str and live_str not in pending_set and live_str not in invalidated:
+            if live_str in active_list:
+                active_list.remove(live_str)
+            active_list.append(live_str)
+        return
+
+    for s in (*provisioned, *pending):
+        if s and s not in tracker:
+            tracker.append(s)
+
+
 def evaluate_brief_with_autoresearchclaw(
     brief: dict[str, Any],
     *,
@@ -831,7 +900,7 @@ def evaluate_brief_with_autoresearchclaw(
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
     colab_state_file: pathlib.Path | str | None = None,
-    colab_session_tracker: list[str] | None = None,
+    colab_session_tracker: dict[str, list[str]] | list[str] | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
     colab_account_hint: str = "",
@@ -1061,21 +1130,24 @@ def evaluate_brief_with_autoresearchclaw(
             if iter_verdict.early_stop:
                 break
     finally:
-        acp.close()
-        if sandbox is not None:
-            try:
-                close_fn = getattr(sandbox, "close", None)
-                if callable(close_fn):
-                    close_fn()
-            finally:
-                if colab_session_tracker is not None:
-                    tracked_names = (
-                        *(getattr(sandbox, "_provisioned_sessions", ()) or ()),
-                        *(getattr(sandbox, "_pending_stop_sessions", ()) or ()),
-                    )
-                    for prov_sess in tracked_names:
-                        if prov_sess and prov_sess not in colab_session_tracker:
-                            colab_session_tracker.append(str(prov_sess))
+        try:
+            acp.close()
+        finally:
+            if sandbox is not None:
+                live_active_sess = getattr(sandbox, "_active_session", None)
+                has_active_attr = hasattr(sandbox, "_active_session")
+                try:
+                    close_fn = getattr(sandbox, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                finally:
+                    if colab_session_tracker is not None:
+                        _record_colab_session_tracker(
+                            colab_session_tracker,
+                            sandbox,
+                            live_active_sess=live_active_sess,
+                            has_active_attr=has_active_attr,
+                        )
 
     title_str = str(brief.get("title", f"Untitled {plugin.name} Hypothesis"))
     eff_theme = str(brief.get("theme") or plugin.default_theme)
@@ -1425,7 +1497,10 @@ def run_cycle(
 
         round_shared_colab_session: str | None = None
         round_shared_state_file: pathlib.Path | None = None
-        round_provisioned_sessions: list[str] = []
+        round_session_tracker: dict[str, list[str]] = {
+            "active_sessions": [],
+            "pending_stop_sessions": [],
+        }
         eff_colab_session = colab_session
         eff_colab_keep = colab_keep_alive
         if (
@@ -1436,7 +1511,9 @@ def run_cycle(
             and colab_keep_alive is None
         ):
             round_shared_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
-            round_shared_state_file = work_dir / f"_round_{round_idx}_colab_sessions.json"
+            round_shared_state_file = (
+                work_dir / f"_round_{cycle_id}_{round_idx}_colab_sessions.json"
+            )
             eff_colab_session = round_shared_colab_session
             eff_colab_keep = True
 
@@ -1472,14 +1549,21 @@ def run_cycle(
                 }
                 if round_shared_colab_session is not None:
                     eval_kwargs["colab_state_file"] = round_shared_state_file
-                    eval_kwargs["colab_session_tracker"] = round_provisioned_sessions
+                    eval_kwargs["colab_session_tracker"] = round_session_tracker
                 if pass_eval_output_dir:
                     eval_kwargs["output_dir"] = (
                         work_dir / f"round_{round_idx}_eval_{eval_idx}"
                     )
                 res = eval_fn(brief, **eval_kwargs)
-                if round_shared_colab_session is not None and round_provisioned_sessions:
-                    eff_colab_session = round_provisioned_sessions[-1]
+                if round_shared_colab_session is not None:
+                    active_tracked = round_session_tracker.get("active_sessions") or []
+                    pending_tracked = set(
+                        round_session_tracker.get("pending_stop_sessions") or ()
+                    )
+                    if active_tracked:
+                        eff_colab_session = active_tracked[-1]
+                    elif eff_colab_session in pending_tracked:
+                        eff_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
                 eval_results.append(res)
                 dec = str(res.get("decision") or "PIVOT").upper()
                 counts[dec] = counts.get(dec, 0) + 1
@@ -1509,7 +1593,11 @@ def run_cycle(
                 )
                 failed_stops: list[str] = []
                 for sess_to_stop in dict.fromkeys(
-                    [round_shared_colab_session, *round_provisioned_sessions]
+                    [
+                        round_shared_colab_session,
+                        *(round_session_tracker.get("active_sessions") or ()),
+                        *(round_session_tracker.get("pending_stop_sessions") or ()),
+                    ]
                 ):
                     if not ColabCliSandbox.stop_named_session(
                         cleanup_cfg.experiment.colab_cli, sess_to_stop
@@ -1735,19 +1823,30 @@ def main(argv: list[str] | None = None) -> int:
                     backend=args.backend,
                 )
             if not cands and args.source in ("auto", "awr"):
-                cands = list_untested_awr_candidates(
-                    limit=1,
-                    harness=plugin,
-                    backend=args.backend,
-                )
-                if not cands:
+                if args.query is not None:
                     cands = export_from_compact_memory(
-                        args.query or plugin.default_query,
+                        args.query,
                         limit=1,
                         harness=plugin,
                         backend=args.backend,
-                        enforce_domain_keywords=(args.query is None),
+                        enforce_domain_keywords=False,
                     )
+                else:
+                    cands = list_untested_awr_candidates(
+                        limit=1,
+                        harness=plugin,
+                        backend=args.backend,
+                    )
+                    if not cands:
+                        cands = export_from_compact_memory(
+                            plugin.default_query,
+                            limit=1,
+                            only_untested=True,
+                            max_error_retries=DEFAULT_MAX_ERROR_RETRIES,
+                            harness=plugin,
+                            backend=args.backend,
+                            enforce_domain_keywords=True,
+                        )
             if not cands:
                 raise SystemExit(f"No candidate briefs found for source={args.source!r}.")
             brief = cands[0]

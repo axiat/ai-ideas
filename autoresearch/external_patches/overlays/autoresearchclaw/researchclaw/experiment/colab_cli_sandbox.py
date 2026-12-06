@@ -48,6 +48,7 @@ _FORBIDDEN_SESSION_NAMES = frozenset({".", "..", "?", "colab"})
 _UNSET_STATE: object = object()
 _UPLOAD_CHUNK_BYTES = 12 * 1024 * 1024  # 12 MiB raw (~16 MiB base64 JSON per HTTP PUT)
 _UPLOAD_RETRY_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.0)
+_ATTACH_PROBE_RETRY_BACKOFF_SEC: tuple[float, ...] = (0.5,)
 _CAPACITY_ERR_TOKENS = (
     "allocation refused",
     "toomanyassignments",
@@ -1019,6 +1020,55 @@ class ColabCliSandbox:
         except Exception:  # noqa: BLE001
             return None
 
+    def _fresh_session_name(self) -> str:
+        """Generate a unique `rc-<hex>` session name not colliding with pending/invalidated names."""
+        while True:
+            cand = f"rc-{uuid.uuid4().hex[:8]}"
+            if (
+                cand not in self._pending_stop_sessions
+                and cand not in self._invalidated_attached_sessions
+            ):
+                return cand
+
+    def _probe_existing_sessions_stdout(
+        self, *, state_file_override: object = _UNSET_STATE
+    ) -> str:
+        """Probe `colab sessions` with brief retry; fail closed on persistent error/timeout."""
+        last_err = "unknown error"
+        max_attempts = 1 + len(_ATTACH_PROBE_RETRY_BACKOFF_SEC)
+        for attempt in range(max_attempts):
+            try:
+                cp = self._run_colab(
+                    ["sessions"],
+                    timeout_sec=30.0,
+                    state_file_override=state_file_override,
+                )
+            except subprocess.TimeoutExpired as exc:
+                last_err = f"timed out after 30s ({exc})"
+            except OSError as exc:
+                last_err = f"OS error ({exc})"
+            else:
+                if cp.returncode == 0:
+                    clean_out, _ = _clean_colab_stdout(cp.stdout)
+                    return clean_out
+                diag = (cp.stderr or cp.stdout or "").strip()[-300:]
+                last_err = f"rc={cp.returncode}: {diag}" if diag else f"rc={cp.returncode}"
+            if attempt < len(_ATTACH_PROBE_RETRY_BACKOFF_SEC):
+                delay = _ATTACH_PROBE_RETRY_BACKOFF_SEC[attempt]
+                logger.warning(
+                    "Colab attach probe `colab sessions` failed for %s (%s); retrying in %.1fs...",
+                    self.config.session_name,
+                    last_err,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(
+            f"Failed to probe existing Colab session {self.config.session_name!r} "
+            f"via `colab sessions` ({last_err}); refusing to run `colab new -s "
+            f"{self.config.session_name}` while session state is unknown."
+        )
+
     def _list_orphan_endpoints(self) -> set[str] | None:
         entries = self._list_session_entries()
         if entries is None:
@@ -1028,27 +1078,74 @@ class ColabCliSandbox:
     def _reconcile_timed_out_allocation(
         self,
         sess_name: str,
-        pre_orphans: set[str] | None,
+        pre_entries: list[tuple[str, str, str]] | None,
         *,
         requested_hw: str = "",
     ) -> bool:
-        """Reconcile a timed-out `colab new` safely without killing unrelated `[?]` VMs.
+        """Reconcile a timed-out `colab new` safely without killing pre-existing or `[?]` VMs.
 
-        Only stops `sess_name` when it is provably recorded in this sandbox's own session
-        store. Newly observed `[?]` endpoints are never auto-stopped because under isolated
-        ephemeral state files (or concurrent browser/CLI sessions) ownership cannot be
-        proven; instead, an actionable manual-cleanup warning is logged.
+        Only stops `sess_name` when it maps to an endpoint genuinely newly created after
+        `pre_entries` in this sandbox's own session store. Pre-existing endpoints and newly
+        observed `[?]` endpoints are never auto-stopped. When post-timeout inspection fails
+        (`post_entries is None`), conservatively queues `sess_name` for stop (unless it was
+        already present in `pre_entries`) and returns False so callers rotate `sess_name`.
 
-        Returns False iff `sess_name` remained unstopped in our store (so callers must
-        rotate `sess_name` before retrying to avoid overwriting its stop handle).
+        Returns False iff `sess_name` is not safe to reuse (so callers must rotate `sess_name`
+        before retrying to avoid overwriting an existing or unstopped stop handle).
         """
+        pre_has_sess = bool(
+            pre_entries is not None
+            and any(name == sess_name for name, _ep, _hw in pre_entries)
+        )
         post_entries = self._list_session_entries()
         if post_entries is None:
-            return True
-
-        if any(name == sess_name for name, _ep, _hw in post_entries):
+            if pre_has_sess:
+                logger.warning(
+                    "Timed-out `colab new -s %s` and post-check `colab sessions` failed; "
+                    "%s was pre-existing so not auto-stopping it, rotating session name.",
+                    sess_name,
+                    sess_name,
+                )
+                return False
             logger.warning(
-                "Timed-out `colab new` left provably owned session %s in store; stopping it...",
+                "Timed-out `colab new -s %s` and post-check `colab sessions` failed; "
+                "conservatively queuing %s for stop and rotating session name.",
+                sess_name,
+                sess_name,
+            )
+            self._record_pending_stop(sess_name)
+            return False
+
+        matching_post = [
+            (name, ep, hw) for name, ep, hw in post_entries if name == sess_name
+        ]
+        if matching_post:
+            if pre_entries is not None:
+                pre_pairs = {(name, ep) for name, ep, _hw in pre_entries}
+                pre_eps = {ep for _name, ep, _hw in pre_entries}
+                newly_created = [
+                    (name, ep, hw)
+                    for name, ep, hw in matching_post
+                    if (name, ep) not in pre_pairs and ep not in pre_eps
+                ]
+                if not newly_created:
+                    logger.warning(
+                        "Timed-out `colab new -s %s` found only pre-existing endpoint(s) %s; "
+                        "refusing to stop pre-existing session and rotating session name.",
+                        sess_name,
+                        [ep for _n, ep, _h in matching_post],
+                    )
+                    return False
+            elif sess_name == self.config.session_name and not self._ephemeral_state_file:
+                logger.warning(
+                    "Timed-out `colab new -s %s` with unavailable pre-snapshot; "
+                    "refusing to stop potentially pre-existing named session and rotating session name.",
+                    sess_name,
+                )
+                return False
+
+            logger.warning(
+                "Timed-out `colab new` left provably newly created session %s in store; stopping it...",
                 sess_name,
             )
             if not self._stop_session_checked(sess_name, timeout_sec=30.0):
@@ -1056,13 +1153,14 @@ class ColabCliSandbox:
                 return False
             return True
 
-        if pre_orphans is None:
+        if pre_entries is None:
             return True
 
+        pre_all_eps = {ep for _name, ep, _hw in pre_entries}
         new_orphans = [
             (ep, hw)
             for name, ep, hw in post_entries
-            if name == "?" and ep not in pre_orphans
+            if name == "?" and ep not in pre_all_eps
         ]
         if not new_orphans:
             return True
@@ -1137,19 +1235,18 @@ class ColabCliSandbox:
                 )
                 self._invalidate_dead_session()
 
-        # Attach to an existing user-managed or round-shared session if present
+        # Attach to an existing user-managed or round-shared session if present.
+        # Fail closed if `colab sessions` cannot confirm whether `session_name` exists.
         if (
             self.config.session_name
             and self.config.session_name not in self._invalidated_attached_sessions
+            and self.config.session_name not in self._pending_stop_sessions
         ):
             validate_colab_session_name(self.config.session_name)
             explicit_state = (getattr(self.config, "state_file", "") or "").strip()
             if explicit_state:
-                cp_list = self._run_colab(["sessions"], timeout_sec=30)
-                clean_list, _ = _clean_colab_stdout(cp_list.stdout)
-                if cp_list.returncode == 0 and _session_line_matches(
-                    clean_list, self.config.session_name
-                ):
+                clean_list = self._probe_existing_sessions_stdout()
+                if _session_line_matches(clean_list, self.config.session_name):
                     self._active_session = self.config.session_name
                     self._owns_session = False
                     self._allocated_hardware = "attached"
@@ -1164,13 +1261,10 @@ class ColabCliSandbox:
                         )
                         self._invalidate_dead_session()
             else:
-                cp_def = self._run_colab(
-                    ["sessions"], timeout_sec=30, state_file_override=None
+                clean_def = self._probe_existing_sessions_stdout(
+                    state_file_override=None
                 )
-                clean_def, _ = _clean_colab_stdout(cp_def.stdout)
-                if cp_def.returncode == 0 and _session_line_matches(
-                    clean_def, self.config.session_name
-                ):
+                if _session_line_matches(clean_def, self.config.session_name):
                     if (
                         not self._pending_stop_sessions
                         and self._state_file is not None
@@ -1205,11 +1299,15 @@ class ColabCliSandbox:
         )
         if attached_invalidated and not self.config.keep_alive:
             self._ensure_ephemeral_state_file()
-        sess_name = (
-            f"rc-{uuid.uuid4().hex[:8]}"
+        candidate_sess = (
+            ""
             if attached_invalidated
-            else (self.config.session_name or f"rc-{uuid.uuid4().hex[:8]}")
+            else (self.config.session_name or "")
         )
+        if not candidate_sess or candidate_sess in self._pending_stop_sessions:
+            sess_name = self._fresh_session_name()
+        else:
+            sess_name = candidate_sess
         validate_colab_session_name(sess_name)
         candidates = self._hardware_candidates()
         errors: list[str] = []
@@ -1226,6 +1324,17 @@ class ColabCliSandbox:
             )
             last_detail = ""
             for shape_idx, use_high_mem in enumerate(shape_attempts):
+                pre_entries = self._list_session_entries()
+                if pre_entries is not None and any(
+                    name == sess_name for name, _ep, _hw in pre_entries
+                ):
+                    logger.warning(
+                        "Colab session %s already exists in store before `colab new`; "
+                        "rotating to a fresh session name to avoid overwriting it.",
+                        sess_name,
+                    )
+                    sess_name = self._fresh_session_name()
+
                 new_args = ["new", "-s", sess_name]
                 if hw_kind == "gpu" and hw_val:
                     new_args.extend(["--gpu", hw_val])
@@ -1234,17 +1343,16 @@ class ColabCliSandbox:
                 if use_high_mem:
                     new_args.append("--high-mem")
 
-                pre_orphans = self._list_orphan_endpoints()
                 try:
                     cp_new = self._run_colab(new_args, timeout_sec=180)
                 except subprocess.TimeoutExpired:
                     reusable = self._reconcile_timed_out_allocation(
                         sess_name,
-                        pre_orphans,
+                        pre_entries,
                         requested_hw=hw_val or "CPU",
                     )
                     if not reusable:
-                        sess_name = f"rc-{uuid.uuid4().hex[:8]}"
+                        sess_name = self._fresh_session_name()
                     last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
                     shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                     errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
@@ -1272,11 +1380,11 @@ class ColabCliSandbox:
                 if "timed out" in lower_attempt or "timeout" in lower_attempt:
                     reusable = self._reconcile_timed_out_allocation(
                         sess_name,
-                        pre_orphans,
+                        pre_entries,
                         requested_hw=hw_val or "CPU",
                     )
                     if not reusable:
-                        sess_name = f"rc-{uuid.uuid4().hex[:8]}"
+                        sess_name = self._fresh_session_name()
                 shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                 errors.append(
                     f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail[-300:]}"

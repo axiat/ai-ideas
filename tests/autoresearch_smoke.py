@@ -2476,7 +2476,7 @@ def get_harness(): return MiniLm()
                 ),
                 mock.patch("sys.stderr", new=err_buf),
             ):
-                run_cycle(
+                cyc_fs = run_cycle(
                     harness=synth_plugin,
                     backend="colab_cli",
                     rounds=1,
@@ -2490,7 +2490,7 @@ def get_harness(): return MiniLm()
                     ideate_fn=lambda *_a, **_kw: [],
                     eval_fn=evaluate_brief_with_autoresearchclaw,
                 )
-            preserved_sf = cyc_fs_dir / "_round_1_colab_sessions.json"
+            preserved_sf = cyc_fs_dir / f"_round_{cyc_fs['cycle_id']}_1_colab_sessions.json"
             self.assertTrue(preserved_sf.is_file(), "Round state file must be preserved when colab stop fails")
             self.assertIn("failed to stop round-shared Colab session", err_buf.getvalue())
 
@@ -2579,6 +2579,455 @@ def get_harness(): return MiniLm()
                 )
             self.assertTrue(existing_ov.is_file())
             self.assertFalse((fake_patch_root / ".overlays_staging").exists())
+
+    def test_colab_session_tracker_separation_cycle_state_isolation_cli_retry_cap_and_close_resilience(
+        self,
+    ) -> None:
+        import io
+        from unittest import mock
+
+        from autoresearch import export_experiment_brief as eeb_mod
+        from autoresearch import loop_controller as lc_mod
+        from autoresearch.loop_controller import evaluate_brief_with_autoresearchclaw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # Build a tiny synth plugin + fake agy binary
+            pdir = root / "dom2"
+            pdir.mkdir()
+            (pdir / "cand.py").write_text("VAL = 1.0\n", encoding="utf-8")
+            (pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{root.as_posix()}"\n', encoding="utf-8"
+            )
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: dom2\n  mode: full-auto\n"
+                "research:\n  topic: dom2\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    colab_binary: colab\n    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            (pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class Dom2(HarnessPlugin):\n"
+                "    name = 'dom2'\n"
+                "    default_theme = 'Systems'\n"
+                "    default_goal = 'Dom2 test'\n"
+                "    default_query = 'systems memory'\n"
+                "    awr_theme_keywords = ('Systems',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'score'\n"
+                "    metric_direction = 'maximize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='colab_cli'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='colab_cli'): return 'dom2'\n"
+                "    def target_repo_label(self, backend='colab_cli'): return 'dom2'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return 'dom2'\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw):\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        (d / 'main.py').write_text(\"print('score: 0.99')\\n\", encoding='utf-8')\n"
+                "        return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a > b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['score'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['score'])\n"
+                "def get_harness(): return Dom2()\n",
+                encoding="utf-8",
+            )
+            dom2_plugin = load_harness(str(pdir))
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '```python\\nVAL = 2.0\\n```'}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "co_scientist.db"
+            cc = sqlite3.connect(str(cosci_db))
+            cc.executescript(schema_sql)
+            with cc:
+                cc.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_d2', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'Dom2 test', '{}', '{}', 1000, 1.0)"
+                )
+                for idx in range(1, 5):
+                    cc.execute(
+                        "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                        "VALUES (?, 's_d2', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', ?, 'Summary', 'Body', '', ?, 2, 'in_tournament')",
+                        (f"h_d2_{idx}", f"Dom2 Hyp {idx}", 1400.0 - idx),
+                    )
+            cc.close()
+            mem_db = root / "dom2_mem.sqlite3"
+            open_db(mem_db).close()
+
+            # 1. Serious #2a: `run_cycle` keeps active reusable provisioned sessions strictly separate
+            # from pending-stop sessions: eval 2 MUST receive the healthy active session (NEVER the
+            # pending-stop session), while `finally:` stops BOTH active and pending-stop sessions!
+            seen_sessions_passed: list[str] = []
+            stopped_in_finally: list[str] = []
+            eval_call_num = {"n": 0}
+
+            class _StubRes2:
+                def __init__(self) -> None:
+                    self.returncode = 0
+                    self.stdout = "score: 0.99\n"
+                    self.stderr = ""
+                    self.elapsed_sec = 0.1
+                    self.timed_out = False
+                    self.metrics = {"score": 0.99}
+
+            class _StubMixSb:
+                def __init__(self, exp_cfg: Any, _wd: Any) -> None:
+                    eval_call_num["n"] += 1
+                    seen_sessions_passed.append(str(exp_cfg.colab_cli.session_name))
+                    if eval_call_num["n"] == 1:
+                        self._active_session = "rc-healthy-a100"
+                        self._provisioned_sessions = ["rc-healthy-a100"]
+                        self._pending_stop_sessions = ["rc-timedout-h100"]
+                    else:
+                        self._active_session = str(exp_cfg.colab_cli.session_name)
+                        self._provisioned_sessions = []
+                        self._pending_stop_sessions = []
+
+                def run_project(self, *_a: Any, **_kw: Any) -> Any:
+                    return _StubRes2()
+
+                def close(self) -> None:
+                    # Simulate ColabCliSandbox.close() clearing _active_session
+                    self._active_session = None
+
+            shared_out_dir = root / "shared_cycle_out"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch(
+                    "researchclaw.experiment.factory.create_sandbox",
+                    side_effect=_StubMixSb,
+                ),
+                mock.patch(
+                    "researchclaw.experiment.colab_cli_sandbox.ColabCliSandbox.stop_named_session",
+                    side_effect=lambda _cfg, s: (stopped_in_finally.append(s) or False),
+                ),
+            ):
+                cyc1 = run_cycle(
+                    harness=dom2_plugin,
+                    backend="colab_cli",
+                    rounds=1,
+                    evals_per_round=2,
+                    max_iterations=1,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=mem_db,
+                    cosci_db=cosci_db,
+                    cycle_output_dir=shared_out_dir,
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=evaluate_brief_with_autoresearchclaw,
+                )
+
+            self.assertEqual(len(seen_sessions_passed), 2)
+            self.assertEqual(
+                seen_sessions_passed[1],
+                "rc-healthy-a100",
+                f"eval 2 must reuse healthy active session, not pending-stop: {seen_sessions_passed}",
+            )
+            self.assertIn("rc-healthy-a100", stopped_in_finally)
+            self.assertIn("rc-timedout-h100", stopped_in_finally)
+
+            # 2. Serious #2b: Preserved round state file includes `cycle_id`, so a second cycle
+            # reusing the SAME `--output-dir` NEVER deletes cycle 1's preserved state file!
+            cyc1_sf = shared_out_dir / f"_round_{cyc1['cycle_id']}_1_colab_sessions.json"
+            cyc1_sf.write_text('{"rc-timedout-h100": "ep-preserved"}\n', encoding="utf-8")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch(
+                    "researchclaw.experiment.factory.create_sandbox",
+                    side_effect=_StubMixSb,
+                ),
+                mock.patch(
+                    "researchclaw.experiment.colab_cli_sandbox.ColabCliSandbox.stop_named_session",
+                    return_value=True,
+                ),
+            ):
+                cyc2 = run_cycle(
+                    harness=dom2_plugin,
+                    backend="colab_cli",
+                    rounds=1,
+                    evals_per_round=2,
+                    max_iterations=1,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=mem_db,
+                    cosci_db=cosci_db,
+                    cycle_output_dir=shared_out_dir,
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=evaluate_brief_with_autoresearchclaw,
+                )
+            self.assertNotEqual(cyc1["cycle_id"], cyc2["cycle_id"])
+            self.assertTrue(
+                cyc1_sf.is_file(),
+                "Cycle 2 reusing --output-dir MUST NOT delete cycle 1's preserved state file",
+            )
+            cyc2_sf = shared_out_dir / f"_round_{cyc2['cycle_id']}_1_colab_sessions.json"
+            self.assertFalse(cyc2_sf.exists())
+
+            # 3. Minor #7c: `sandbox.close()` and tracker recording STILL execute even if `acp.close()` raises!
+            sb_closed_flag = {"closed": False, "ran": False}
+            tracker_dict: dict[str, list[str]] = {
+                "active_sessions": [],
+                "pending_stop_sessions": [],
+            }
+
+            class _RaisingCloseSb:
+                def __init__(self) -> None:
+                    self._active_session = "rc-survives-acp-err"
+                    self._provisioned_sessions = ["rc-survives-acp-err"]
+                    self._pending_stop_sessions = ["rc-dead-err"]
+
+                def run_project(self, *_a: Any, **_kw: Any) -> Any:
+                    sb_closed_flag["ran"] = True
+                    return _StubRes2()
+
+                def close(self) -> None:
+                    sb_closed_flag["closed"] = True
+                    self._active_session = None
+
+            from researchclaw.llm.acp_client import ACPClient as _RealACPClient
+
+            _orig_acp_close = _RealACPClient.close
+
+            def _boom_after_run(self_acp: Any) -> None:
+                if sb_closed_flag["ran"]:
+                    _orig_acp_close(self_acp)
+                    raise RuntimeError("boom in acp.close")
+                _orig_acp_close(self_acp)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch(
+                    "researchclaw.experiment.factory.create_sandbox",
+                    return_value=_RaisingCloseSb(),
+                ),
+                mock.patch.object(
+                    _RealACPClient,
+                    "close",
+                    autospec=True,
+                    side_effect=_boom_after_run,
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom in acp.close"):
+                    evaluate_brief_with_autoresearchclaw(
+                        {"item_id": "cosci:h_d2_1", "title": "Close Guard", "statement": "S", "mechanism": "M"},
+                        harness=dom2_plugin,
+                        backend="colab_cli",
+                        max_iterations=1,
+                        allow_synthetic_dataset=True,
+                        colab_session_tracker=tracker_dict,
+                        db_path=mem_db,
+                        cosci_db=cosci_db,
+                        output_dir=root / "close_guard_out",
+                    )
+            self.assertTrue(sb_closed_flag["ran"])
+            self.assertTrue(sb_closed_flag["closed"])
+            self.assertEqual(tracker_dict["active_sessions"], ["rc-survives-acp-err"])
+            self.assertEqual(tracker_dict["pending_stop_sessions"], ["rc-dead-err"])
+
+            # 4. Serious #5: CLI `export_experiment_brief` & `loop_controller evaluate` MUST NOT bypass
+            # `only_untested` / `DEFAULT_MAX_ERROR_RETRIES = 3` via unfiltered `export_from_compact_memory()`,
+            # while explicit `--query` still returns matching entries.
+            awr_cap_db = root / "cli_cap.sqlite3"
+            ledger_cli = root / "cli_ledger.tsv"
+            ledger_cli.write_text(
+                "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory\n"
+                "2026-12-01\thunt\tVLA - Architecture\tTested VLA episodic slot\taccept-w-rev\tR\tlow\tcat\n"
+                "2026-12-02\thunt\tVLA - Architecture\tCapped ERROR VLA episodic slot\taccept-w-rev\tR\tlow\tcat\n",
+                encoding="utf-8",
+            )
+            awr_cli_dir = root / "awr_cli"
+            awr_cli_dir.mkdir()
+            (awr_cli_dir / "r000002.md").write_text(
+                "Status: ready\nOriginal Idea: Tested VLA episodic slot\n\n## Revised Idea\nVLA episodic memory\n",
+                encoding="utf-8",
+            )
+            (awr_cli_dir / "r000003.md").write_text(
+                "Status: ready\nOriginal Idea: Capped ERROR VLA episodic slot\n\n## Revised Idea\nVLA episodic memory\n",
+                encoding="utf-8",
+            )
+            build_compact_index(db_path=awr_cap_db, ledger_path=ledger_cli, awr_dir=awr_cli_dir)
+            record_empirical_outcome(
+                run_id="r-cli-tested",
+                item_id="ledger:r000002",
+                domain="robomme",
+                backend="ssh3",
+                hypothesis_title="Tested VLA episodic slot",
+                source_framework="ai-ideas-awr",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="low score",
+                db_path=awr_cap_db,
+            )
+            for idx in range(1, 4):
+                record_empirical_outcome(
+                    run_id=f"r-cli-err-{idx}",
+                    item_id="ledger:r000003",
+                    domain="robomme",
+                    backend="ssh3",
+                    hypothesis_title="Capped ERROR VLA episodic slot",
+                    source_framework="ai-ideas-awr",
+                    target_repo="ssh3:/r",
+                    eval_mode="feature-proxy",
+                    stage15_decision="ERROR",
+                    failure_diagnosis="SSH timed out",
+                    db_path=awr_cap_db,
+                )
+
+            self.assertEqual(
+                export_from_compact_memory(
+                    "VLA episodic memory",
+                    db_path=awr_cap_db,
+                    only_untested=True,
+                    max_error_retries=3,
+                    harness="robomme",
+                ),
+                [],
+            )
+
+            # Test both CLI entry points with patched compact DB (no `--query` -> empty / SystemExit; explicit `--query` -> returns hits)
+            def _list_awr_patched(**kw: Any) -> list[dict[str, Any]]:
+                kw.setdefault("db_path", awr_cap_db)
+                return list_untested_awr_candidates(**kw)
+
+            def _export_cm_patched(query: str | None = None, **kw: Any) -> list[dict[str, Any]]:
+                kw.setdefault("db_path", awr_cap_db)
+                return export_from_compact_memory(query, **kw)
+
+            buf_noq = io.StringIO()
+            with (
+                mock.patch.object(eeb_mod, "list_untested_awr_candidates", side_effect=_list_awr_patched),
+                mock.patch.object(eeb_mod, "export_from_compact_memory", side_effect=_export_cm_patched),
+                mock.patch("sys.stdout", new=buf_noq),
+            ):
+                rc_eeb = eeb_mod.main(["--source", "awr", "--harness", "robomme"])
+            self.assertEqual(rc_eeb, 0)
+            self.assertEqual(json.loads(buf_noq.getvalue()), [])
+
+            buf_withq = io.StringIO()
+            with (
+                mock.patch.object(eeb_mod, "list_untested_awr_candidates", side_effect=_list_awr_patched),
+                mock.patch.object(eeb_mod, "export_from_compact_memory", side_effect=_export_cm_patched),
+                mock.patch("sys.stdout", new=buf_withq),
+            ):
+                rc_eeb_q = eeb_mod.main(
+                    ["--source", "awr", "--harness", "robomme", "--query", "VLA episodic memory"]
+                )
+            self.assertEqual(rc_eeb_q, 0)
+            self.assertGreaterEqual(len(json.loads(buf_withq.getvalue())), 1)
+
+            with (
+                mock.patch.object(lc_mod, "list_untested_awr_candidates", side_effect=_list_awr_patched),
+                mock.patch.object(lc_mod, "export_from_compact_memory", side_effect=_export_cm_patched),
+            ):
+                with self.assertRaises(SystemExit) as cm_eval:
+                    lc_mod.main(["evaluate", "--source", "awr", "--harness", "robomme"])
+            self.assertIn("No candidate briefs found", str(cm_eval.exception))
+
+            # 5. Minor #7b: `apply_external_patches` handles relative `patch_root` via `.resolve()`
+            rel_work = root / "rel_apply_test"
+            fake_repo = rel_work / "external" / "mini"
+            fake_repo.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(fake_repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@t.com"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "T"], check=True)
+            (fake_repo / "a.txt").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(fake_repo), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(fake_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            (fake_repo / "a.txt").write_text("hello patched\n", encoding="utf-8")
+            patch_txt = subprocess.run(
+                ["git", "-C", str(fake_repo), "diff", "--binary", base_sha, "--"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            import hashlib
+
+            patched_sha = hashlib.sha256((fake_repo / "a.txt").read_bytes()).hexdigest()
+            subprocess.run(["git", "-C", str(fake_repo), "checkout", "--", "a.txt"], check=True)
+
+            rel_patch_dir = rel_work / "rel_patches"
+            rel_patch_dir.mkdir(parents=True)
+            (rel_patch_dir / "mini.patch").write_text(patch_txt, encoding="utf-8")
+            (rel_patch_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "autoresearch-external-v1",
+                        "repos": {
+                            "mini": {
+                                "rel_path": "external/mini",
+                                "upstream_url": "https://example.invalid/mini.git",
+                                "base_commit": base_sha,
+                                "patch_file": "mini.patch",
+                                "patch_sha256": hashlib.sha256(patch_txt.encode("utf-8")).hexdigest(),
+                                "overlay_dir": "overlays/mini",
+                                "patched_files": {"a.txt": patched_sha},
+                                "overlay_files": {},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(rel_work)
+                res_rel = apply_external_patches(
+                    target_root=pathlib.Path("."),
+                    patch_root=pathlib.Path("rel_patches"),
+                )
+            finally:
+                os.chdir(old_cwd)
+            self.assertTrue(res_rel["ok"])
+            self.assertEqual(res_rel["repos"]["mini"]["patch_action"], "applied")
+            self.assertEqual((fake_repo / "a.txt").read_text(encoding="utf-8"), "hello patched\n")
 
 
 if __name__ == "__main__":

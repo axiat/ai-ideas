@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..b6c21c1 100644
+index eec6ad7..d90ae46 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -231,157 +231,228 @@ index eec6ad7..b6c21c1 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -57,37 +69,109 @@ while True:
-     for task_dir in sorted(PENDING.iterdir()):
-         if not task_dir.is_dir():
-             continue
-+        if not (task_dir / "_READY").is_file():
-+            continue
-+
-+        # Verify task spec and entry point have finished Drive sync before claiming
-+        spec_peek_file = task_dir / "_rc_task_spec.json"
-+        if not spec_peek_file.is_file():
-+            continue
-+        try:
-+            spec_peek = json.loads(spec_peek_file.read_text(encoding="utf-8"))
-+        except Exception:
-+            continue
-+        ep_peek = str(spec_peek.get("entry_point") or "main.py")
-+        if not (task_dir / ep_peek).is_file():
-+            continue
-+        if spec_peek.get("has_setup_script") and not (task_dir / "setup.sh").is_file():
-+            continue
+@@ -54,83 +66,315 @@ print(f"Worker ready. Watching {PENDING}")
+ print("Press Ctrl+C or stop the cell to quit.\\n")
  
-         task_id = task_dir.name
-         run_dir = RUNNING / task_id
-         done_dir = DONE / task_id
-+        if run_dir.exists():
-+            import shutil as _sh
-+            _sh.rmtree(run_dir, ignore_errors=True)
- 
-         # Move to running
-         task_dir.rename(run_dir)
-         print(f"[{task_id}] Running...")
- 
+ while True:
+-    for task_dir in sorted(PENDING.iterdir()):
+-        if not task_dir.is_dir():
+-            continue
+-
+-        task_id = task_dir.name
+-        run_dir = RUNNING / task_id
+-        done_dir = DONE / task_id
+-
+-        # Move to running
+-        task_dir.rename(run_dir)
+-        print(f"[{task_id}] Running...")
+-
 -        # Run setup.sh if present
-+        spec = {}
-+        spec_file = run_dir / "_rc_task_spec.json"
-+        if spec_file.is_file():
-+            try:
-+                spec = json.loads(spec_file.read_text(encoding="utf-8"))
-+            except Exception:
-+                spec = {}
-+
-+        child_env = os.environ.copy()
-+        for k, v in (spec.get("env_vars") or {}).items():
-+            child_env[str(k)] = str(v)
-+
-+        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
-+        setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
-+        setup_failed = False
-+
-+        # Run setup.sh inside try/except so slow Drive FUSE untars never crash the worker loop
-         setup_sh = run_dir / "setup.sh"
-         if setup_sh.exists():
+-        setup_sh = run_dir / "setup.sh"
+-        if setup_sh.exists():
 -            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
 -                           capture_output=True, timeout=300)
-+            try:
-+                cp_setup = subprocess.run(
-+                    ["bash", str(setup_sh)],
-+                    cwd=str(run_dir),
-+                    env=child_env,
-+                    capture_output=True,
-+                    text=True,
-+                    timeout=setup_timeout,
-+                )
-+                if cp_setup.returncode != 0:
-+                    setup_failed = True
-+                    result = {
-+                        "returncode": cp_setup.returncode,
-+                        "stdout": cp_setup.stdout,
-+                        "stderr": f"setup.sh failed (exit {cp_setup.returncode}):\\n{cp_setup.stderr}",
-+                    }
-+            except subprocess.TimeoutExpired as e:
-+                setup_failed = True
-+                out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-+                err_txt = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-+                result = {
-+                    "returncode": -1,
-+                    "stdout": out_txt,
-+                    "stderr": f"setup.sh timed out after {setup_timeout}s\\n{err_txt}".strip(),
-+                    "timed_out": True,
-+                }
-+            except Exception:
-+                setup_failed = True
-+                result = {
-+                    "returncode": -1,
-+                    "stdout": "",
-+                    "stderr": f"setup.sh error:\\n{traceback.format_exc()}",
-+                }
- 
-         # Find entry point
+-
+-        # Find entry point
 -        entry = run_dir / "main.py"
-+        ep_rel = str(spec.get("entry_point") or "main.py")
-+        entry = run_dir / ep_rel
-         if not entry.exists():
-             # Try first .py file
+-        if not entry.exists():
+-            # Try first .py file
 -            py_files = sorted(run_dir.glob("*.py"))
-+            py_files = [
-+                p for p in sorted(run_dir.glob("*.py"))
-+                if p.name != "experiment_harness.py"
-+            ]
-             entry = py_files[0] if py_files else None
- 
+-            entry = py_files[0] if py_files else None
+-
 -        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
-+        extra_args = [str(a) for a in (spec.get("args") or [])]
-+        exec_timeout = int(spec.get("timeout_sec") or 1800)
++    try:
++        pending_dirs = sorted(PENDING.iterdir())
++    except OSError as _fuse_err:
++        print(f"[worker] Transient Drive FUSE error listing {PENDING}: {_fuse_err}")
++        time.sleep(5)
++        continue
++
++    for task_dir in pending_dirs:
++        try:
++            if not task_dir.is_dir():
++                continue
++            if not (task_dir / "_READY").is_file():
++                continue
  
 -        if entry:
-+        if not setup_failed and entry:
++            # Verify task spec, entry point, setup.sh, and full file manifest have finished Drive sync before claiming
++            spec_peek_file = task_dir / "_rc_task_spec.json"
++            if not spec_peek_file.is_file():
++                continue
              try:
-                 cp = subprocess.run(
+-                cp = subprocess.run(
 -                    ["python3", "-u", str(entry)],
-+                    ["python3", "-u", str(entry), *extra_args],
-                     cwd=str(run_dir),
-+                    env=child_env,
-                     capture_output=True, text=True,
+-                    cwd=str(run_dir),
+-                    capture_output=True, text=True,
 -                    timeout=1800,  # 30 min max per experiment
-+                    timeout=exec_timeout,
-                 )
-                 result = {
-                     "returncode": cp.returncode,
-@@ -95,11 +179,13 @@ while True:
-                     "stderr": cp.stderr,
-                 }
-             except subprocess.TimeoutExpired as e:
-+                out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-                 result = {
-                     "returncode": -1,
+-                )
+-                result = {
+-                    "returncode": cp.returncode,
+-                    "stdout": cp.stdout,
+-                    "stderr": cp.stderr,
+-                }
+-            except subprocess.TimeoutExpired as e:
+-                result = {
+-                    "returncode": -1,
 -                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace"),
 -                    "stderr": "Timed out after 1800s",
-+                    "stdout": out_txt,
-+                    "stderr": f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after {exec_timeout}s",
-                     "timed_out": True,
-+                    "timeout_kind": "candidate",
-                 }
+-                    "timed_out": True,
+-                }
++                spec_peek = json.loads(spec_peek_file.read_text(encoding="utf-8"))
              except Exception:
-                 result = {
-@@ -108,29 +194,162 @@ while True:
-                     "stderr": traceback.format_exc(),
-                 }
- 
+-                result = {
+-                    "returncode": -1,
+-                    "stdout": "",
+-                    "stderr": traceback.format_exc(),
+-                }
+-
 -        # Write result and move to done
 -        (run_dir / "result.json").write_text(json.dumps(result))
-+        # Write result atomically, move to done/, and emit _DONE_READY after rename
-+        tmp_res = run_dir / "result.json.tmp"
-+        tmp_res.write_text(json.dumps(result), encoding="utf-8")
-+        os.replace(tmp_res, run_dir / "result.json")
-+        if done_dir.exists():
-+            import shutil as _sh2
-+            _sh2.rmtree(done_dir, ignore_errors=True)
-         run_dir.rename(done_dir)
-+        (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
-         print(f"[{task_id}] Done (exit {result['returncode']})")
+-        run_dir.rename(done_dir)
+-        print(f"[{task_id}] Done (exit {result['returncode']})")
++                continue
++            ep_peek = str(spec_peek.get("entry_point") or "main.py")
++            if not (task_dir / ep_peek).is_file():
++                continue
++            if spec_peek.get("has_setup_script") and not (task_dir / "setup.sh").is_file():
++                continue
++            expected_files = spec_peek.get("expected_files")
++            if isinstance(expected_files, dict):
++                manifest_ready = True
++                for rel_p, exp_size in expected_files.items():
++                    cand_fp = task_dir / str(rel_p)
++                    try:
++                        if not cand_fp.is_file() or cand_fp.stat().st_size != int(exp_size):
++                            manifest_ready = False
++                            break
++                    except (OSError, ValueError, TypeError):
++                        manifest_ready = False
++                        break
++                if not manifest_ready:
++                    continue
++
++            task_id = task_dir.name
++            run_dir = RUNNING / task_id
++            done_dir = DONE / task_id
++            if run_dir.exists():
++                import shutil as _sh
++                _sh.rmtree(run_dir, ignore_errors=True)
++
++            # Move to running
++            task_dir.rename(run_dir)
++            print(f"[{task_id}] Running...")
++
++            spec = {}
++            spec_file = run_dir / "_rc_task_spec.json"
++            if spec_file.is_file():
++                try:
++                    spec = json.loads(spec_file.read_text(encoding="utf-8"))
++                except Exception:
++                    spec = {}
++
++            child_env = os.environ.copy()
++            for k, v in (spec.get("env_vars") or {}).items():
++                child_env[str(k)] = str(v)
++
++            result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
++            setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
++            setup_failed = False
++
++            # Run setup.sh inside try/except so slow Drive FUSE untars never crash the worker loop
++            setup_sh = run_dir / "setup.sh"
++            if setup_sh.exists():
++                try:
++                    cp_setup = subprocess.run(
++                        ["bash", str(setup_sh)],
++                        cwd=str(run_dir),
++                        env=child_env,
++                        capture_output=True,
++                        text=True,
++                        timeout=setup_timeout,
++                    )
++                    if cp_setup.returncode != 0:
++                        setup_failed = True
++                        result = {
++                            "returncode": cp_setup.returncode,
++                            "stdout": cp_setup.stdout,
++                            "stderr": f"setup.sh failed (exit {cp_setup.returncode}):\\n{cp_setup.stderr}",
++                        }
++                except subprocess.TimeoutExpired as e:
++                    setup_failed = True
++                    out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
++                    err_txt = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
++                    result = {
++                        "returncode": -1,
++                        "stdout": out_txt,
++                        "stderr": f"setup.sh timed out after {setup_timeout}s\\n{err_txt}".strip(),
++                        "timed_out": True,
++                    }
++                except Exception:
++                    setup_failed = True
++                    result = {
++                        "returncode": -1,
++                        "stdout": "",
++                        "stderr": f"setup.sh error:\\n{traceback.format_exc()}",
++                    }
++
++            # Find entry point
++            ep_rel = str(spec.get("entry_point") or "main.py")
++            entry = run_dir / ep_rel
++            if not entry.exists():
++                # Try first .py file
++                py_files = [
++                    p for p in sorted(run_dir.glob("*.py"))
++                    if p.name != "experiment_harness.py"
++                ]
++                entry = py_files[0] if py_files else None
++
++            extra_args = [str(a) for a in (spec.get("args") or [])]
++            exec_timeout = int(spec.get("timeout_sec") or 1800)
++
++            if not setup_failed and entry:
++                try:
++                    cp = subprocess.run(
++                        ["python3", "-u", str(entry), *extra_args],
++                        cwd=str(run_dir),
++                        env=child_env,
++                        capture_output=True, text=True,
++                        timeout=exec_timeout,
++                    )
++                    result = {
++                        "returncode": cp.returncode,
++                        "stdout": cp.stdout,
++                        "stderr": cp.stderr,
++                    }
++                except subprocess.TimeoutExpired as e:
++                    out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
++                    result = {
++                        "returncode": -1,
++                        "stdout": out_txt,
++                        "stderr": f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after {exec_timeout}s",
++                        "timed_out": True,
++                        "timeout_kind": "candidate",
++                    }
++                except Exception:
++                    result = {
++                        "returncode": -1,
++                        "stdout": "",
++                        "stderr": traceback.format_exc(),
++                    }
++
++            # Write result atomically, move to done/, and emit _DONE_READY after rename
++            tmp_res = run_dir / "result.json.tmp"
++            tmp_res.write_text(json.dumps(result), encoding="utf-8")
++            os.replace(tmp_res, run_dir / "result.json")
++            if done_dir.exists():
++                import shutil as _sh2
++                _sh2.rmtree(done_dir, ignore_errors=True)
++            run_dir.rename(done_dir)
++            (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
++            print(f"[{task_id}] Done (exit {result['returncode']})")
++        except OSError as _task_fuse_err:
++            print(f"[worker] Transient Drive FUSE error on {task_dir.name}: {_task_fuse_err}")
++            continue
  
 -    time.sleep(10)
 +    time.sleep(5)
@@ -534,7 +605,7 @@ index eec6ad7..b6c21c1 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +368,7 @@ class ColabDriveSandbox:
+@@ -149,6 +393,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -542,7 +613,7 @@ index eec6ad7..b6c21c1 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +425,19 @@ class ColabDriveSandbox:
+@@ -205,8 +450,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -562,7 +633,7 @@ index eec6ad7..b6c21c1 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +445,82 @@ class ColabDriveSandbox:
+@@ -214,26 +470,82 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -653,14 +724,29 @@ index eec6ad7..b6c21c1 100644
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -252,6 +539,40 @@ class ColabDriveSandbox:
+@@ -245,13 +557,63 @@ class ColabDriveSandbox:
+ 
+     def _write_setup_script(self, staging: Path) -> None:
+         """Write setup.sh if setup_script is configured."""
+-        if self.config.setup_script:
++        if (self.config.setup_script or "").strip():
+             setup_path = staging / "setup.sh"
+             setup_path.write_text(
+                 f"#!/bin/bash\nset -e\n{self.config.setup_script}\n",
                  encoding="utf-8",
              )
  
 +    _DEFAULT_SETUP_TIMEOUT_SEC: int = 900
 +
-+    def _effective_setup_timeout_sec(self) -> int:
-+        if not self.config.setup_script:
++    def _has_setup_script(self, staging: Path | None = None) -> bool:
++        if bool((self.config.setup_script or "").strip()):
++            return True
++        if staging is not None and (staging / "setup.sh").is_file():
++            return True
++        return False
++
++    def _effective_setup_timeout_sec(self, staging: Path | None = None) -> int:
++        if not self._has_setup_script(staging):
 +            return 0
 +        raw = getattr(self.config, "setup_timeout_sec", self._DEFAULT_SETUP_TIMEOUT_SEC)
 +        return max(600, int(raw or self._DEFAULT_SETUP_TIMEOUT_SEC))
@@ -677,16 +763,25 @@ index eec6ad7..b6c21c1 100644
 +        merged_env = dict(getattr(self.config, "env_vars", ()) or ())
 +        if env_overrides:
 +            merged_env.update({str(k): str(v) for k, v in env_overrides.items()})
-+        has_setup = bool(self.config.setup_script)
++        has_setup = self._has_setup_script(staging)
++        expected_files: dict[str, int] = {}
++        for fp in sorted(staging.rglob("*")):
++            if not fp.is_file():
++                continue
++            rel = fp.relative_to(staging).as_posix()
++            if rel in ("_rc_task_spec.json", "_READY"):
++                continue
++            expected_files[rel] = fp.stat().st_size
 +        spec: dict[str, object] = {
 +            "entry_point": entry_point,
 +            "timeout_sec": max(1, int(timeout_sec or self.config.timeout_sec)),
 +            "has_setup_script": has_setup,
++            "expected_files": expected_files,
 +            "args": [str(a) for a in (args or [])],
 +            "env_vars": merged_env,
 +        }
 +        if has_setup:
-+            spec["setup_timeout_sec"] = self._effective_setup_timeout_sec()
++            spec["setup_timeout_sec"] = self._effective_setup_timeout_sec(staging)
 +        (staging / "_rc_task_spec.json").write_text(
 +            json.dumps(spec, indent=2) + "\n", encoding="utf-8"
 +        )
@@ -694,7 +789,7 @@ index eec6ad7..b6c21c1 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,29 +583,47 @@ class ColabDriveSandbox:
+@@ -262,29 +624,47 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -747,14 +842,14 @@ index eec6ad7..b6c21c1 100644
 -        effective_timeout = max(timeout_sec, self.config.timeout_sec)
 +        # Align local wait timeout with worker setup_timeout_sec + execution timeout_sec
 +        # plus Drive FUSE result-sync grace margin for realistic run budgets (>= 60s).
-+        setup_budget = self._effective_setup_timeout_sec()
++        setup_budget = self._effective_setup_timeout_sec(staging)
 +        base_exec_timeout = max(timeout_sec, self.config.timeout_sec)
 +        sync_grace = 60 if (setup_budget > 0 or base_exec_timeout >= 60) else 0
 +        effective_timeout = base_exec_timeout + setup_budget + sync_grace
          poll_interval = self.config.poll_interval_sec
  
          start = time.monotonic()
-@@ -293,10 +632,14 @@ class ColabDriveSandbox:
+@@ -293,10 +673,14 @@ class ColabDriveSandbox:
                  return self._collect_result(task_done, time.monotonic() - start)
              time.sleep(poll_interval)
  
@@ -772,7 +867,7 @@ index eec6ad7..b6c21c1 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +656,79 @@ class ColabDriveSandbox:
+@@ -313,46 +697,79 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -993,7 +1088,7 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..5cf8f06 100644
+index 20f0336..b0608dc 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,22 @@ Key advantage: a single persistent session maintains context across all
@@ -1019,7 +1114,7 @@ index 20f0336..5cf8f06 100644
  from typing import Any
  
  from researchclaw.llm.client import LLMResponse
-@@ -31,6 +37,59 @@ _DONE_RE = re.compile(r"^\[done\]")
+@@ -31,6 +37,32 @@ _DONE_RE = re.compile(r"^\[done\]")
  _CLIENT_RE = re.compile(r"^\[client\]")
  _ACPX_RE = re.compile(r"^\[acpx\]")
  _TOOL_RE = re.compile(r"^\[tool\]")
@@ -1041,45 +1136,18 @@ index 20f0336..5cf8f06 100644
 +)
 +_AGY_ACP_DENY_RULES = (
 +    "command(*)",
-+    "run_command(*)",
-+    "read(*)",
 +    "read_file(*)",
-+    "view_file(*)",
-+    "list_dir(*)",
-+    "find_by_name(*)",
-+    "grep_search(*)",
-+    "write(*)",
 +    "write_file(*)",
-+    "write_to_file(*)",
-+    "edit(*)",
-+    "edit_file(*)",
-+    "replace_file_content(*)",
-+    "multi_replace_file_content(*)",
-+    "sed_file(*)",
-+    "notebook_edit(*)",
-+    "notebook_execution(*)",
++    "read_url(*)",
 +    "mcp(*)",
-+    "call_mcp_tool(*)",
-+    "read_resource(*)",
-+    "list_resources(*)",
-+    "search_web(*)",
-+    "read_url_content(*)",
-+    "browser(*)",
-+    "browser_subagent(*)",
-+    "open_browser_url(*)",
-+    "read_browser_page(*)",
-+    "invoke_subagent(*)",
-+    "define_subagent(*)",
-+    "manage_subagents(*)",
-+    "run_workflow(*)",
-+    "schedule(*)",
-+    "generate_image(*)",
-+    "delete_knowledge(*)",
++    "execute_url(*)",
++    "download_url(*)",
++    "unsandboxed(*)",
 +)
  
  
  @dataclass
-@@ -43,6 +102,10 @@ class ACPConfig:
+@@ -43,6 +75,10 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -1090,7 +1158,7 @@ index 20f0336..5cf8f06 100644
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +138,14 @@ class ACPClient:
+@@ -75,6 +111,14 @@ class ACPClient:
          self.config = acp_config
          self._acpx: str | None = acp_config.acpx_command or None
          self._session_ready = False
@@ -1105,7 +1173,7 @@ index 20f0336..5cf8f06 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +157,34 @@ class ACPClient:
+@@ -86,13 +130,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -1144,7 +1212,7 @@ index 20f0336..5cf8f06 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +216,64 @@ class ACPClient:
+@@ -124,28 +189,64 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -1216,7 +1284,7 @@ index 20f0336..5cf8f06 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -153,8 +281,132 @@ class ACPClient:
+@@ -153,8 +254,148 @@ class ACPClient:
          except Exception as exc:  # noqa: BLE001
              return False, f"ACP session init failed: {exc}"
  
@@ -1243,6 +1311,8 @@ index 20f0336..5cf8f06 100644
 +            pass
 +        iso_app = iso_root / "antigravity-cli"
 +        iso_app.mkdir(mode=0o700, parents=True, exist_ok=True)
++        iso_cfg = iso_root / "config"
++        iso_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
 +        home_gemini = Path.home() / ".gemini"
 +        home_app = home_gemini / "antigravity-cli"
 +        for fname in _AGY_ACP_AUTH_FILES:
@@ -1254,6 +1324,20 @@ index 20f0336..5cf8f06 100644
 +                        dst_fp.symlink_to(src_fp)
 +                    except OSError:
 +                        pass
++        strict_config = {
++            "userSettings": {
++                "globalPermissionGrants": {
++                    "allow": [],
++                    "deny": list(_AGY_ACP_DENY_RULES),
++                },
++                "permissionGrantsV2Migrated": True,
++                "enableTerminalSandbox": True,
++            },
++        }
++        (iso_cfg / "config.json").write_text(
++            json.dumps(strict_config), encoding="utf-8"
++        )
++        (iso_cfg / ".migrated").write_text("", encoding="utf-8")
 +        strict_settings = {
 +            "allowNonWorkspaceAccess": False,
 +            "permissions": {
@@ -1350,7 +1434,7 @@ index 20f0336..5cf8f06 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +457,387 @@ class ACPClient:
+@@ -205,6 +446,406 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -1547,7 +1631,8 @@ index 20f0336..5cf8f06 100644
 +        if not agent_bin:
 +            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
 +
-+        if os.path.basename(agent_bin) == "agy" and not self.config.args:
++        is_agy = os.path.basename(agent_bin) == "agy"
++        if is_agy and not self.config.args:
 +            iso_gemini = self._create_isolated_agy_gemini_dir()
 +            self._stdio_gemini_dir = iso_gemini
 +            default_args: tuple[str, ...] = (
@@ -1558,6 +1643,24 @@ index 20f0336..5cf8f06 100644
 +                "--gemini-dir",
 +                iso_gemini,
 +            )
++        elif is_agy:
++            has_gemini_dir = any(
++                a in ("--gemini-dir", "--gemini_dir")
++                or a.startswith(("--gemini-dir=", "--gemini_dir="))
++                for a in self.config.args
++            )
++            if has_gemini_dir:
++                default_args = tuple(self.config.args)
++            else:
++                iso_gemini = self._create_isolated_agy_gemini_dir()
++                self._stdio_gemini_dir = iso_gemini
++                raw_args = list(self.config.args)
++                if "--" in raw_args:
++                    dash_idx = raw_args.index("--")
++                    raw_args[dash_idx:dash_idx] = ["--gemini-dir", iso_gemini]
++                else:
++                    raw_args.extend(["--gemini-dir", iso_gemini])
++                default_args = tuple(raw_args)
 +        else:
 +            default_args = self.config.args or ("acp", "--stdio")
 +        cmd = [agent_bin, *default_args]

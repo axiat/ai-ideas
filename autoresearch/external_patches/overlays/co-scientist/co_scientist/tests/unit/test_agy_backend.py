@@ -290,7 +290,22 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
     provider = AgyCliProvider(cfg, db=None, budget=budget)
 
-    # 1. Normal inline prompt: NO --dangerously-skip-permissions, YES --sandbox & strict deny rules (incl. read)
+    from co_scientist.llm.cli_backend.agy import _AGY_DENY_RULES
+
+    expected_deny = {
+        "command(*)",
+        "read_file(*)",
+        "write_file(*)",
+        "read_url(*)",
+        "mcp(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "unsandboxed(*)",
+    }
+    assert set(_AGY_DENY_RULES) == expected_deny
+    assert len(_AGY_DENY_RULES) == 8
+
+    # 1. Normal inline prompt: NO --dangerously-skip-permissions, YES --sandbox & exact 8 valid deny rules
     cap_inline = tmp_path / "cap_inline"
     cap_inline.mkdir()
     spec_inline = AgentCallSpec(
@@ -314,28 +329,13 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     settings_inline = json.loads(settings_path.read_text(encoding="utf-8"))
     assert settings_inline["allowNonWorkspaceAccess"] is False
     assert settings_inline["permissions"]["allow"] == []
-    deny_inline = set(settings_inline["permissions"]["deny"])
-    assert {
-        "command(*)",
-        "run_command(*)",
-        "write(*)",
-        "write_file(*)",
-        "edit(*)",
-        "edit_file(*)",
-        "read(*)",
-        "read_file(*)",
-        "view_file(*)",
-        "list_dir(*)",
-        "find_by_name(*)",
-        "grep_search(*)",
-        "call_mcp_tool(*)",
-        "invoke_subagent(*)",
-        "schedule(*)",
-        "browser(*)",
-    }.issubset(deny_inline)
+    assert set(settings_inline["permissions"]["deny"]) == expected_deny
+    assert len(settings_inline["permissions"]["deny"]) == 8
+    mode_inline = json.loads((cap_inline / "_agy_mode.json").read_text(encoding="utf-8"))
+    assert not mode_inline.get("stream_json")
 
     # 2. Prompt exceeding threshold uses `--input-format stream-json --output-format stream-json`
-    # over stdin instead of `request_prompt.md`, keeping `read(*)` / `read_file(*)` 100% denied!
+    # over stdin instead of `request_prompt.md`, records `"stream_json": True`, and keeps all 8 deny rules!
     monkeypatch.setattr(agy_mod, "_PROMPT_FILE_THRESHOLD_BYTES", 32)
     cap_stream = tmp_path / "cap_stream"
     cap_stream.mkdir()
@@ -350,6 +350,8 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     assert inv_stream.argv[inv_stream.argv.index("--output-format") + 1] == "stream-json"
     assert "-p" not in inv_stream.argv
     assert not (cap_stream / "request_prompt.md").exists()
+    mode_stream = json.loads((cap_stream / "_agy_mode.json").read_text(encoding="utf-8"))
+    assert mode_stream.get("stream_json") is True
     stdin_msg = json.loads(inv_stream.stdin.strip())
     assert stdin_msg["event"] == "user"
     assert stdin_msg["message"]["role"] == "user"
@@ -358,10 +360,8 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
         Path(inv_stream.argv[inv_stream.argv.index("--settings") + 1]).read_text(encoding="utf-8")
     )
     assert settings_stream["allowNonWorkspaceAccess"] is False
-    deny_stream = set(settings_stream["permissions"]["deny"])
-    assert {"command(*)", "write(*)", "edit(*)", "read(*)", "read_file(*)", "browser(*)"}.issubset(
-        deny_stream
-    )
+    assert set(settings_stream["permissions"]["deny"]) == expected_deny
+    assert len(settings_stream["permissions"]["deny"]) == 8
 
     # 3. `parse_outcome` parses NDJSON `stream-json` result envelopes identically to `--output-format json`
     stream_stdout = "\n".join(
@@ -388,6 +388,28 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     assert out_stream.input_tokens == 50
     assert out_stream.output_tokens == 12
     assert out_stream.cache_read == 3
+
+    # 4. In stream-json mode, truncated output missing `event == "result"` or empty `status` MUST fail closed!
+    from co_scientist.llm.retry import CliBackendError
+
+    truncated_stdout = "\n".join(
+        [
+            json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response"}}),
+        ]
+    ) + "\n"
+    with pytest.raises(CliBackendError, match="stream-json result event"):
+        provider.parse_outcome(
+            stdout=truncated_stdout, stderr="", returncode=0, capture_dir=cap_stream
+        )
+
+    empty_status_stdout = json.dumps(
+        {"event": "result", "result": {"status": "", "response": "PARTIAL"}}
+    ) + "\n"
+    with pytest.raises(CliBackendError, match="agy failed"):
+        provider.parse_outcome(
+            stdout=empty_status_stdout, stderr="", returncode=0, capture_dir=cap_stream
+        )
 
 
 @pytest.mark.asyncio

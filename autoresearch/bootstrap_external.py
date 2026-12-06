@@ -275,7 +275,7 @@ def apply_external_patches(
             (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
             for rel, sha in patched_files.items()
         )
-        patch_file = patch_root / rspec["patch_file"]
+        patch_file = (patch_root / rspec["patch_file"]).resolve()
         patch_action = "already_applied"
         if not already_patched and patch_file.stat().st_size > 0:
             if reset_modified and patched_files:

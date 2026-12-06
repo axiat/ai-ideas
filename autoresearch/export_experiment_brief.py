@@ -236,6 +236,8 @@ def export_from_compact_memory(
     *,
     db_path: pathlib.Path = DEFAULT_COMPACT_DB,
     only_awr_ready: bool = True,
+    only_untested: bool = False,
+    max_error_retries: int | None = DEFAULT_MAX_ERROR_RETRIES,
     limit: int = 5,
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
@@ -244,7 +246,38 @@ def export_from_compact_memory(
     plugin = load_harness(harness)
     h_fields = _brief_harness_fields(plugin, backend)
     eff_query = (query or plugin.default_query).strip()
-    search_cap = max(limit * 4, 12) if enforce_domain_keywords else limit
+    excluded_ids: set[str] = set()
+    if only_untested and pathlib.Path(db_path).is_file():
+        eff_err_cap = (
+            int(max_error_retries)
+            if (max_error_retries is not None and int(max_error_retries) > 0)
+            else 0
+        )
+        mconn = open_db(db_path)
+        try:
+            excluded_ids = {
+                str(r["item_id"])
+                for r in mconn.execute(
+                    """
+                    SELECT item_id
+                    FROM empirical_runs
+                    WHERE item_id IS NOT NULL
+                      AND domain = ?
+                    GROUP BY item_id
+                    HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
+                        OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
+                    """,
+                    (plugin.name, eff_err_cap, eff_err_cap),
+                )
+                if r["item_id"]
+            }
+        finally:
+            mconn.close()
+    search_cap = (
+        max(limit * 4, 20)
+        if (enforce_domain_keywords or only_untested)
+        else limit
+    )
     hits = search_memory(
         eff_query,
         db_path=db_path,
@@ -259,6 +292,8 @@ def export_from_compact_memory(
     ]
     briefs: list[dict[str, Any]] = []
     for h in hits:
+        if only_untested and h.get("item_id") in excluded_ids:
+            continue
         body = h.get("revised_markdown") or h.get("summary") or ""
         if kw_lower:
             hay = f"{h.get('theme', '')}\n{h.get('title', '')}\n{h.get('summary', '')}\n{body}".lower()
@@ -390,19 +425,30 @@ def main(argv: list[str] | None = None) -> int:
             backend=args.backend,
         )
     if not briefs and args.source in ("auto", "awr"):
-        briefs = list_untested_awr_candidates(
-            limit=args.limit,
-            harness=plugin,
-            backend=args.backend,
-        )
-        if not briefs:
+        if args.query is not None:
             briefs = export_from_compact_memory(
-                args.query or plugin.default_query,
+                args.query,
                 limit=args.limit,
                 harness=plugin,
                 backend=args.backend,
-                enforce_domain_keywords=(args.query is None),
+                enforce_domain_keywords=False,
             )
+        else:
+            briefs = list_untested_awr_candidates(
+                limit=args.limit,
+                harness=plugin,
+                backend=args.backend,
+            )
+            if not briefs:
+                briefs = export_from_compact_memory(
+                    plugin.default_query,
+                    limit=args.limit,
+                    only_untested=True,
+                    max_error_retries=DEFAULT_MAX_ERROR_RETRIES,
+                    harness=plugin,
+                    backend=args.backend,
+                    enforce_domain_keywords=True,
+                )
 
     payload = json.dumps(briefs, indent=2)
     if args.out is not None:

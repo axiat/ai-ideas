@@ -45,44 +45,19 @@ _NO_EFFORT_MODEL_RE = re.compile(
 _PROMPT_FILE_THRESHOLD_BYTES = 520_000 if sys.platform == "darwin" else 95_000
 _AGY_DENY_RULES: tuple[str, ...] = (
     "command(*)",
-    "run_command(*)",
-    "read(*)",
     "read_file(*)",
-    "view_file(*)",
-    "list_dir(*)",
-    "find_by_name(*)",
-    "grep_search(*)",
-    "write(*)",
     "write_file(*)",
-    "write_to_file(*)",
-    "edit(*)",
-    "edit_file(*)",
-    "replace_file_content(*)",
-    "multi_replace_file_content(*)",
-    "sed_file(*)",
-    "notebook_edit(*)",
-    "notebook_execution(*)",
+    "read_url(*)",
     "mcp(*)",
-    "call_mcp_tool(*)",
-    "read_resource(*)",
-    "list_resources(*)",
-    "search_web(*)",
-    "read_url_content(*)",
-    "browser(*)",
-    "browser_subagent(*)",
-    "open_browser_url(*)",
-    "read_browser_page(*)",
-    "invoke_subagent(*)",
-    "define_subagent(*)",
-    "manage_subagents(*)",
-    "run_workflow(*)",
-    "schedule(*)",
-    "generate_image(*)",
-    "delete_knowledge(*)",
+    "execute_url(*)",
+    "download_url(*)",
+    "unsandboxed(*)",
 )
 
 
-def _extract_agy_result_payload(stdout: str) -> dict[str, Any] | None:
+def _extract_agy_result_payload(
+    stdout: str, *, require_stream_result: bool = False
+) -> dict[str, Any] | None:
     """Parse either `--output-format json` or `--output-format stream-json` output."""
     for line in reversed(stdout.splitlines()):
         stripped = line.strip()
@@ -96,6 +71,8 @@ def _extract_agy_result_payload(stdout: str) -> dict[str, Any] | None:
             res = obj.get("result")
             if isinstance(res, dict):
                 return res
+    if require_stream_result:
+        return None
     return _extract_json_object(stdout)
 
 
@@ -134,12 +111,14 @@ class AgyCliProvider(AgentCliProvider):
                 "tool_names": [str(t["name"]) for t in spec.tools],
             }
 
+        prompt = _render_agy_prompt(spec, mode_meta)
+        use_stream_stdin = len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES
+        if use_stream_stdin:
+            mode_meta["stream_json"] = True
+
         (capture_dir / "_agy_mode.json").write_text(
             json.dumps(mode_meta), encoding="utf-8"
         )
-
-        prompt = _render_agy_prompt(spec, mode_meta)
-        use_stream_stdin = len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES
 
         settings_path = capture_dir / "_agy_settings.json"
         settings_payload = {
@@ -194,21 +173,35 @@ class AgyCliProvider(AgentCliProvider):
     def parse_outcome(
         self, *, stdout: str, stderr: str, returncode: int, capture_dir: Path
     ) -> CliOutcome:
-        payload = _extract_agy_result_payload(stdout)
+        mode_path = capture_dir / "_agy_mode.json"
+        mode_meta: dict[str, Any] = (
+            json.loads(mode_path.read_text(encoding="utf-8"))
+            if mode_path.is_file()
+            else {"mode": "text"}
+        )
+        stream_json = bool(mode_meta.get("stream_json", False))
+        payload = _extract_agy_result_payload(
+            stdout, require_stream_result=stream_json
+        )
         if payload is None:
             detail = (stderr or stdout or "no output").strip()[:800]
+            kind = "stream-json result event" if stream_json else "parseable JSON"
             raise classify_failure(
-                f"agy did not emit parseable JSON (exit {returncode}): {detail}"
+                f"agy did not emit {kind} (exit {returncode}): {detail}"
             )
 
-        status = str(payload.get("status") or "")
-        if returncode != 0 or (status and status.upper() != "SUCCESS"):
+        status = str(payload.get("status") or "").strip()
+        status_bad = (
+            status.upper() != "SUCCESS"
+            if stream_json
+            else (bool(status) and status.upper() != "SUCCESS")
+        )
+        if returncode != 0 or status_bad:
             detail = str(
                 payload.get("error") or payload.get("response") or stderr or "unknown agy error"
             )[:800]
             raise classify_failure(f"agy failed (status={status}, exit={returncode}): {detail}")
 
-        mode_meta = json.loads((capture_dir / "_agy_mode.json").read_text(encoding="utf-8"))
         mode = mode_meta.get("mode", "text")
         structured = payload.get("structured_output")
         response_text = str(payload.get("response") or "").strip()

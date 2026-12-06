@@ -2003,6 +2003,8 @@ if "--gemini-dir" in sys.argv:
         "gemini_dir": str(gd),
         "has_gemini_md": (gd / "GEMINI.md").exists(),
         "has_token": (gd / "antigravity-cli" / "antigravity-oauth-token").exists(),
+        "has_migrated": (gd / "config" / ".migrated").exists(),
+        "config": json.loads((gd / "config" / "config.json").read_text(encoding="utf-8")),
         "settings": json.loads((gd / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")),
     }}
     pathlib.Path({str(iso_snapshot_log)!r}).write_text(json.dumps(snap), encoding="utf-8")
@@ -2072,18 +2074,87 @@ for line in sys.stdin:
     iso_snap = json.loads(iso_snapshot_log.read_text(encoding="utf-8"))
     iso_path = Path(iso_snap["gemini_dir"])
     assert not str(iso_path.resolve()).startswith(str(acp_cwd.resolve()))
+    expected_deny = {
+        "command(*)",
+        "read_file(*)",
+        "write_file(*)",
+        "read_url(*)",
+        "mcp(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "unsandboxed(*)",
+    }
     assert iso_snap["has_token"] is True
     assert iso_snap["has_gemini_md"] is False
+    assert iso_snap["has_migrated"] is True
+    us = iso_snap["config"]["userSettings"]
+    assert us["permissionGrantsV2Migrated"] is True
+    assert us["enableTerminalSandbox"] is True
+    assert us["globalPermissionGrants"]["allow"] == []
+    assert set(us["globalPermissionGrants"]["deny"]) == expected_deny
+    assert len(us["globalPermissionGrants"]["deny"]) == 8
     assert iso_snap["settings"]["allowNonWorkspaceAccess"] is False
     assert iso_snap["settings"]["permissions"]["allow"] == []
-    assert {"command(*)", "read_file(*)", "write_file(*)"}.issubset(
-        set(iso_snap["settings"]["permissions"]["deny"])
-    )
+    assert set(iso_snap["settings"]["permissions"]["deny"]) == expected_deny
+    assert len(iso_snap["settings"]["permissions"]["deny"]) == 8
     # Isolated dir is cleaned up on close() while the real symlinked auth token stays intact!
     assert not iso_path.exists()
     assert real_token.read_text(encoding="utf-8") == "secret-oauth-token-must-survive"
     perm_rep = json.loads(perm_reply_log.read_text(encoding="utf-8"))
     assert perm_rep["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+
+    # Custom non-empty `args` for `agy` without `--gemini-dir` MUST inject `--gemini-dir <iso>`
+    argv_log.unlink()
+    iso_snapshot_log.unlink()
+    client_custom = ACPClient(
+        ACPConfig(
+            agent=str(wrapper),
+            cwd=str(acp_cwd),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            args=("acp", "--stdio", "--sandbox"),
+            timeout_sec=15,
+        )
+    )
+    try:
+        resp_c = client_custom.chat([{"role": "user", "content": "Custom args isolation"}])
+        assert resp_c.content == "COLLISION_SAFE_OK"
+        custom_iso = Path(str(client_custom._stdio_gemini_dir))
+        assert custom_iso.is_dir()
+    finally:
+        client_custom.close()
+    assert not custom_iso.exists()
+    custom_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert custom_argv.count("--gemini-dir") == 1
+    assert "--sandbox" in custom_argv
+
+    # Custom `args` WITH explicit `--gemini-dir` MUST NOT inject a duplicate `--gemini-dir`
+    explicit_gd = tmp_path / "explicit_gd"
+    (explicit_gd / "config").mkdir(parents=True)
+    (explicit_gd / "config" / "config.json").write_text("{}", encoding="utf-8")
+    (explicit_gd / "antigravity-cli").mkdir(parents=True)
+    (explicit_gd / "antigravity-cli" / "settings.json").write_text("{}", encoding="utf-8")
+    argv_log.unlink()
+    client_explicit = ACPClient(
+        ACPConfig(
+            agent=str(wrapper),
+            cwd=str(acp_cwd),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            args=("acp", "--stdio", "--gemini-dir", str(explicit_gd)),
+            timeout_sec=15,
+        )
+    )
+    try:
+        resp_e = client_explicit.chat([{"role": "user", "content": "Explicit gd"}])
+        assert resp_e.content == "COLLISION_SAFE_OK"
+        assert client_explicit._stdio_gemini_dir is None
+    finally:
+        client_explicit.close()
+    explicit_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert explicit_argv.count("--gemini-dir") == 1
+    assert explicit_argv[explicit_argv.index("--gemini-dir") + 1] == str(explicit_gd)
+    assert explicit_gd.is_dir()
 
 
 def test_colab_drive_ready_ordering_timeout_alignment_and_stale_done_cleanup(
@@ -2146,3 +2217,344 @@ def test_colab_drive_ready_ordering_timeout_alignment_and_stale_done_cleanup(
     assert not stale_done.exists()
     assert not (sb_no_setup.pending_dir / "rc-stale-id").exists()
     assert not (drive_root / "_staging" / "rc-stale-id").exists()
+
+
+def test_colab_cli_attach_probe_fails_closed_preexisting_endpoint_guard_and_pending_stop_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+
+    monkeypatch.setattr(ccs_mod, "_ATTACH_PROBE_RETRY_BACKOFF_SEC", (0.01,))
+
+    proj = tmp_path / "proj_guard"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.91')\n", encoding="utf-8")
+
+    # 1. Blocker #1a: When `session_name` is set and `colab sessions` exits non-zero,
+    # `_ensure_session()` retries briefly and FAILS CLOSED — NEVER calling `colab new -s <session_name>`.
+    log1 = tmp_path / "attach_fail_calls.jsonl"
+    fake1 = tmp_path / "fake_attach_fail.py"
+    fake1.write_text(
+        f"""
+import json, pathlib, sys
+LOG = pathlib.Path({str(log1)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+if sub == "sessions":
+    sys.stderr.write("[colab] 502 Bad Gateway\\n")
+    sys.exit(1)
+if sub == "new":
+    sys.stderr.write("FATAL: called colab new after failed attach probe!\\n")
+    sys.exit(99)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin1 = tmp_path / "colab_af"
+    bin1.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake1}" "$@"\n', encoding="utf-8")
+    bin1.chmod(0o755)
+
+    for explicit_sf in ("", str(tmp_path / "explicit_sf.json")):
+        log1.unlink(missing_ok=True)
+        sb = ColabCliSandbox(
+            ColabCliConfig(
+                colab_binary=str(bin1),
+                session_name="user-existing-vm",
+                keep_alive=True,
+                state_file=explicit_sf,
+                auto_proxy=False,
+            ),
+            tmp_path / f"w_af_{1 if explicit_sf else 0}",
+        )
+        try:
+            res = sb.run_project(proj, entry_point="main.py", timeout_sec=15)
+            assert res.returncode == -1
+            assert "Failed to probe existing Colab session 'user-existing-vm'" in res.stderr
+            assert "refusing to run `colab new -s user-existing-vm`" in res.stderr
+        finally:
+            sb.close()
+        calls = [json.loads(ln) for ln in log1.read_text(encoding="utf-8").splitlines()]
+        assert sum(1 for c in calls if "sessions" in c) == 2
+        assert not any("new" in c for c in calls), calls
+        assert not any("stop" in c for c in calls), calls
+
+    # 2. Blocker #1b: `_reconcile_timed_out_allocation` MUST NOT stop a pre-existing named
+    # endpoint present in `pre_entries`, and MUST return False so caller rotates `sess_name`.
+    stop_calls_2: list[str] = []
+    sb2 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin1),
+            session_name="user-vm",
+            keep_alive=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_pre_guard",
+    )
+    try:
+        monkeypatch.setattr(
+            sb2,
+            "_list_session_entries",
+            lambda **_kw: [("user-vm", "ep-user-existing", "A100")],
+        )
+        monkeypatch.setattr(
+            sb2,
+            "_stop_session_checked",
+            lambda s, **_kw: (stop_calls_2.append(s) or True),
+        )
+        reusable_pre = sb2._reconcile_timed_out_allocation(
+            "user-vm",
+            pre_entries=[("user-vm", "ep-user-existing", "A100")],
+            requested_hw="A100",
+        )
+        assert reusable_pre is False
+        assert stop_calls_2 == []
+        assert "user-vm" not in sb2._pending_stop_sessions
+
+        # When post_entries has a GENUINELY NEW endpoint not in pre_entries, it IS stopped!
+        monkeypatch.setattr(
+            sb2,
+            "_list_session_entries",
+            lambda **_kw: [("user-vm", "ep-newly-created", "A100")],
+        )
+        reusable_new = sb2._reconcile_timed_out_allocation(
+            "user-vm",
+            pre_entries=[("other-vm", "ep-other", "T4")],
+            requested_hw="A100",
+        )
+        assert reusable_new is True
+        assert stop_calls_2 == ["user-vm"]
+
+        # 3. Serious #3a: When `post_entries is None`, conservatively record pending stop & return False
+        monkeypatch.setattr(sb2, "_list_session_entries", lambda **_kw: None)
+        reusable_none = sb2._reconcile_timed_out_allocation(
+            "rc-timeout-unknown",
+            pre_entries=[],
+            requested_hw="H100",
+        )
+        assert reusable_none is False
+        assert "rc-timeout-unknown" in sb2._pending_stop_sessions
+    finally:
+        sb2._pending_stop_sessions.clear()
+        sb2.close()
+
+    # 4. Serious #3b: If `config.session_name` is already in `_pending_stop_sessions`,
+    # `_ensure_session()` rotates to a fresh `rc-<hex>` so `colab new` never overwrites it!
+    vm_rot = tmp_path / "vm_rot" / "content"
+    vm_rot.mkdir(parents=True)
+    log_rot = tmp_path / "rot_calls.jsonl"
+    fake_rot = tmp_path / "fake_rot.py"
+    fake_rot.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_rot)!r})
+LOG = pathlib.Path({str(log_rot)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.stdout.write("[stuck-sess] ep-stuck | Hardware: H100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    assert sess != "stuck-sess" and sess.startswith("rc-"), f"Overwrote pending stop session: {{sess}}"
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_rot = tmp_path / "colab_rot"
+    bin_rot.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_rot}" "$@"\n', encoding="utf-8")
+    bin_rot.chmod(0o755)
+
+    sb_rot = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_rot),
+            session_name="stuck-sess",
+            gpu="L4",
+            gpu_fallbacks=(),
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_rot",
+    )
+    sb_rot._record_pending_stop("stuck-sess")
+    try:
+        r_rot = sb_rot.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_rot.returncode == 0, r_rot.stderr
+        assert sb_rot._active_session is not None
+        assert sb_rot._active_session != "stuck-sess"
+        assert sb_rot._active_session.startswith("rc-")
+    finally:
+        sb_rot.close()
+
+
+def test_colab_drive_manifest_sync_guard_fuse_oserror_and_project_setup_sh_detection(
+    tmp_path: Path,
+) -> None:
+    from researchclaw.experiment.colab_sandbox import COLAB_WORKER_TEMPLATE
+
+    # 1. Worker template compiles cleanly as valid Python and contains manifest + OSError guards
+    compile(COLAB_WORKER_TEMPLATE, "<colab_worker_template>", "exec")
+    assert "expected_files" in COLAB_WORKER_TEMPLATE
+    assert "st_size != int(exp_size)" in COLAB_WORKER_TEMPLATE
+    assert "except OSError as" in COLAB_WORKER_TEMPLATE
+
+    # 2. Staging project with `setup.sh` and nested files (while `config.setup_script == ""`)
+    # MUST set `has_setup_script=True`, `setup_timeout_sec=900`, align `_effective_setup_timeout_sec(staging)`,
+    # and populate `expected_files` manifest with exact byte sizes!
+    drive_root = tmp_path / "DriveManifest"
+    drive_root.mkdir()
+    sb = ColabDriveSandbox(
+        ColabDriveConfig(
+            drive_root=str(drive_root),
+            poll_interval_sec=1,
+            timeout_sec=120,
+            setup_script="",
+        ),
+        tmp_path / "w_manifest",
+    )
+    staging = tmp_path / "st_manifest"
+    (staging / "pkg").mkdir(parents=True)
+    main_bytes = b"from pkg.helper import VAL\nprint(f'proxy_score: {VAL}')\n"
+    helper_bytes = b"VAL = 0.942\n"
+    setup_bytes = b"#!/bin/bash\necho from_project_setup\n"
+    (staging / "main.py").write_bytes(main_bytes)
+    (staging / "pkg" / "helper.py").write_bytes(helper_bytes)
+    (staging / "setup.sh").write_bytes(setup_bytes)
+
+    assert sb._effective_setup_timeout_sec() == 0
+    assert sb._effective_setup_timeout_sec(staging) == 900
+    sb._write_task_spec(
+        staging, entry_point="main.py", timeout_sec=120, args=None, env_overrides=None
+    )
+    spec = json.loads((staging / "_rc_task_spec.json").read_text(encoding="utf-8"))
+    assert spec["has_setup_script"] is True
+    assert spec["setup_timeout_sec"] == 900
+    assert spec["expected_files"] == {
+        "main.py": len(main_bytes),
+        "pkg/helper.py": len(helper_bytes),
+        "setup.sh": len(setup_bytes),
+    }
+
+    # 3. Execute the actual rendered COLAB_WORKER_TEMPLATE loop (with stubbed google.colab.drive
+    # and bounded sleep counter) to verify:
+    #   (a) transient OSError on PENDING.iterdir() does not crash the worker,
+    #   (b) incomplete/partial-size manifest file delays claiming (task stays in pending/),
+    #   (c) once all manifest files reach exact byte sizes, task runs setup.sh + main.py cleanly!
+    import shutil
+    import types
+
+    pending = drive_root / "pending"
+    running = drive_root / "running"
+    done = drive_root / "done"
+    for d in (pending, running, done):
+        d.mkdir(parents=True, exist_ok=True)
+    td = pending / "rc-manifest-1"
+    shutil.copytree(staging, td)
+    # Truncate nested helper.py to simulate mid-sync Drive file while _READY is already present
+    (td / "pkg" / "helper.py").write_bytes(b"VAL = ")
+    (td / "_READY").write_text("1\n", encoding="utf-8")
+
+    worker_src = ColabDriveSandbox._render_worker_source(str(drive_root))
+
+    class _StopWorker(BaseException):
+        pass
+
+    poll_state = {"ticks": 0, "raised_fuse": False}
+    orig_iterdir = Path.iterdir
+
+    def _flaky_iterdir(self_p: Path):
+        if self_p == pending and not poll_state["raised_fuse"]:
+            poll_state["raised_fuse"] = True
+            raise OSError("Simulated transient Drive FUSE EIO")
+        return orig_iterdir(self_p)
+
+    def _step_sleep(_sec: float) -> None:
+        poll_state["ticks"] += 1
+        if poll_state["ticks"] == 1:
+            # After tick 1 (FUSE error recovered), task is still in pending
+            assert td.exists()
+        elif poll_state["ticks"] == 2:
+            # After tick 2 (helper.py still truncated), worker MUST NOT have claimed td!
+            assert td.exists()
+            assert not (done / "rc-manifest-1").exists()
+            # Now complete syncing helper.py to exact manifest size
+            (td / "pkg" / "helper.py").write_bytes(helper_bytes)
+        elif poll_state["ticks"] >= 3:
+            raise _StopWorker()
+
+    fake_colab_mod = types.ModuleType("google.colab")
+    fake_drive_obj = types.SimpleNamespace(mount=lambda *_a, **_kw: None)
+    fake_colab_mod.drive = fake_drive_obj  # type: ignore[attr-defined]
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.colab = fake_colab_mod  # type: ignore[attr-defined]
+
+    old_google = sys.modules.get("google")
+    old_gcolab = sys.modules.get("google.colab")
+    orig_sleep = time.sleep
+    sys.modules["google"] = fake_google_mod
+    sys.modules["google.colab"] = fake_colab_mod
+    try:
+        Path.iterdir = _flaky_iterdir  # type: ignore[method-assign]
+        time.sleep = _step_sleep  # type: ignore[assignment]
+        ns: dict[str, object] = {}
+        try:
+            exec(compile(worker_src, "<colab_worker_test>", "exec"), ns)
+        except _StopWorker:
+            pass
+    finally:
+        Path.iterdir = orig_iterdir  # type: ignore[method-assign]
+        time.sleep = orig_sleep  # type: ignore[assignment]
+        if old_google is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = old_google
+        if old_gcolab is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = old_gcolab
+
+    assert poll_state["raised_fuse"] is True
+    assert not td.exists()
+    done_task = done / "rc-manifest-1"
+    assert (done_task / "_DONE_READY").is_file()
+    res_obj = json.loads((done_task / "result.json").read_text(encoding="utf-8"))
+    assert res_obj["returncode"] == 0, res_obj
+    assert "proxy_score: 0.942" in res_obj["stdout"]
