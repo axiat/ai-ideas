@@ -2558,3 +2558,383 @@ def test_colab_drive_manifest_sync_guard_fuse_oserror_and_project_setup_sh_detec
     res_obj = json.loads((done_task / "result.json").read_text(encoding="utf-8"))
     assert res_obj["returncode"] == 0, res_obj
     assert "proxy_score: 0.942" in res_obj["stdout"]
+
+
+def test_colab_cli_dead_owned_keep_alive_rotation_and_attach_probe_pre_entries_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+
+    monkeypatch.setattr(ccs_mod, "_ATTACH_PROBE_RETRY_BACKOFF_SEC", (0.01,))
+
+    proj = tmp_path / "proj_rev"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.93')\n", encoding="utf-8")
+
+    # 1. Owned session under keep_alive=True + explicit session_name & state_file (run_cycle Eval 1):
+    # If the newly provisioned session dies during upload while still listed in state_file,
+    # `_invalidate_dead_session()` MUST record it in `_invalidated_owned_sessions` so Attempt 2
+    # NEVER re-attaches to the dead session or overwrites it, and instead provisions a fresh `rc-<hex>`!
+    vm_dir = tmp_path / "vm_owned_dead" / "content"
+    vm_dir.mkdir(parents=True)
+    store_fp = tmp_path / "owned_dead_store.json"
+    calls_fp = tmp_path / "owned_dead_calls.jsonl"
+    fake_py = tmp_path / "fake_owned_dead.py"
+    fake_py.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_dir)!r})
+STORE = pathlib.Path({str(store_fp)!r})
+LOG = pathlib.Path({str(calls_fp)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+data = json.loads(STORE.read_text(encoding="utf-8")) if STORE.exists() else {{}}
+if sub == "sessions":
+    for name, ep in data.items():
+        sys.stdout.write(f"[{{name}}] {{ep}} | Hardware: L4 | Shape: Standard | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    assert sess not in data, f"Overwrote existing session handle: {{sess}}"
+    data[sess] = f"ep-{{sess}}"
+    STORE.write_text(json.dumps(data), encoding="utf-8")
+    sys.exit(0)
+if sub == "upload":
+    if sess == "rc-r1-deadown":
+        # Session died (401) while still listed in STORE!
+        sys.stderr.write("[colab] 401 Client Error: session died\\n")
+        sys.exit(1)
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_od = tmp_path / "colab_od"
+    bin_od.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+    bin_od.chmod(0o755)
+
+    sb_od = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_od),
+            session_name="rc-r1-deadown",
+            gpu="L4",
+            gpu_fallbacks=(),
+            keep_alive=True,
+            state_file=str(tmp_path / "round_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_od",
+    )
+    try:
+        res_od = sb_od.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert res_od.returncode == 0, res_od.stderr
+        assert "rc-r1-deadown" in sb_od._invalidated_owned_sessions
+        assert sb_od._active_session is not None
+        assert sb_od._active_session != "rc-r1-deadown"
+        assert sb_od._active_session.startswith("rc-")
+    finally:
+        sb_od.close()
+
+    # 2. Attach probe snapshot fallback: if attach probe confirms `user-new` is absent from
+    # explicit state_file, then the immediate pre-`colab new` `_list_session_entries()` fails (`None`),
+    # and `colab new -s user-new` times out leaving `[user-new] ep-leaked-h100`, reconciliation
+    # MUST use the attach-probe snapshot to prove `ep-leaked-h100` is newly created and STOP it!
+    sb_fb = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_od),
+            session_name="user-new",
+            gpu="H100",
+            gpu_fallbacks=(),
+            high_mem=False,
+            keep_alive=True,
+            state_file=str(tmp_path / "fb_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_fb",
+    )
+    list_calls = {"n": 0}
+    stopped_fb: list[str] = []
+
+    def _flaky_list_entries(**_kw: object) -> list[tuple[str, str, str]] | None:
+        list_calls["n"] += 1
+        if list_calls["n"] == 1:
+            return None  # Transient pre-new failure
+        return [("other-vm", "ep-other", "T4"), ("user-new", "ep-leaked-h100", "H100")]
+
+    monkeypatch.setattr(
+        sb_fb,
+        "_probe_existing_sessions_stdout",
+        lambda **_kw: "[other-vm] ep-other | Hardware: T4 | Shape: Standard | Variant: GPU\n",
+    )
+    monkeypatch.setattr(sb_fb, "_list_session_entries", _flaky_list_entries)
+    monkeypatch.setattr(
+        sb_fb,
+        "_stop_session_checked",
+        lambda s, **_kw: (stopped_fb.append(s) or True),
+    )
+
+    def _timeout_new(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "new":
+            raise subprocess.TimeoutExpired(cmd=["colab", *sub_args], timeout=180)
+        return subprocess.CompletedProcess(args=["colab", *sub_args], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sb_fb, "_run_colab", _timeout_new)
+    try:
+        with pytest.raises(RuntimeError, match="Failed to provision Colab session"):
+            sb_fb._ensure_session()
+        assert stopped_fb == ["user-new"]
+    finally:
+        sb_fb.close()
+
+    # 3. Consistency check: when BOTH pre_entries is None AND post_entries is None for a
+    # potentially pre-existing named session on a non-ephemeral store, do NOT queue pending stop
+    # (just rotate), whereas for a fresh `rc-<hex>` name DO conservatively queue pending stop!
+    sb_sym = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_od),
+            session_name="user-existing",
+            keep_alive=False,
+            state_file=str(tmp_path / "shared_store.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_sym",
+    )
+    monkeypatch.setattr(sb_sym, "_list_session_entries", lambda **_kw: None)
+    try:
+        assert sb_sym._reconcile_timed_out_allocation("user-existing", pre_entries=None) is False
+        assert "user-existing" not in sb_sym._pending_stop_sessions
+        assert sb_sym._reconcile_timed_out_allocation("rc-fresh123", pre_entries=None) is False
+        assert "rc-fresh123" in sb_sym._pending_stop_sessions
+    finally:
+        sb_sym._pending_stop_sessions.clear()
+        sb_sym.close()
+
+
+def test_colab_drive_mac_fuse_oserror_resilience_worker_rename_retry_and_acp_single_dash_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    # 1. Mac-side `_submit_and_wait` and `_collect_result` survive transient Drive FUSE OSError!
+    drive_root = tmp_path / "DriveFuseMac"
+    drive_root.mkdir()
+    sb = ColabDriveSandbox(
+        ColabDriveConfig(
+            drive_root=str(drive_root),
+            poll_interval_sec=0.02,  # type: ignore[arg-type]
+            timeout_sec=5,
+            setup_script="",
+        ),
+        tmp_path / "w_fuse_mac",
+    )
+    staging = tmp_path / "st_fuse_mac"
+    staging.mkdir()
+    (staging / "main.py").write_text("print('proxy_score: 0.97')\n", encoding="utf-8")
+    sb._write_task_spec(staging, entry_point="main.py", timeout_sec=5, args=None, env_overrides=None)
+
+    done_dir = sb.done_dir / "rc-fuse-mac-1"
+    ready_pending = sb.pending_dir / "rc-fuse-mac-1" / "_READY"
+    orig_exists = Path.exists
+    orig_is_file = Path.is_file
+    state = {"exists_errs": 0, "isfile_errs": 0, "created": False}
+
+    def _flaky_exists(self_p: Path) -> bool:
+        if self_p == done_dir and orig_exists(ready_pending):
+            if not state["created"]:
+                state["created"] = True
+                done_dir.mkdir(parents=True, exist_ok=True)
+                (done_dir / "result.json").write_text(
+                    json.dumps({"returncode": 0, "stdout": "proxy_score: 0.97\n", "stderr": ""}),
+                    encoding="utf-8",
+                )
+                (done_dir / "_DONE_READY").write_text("1\n", encoding="utf-8")
+            if state["exists_errs"] == 0:
+                state["exists_errs"] += 1
+                raise OSError("Simulated Mac Drive FUSE ESTALE on exists()")
+        return orig_exists(self_p)
+
+    def _flaky_is_file(self_p: Path) -> bool:
+        if self_p == (done_dir / "_DONE_READY") and state["isfile_errs"] == 0:
+            state["isfile_errs"] += 1
+            raise OSError("Simulated Mac Drive FUSE EIO on is_file()")
+        return orig_is_file(self_p)
+
+    monkeypatch.setattr(Path, "exists", _flaky_exists)
+    monkeypatch.setattr(Path, "is_file", _flaky_is_file)
+    res_mac = sb._submit_and_wait(staging, "rc-fuse-mac-1", timeout_sec=5)
+    monkeypatch.undo()
+    assert res_mac.returncode == 0, res_mac.stderr
+    assert pytest.approx(res_mac.metrics["proxy_score"], rel=1e-5) == 0.97
+    assert state["exists_errs"] == 1
+    assert state["isfile_errs"] == 1
+
+    # 2. Worker template retries transient OSError on `run_dir.rename(done_dir)` and rejects `..` manifest keys!
+    dr2 = tmp_path / "DriveRenameRetry"
+    for sub in ("pending", "running", "done"):
+        (dr2 / sub).mkdir(parents=True, exist_ok=True)
+
+    # Bad manifest task with `..` traversal must stay unclaimed in pending/
+    bad_td = dr2 / "pending" / "rc-bad-manifest"
+    bad_td.mkdir()
+    (bad_td / "main.py").write_text("print('bad')\n", encoding="utf-8")
+    (bad_td / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py", "expected_files": {"../escape.txt": 1}}),
+        encoding="utf-8",
+    )
+    (bad_td / "_READY").write_text("1\n", encoding="utf-8")
+
+    # Good task whose `run_dir.rename(done_dir)` hits transient OSError once, then succeeds on retry!
+    good_td = dr2 / "pending" / "rc-good-retry"
+    good_td.mkdir()
+    good_main = b"print('proxy_score: 0.985')\n"
+    (good_td / "main.py").write_bytes(good_main)
+    (good_td / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py", "expected_files": {"main.py": len(good_main)}}),
+        encoding="utf-8",
+    )
+    (good_td / "_READY").write_text("1\n", encoding="utf-8")
+
+    worker_src = ColabDriveSandbox._render_worker_source(str(dr2))
+
+    class _StopW(BaseException):
+        pass
+
+    rn_state = {"done_rename_fails": 0, "outer_sleeps": 0}
+    orig_rename = Path.rename
+    orig_sleep = time.sleep
+
+    def _flaky_rename(self_p: Path, target: Path) -> Path:
+        if target == (dr2 / "done" / "rc-good-retry") and rn_state["done_rename_fails"] == 0:
+            rn_state["done_rename_fails"] += 1
+            raise OSError("Simulated FUSE rename EBUSY")
+        return orig_rename(self_p, target)
+
+    def _fast_sleep(sec: float) -> None:
+        if sec >= 5:
+            rn_state["outer_sleeps"] += 1
+            if rn_state["outer_sleeps"] >= 1:
+                raise _StopW()
+
+    fake_colab_mod = types.ModuleType("google.colab")
+    fake_colab_mod.drive = types.SimpleNamespace(mount=lambda *_a, **_kw: None)  # type: ignore[attr-defined]
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.colab = fake_colab_mod  # type: ignore[attr-defined]
+    old_g = sys.modules.get("google")
+    old_gc = sys.modules.get("google.colab")
+    sys.modules["google"] = fake_google_mod
+    sys.modules["google.colab"] = fake_colab_mod
+    try:
+        Path.rename = _flaky_rename  # type: ignore[method-assign]
+        time.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            exec(compile(worker_src, "<colab_worker_rename_test>", "exec"), {})
+        except _StopW:
+            pass
+    finally:
+        Path.rename = orig_rename  # type: ignore[method-assign]
+        time.sleep = orig_sleep  # type: ignore[assignment]
+        if old_g is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = old_g
+        if old_gc is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = old_gc
+
+    assert rn_state["done_rename_fails"] == 1
+    assert bad_td.exists() and not (dr2 / "done" / "rc-bad-manifest").exists()
+    good_done = dr2 / "done" / "rc-good-retry"
+    assert (good_done / "_DONE_READY").is_file()
+    good_res = json.loads((good_done / "result.json").read_text(encoding="utf-8"))
+    assert good_res["returncode"] == 0
+    assert "proxy_score: 0.985" in good_res["stdout"]
+
+    # 3. ACPClient single-dash `-gemini-dir` Go flag recognition & `--` boundary enforcement
+    argv_log = tmp_path / "sd_argv.json"
+    srv = tmp_path / "sd_agy.py"
+    srv.write_text(
+        f"""
+import json, pathlib, sys
+pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}) + "\\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s1", "models": {{"currentModelId": "m"}}}}}}) + "\\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    agy_wrap = tmp_path / "agy"
+    agy_wrap.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{srv}" "$@"\n', encoding="utf-8")
+    agy_wrap.chmod(0o755)
+
+    c_sd = ACPClient(
+        ACPConfig(
+            agent=str(agy_wrap),
+            cwd=str(tmp_path),
+            transport="stdio",
+            args=("acp", "--stdio", "-gemini-dir", str(tmp_path / "custom_sd")),
+            timeout_sec=10,
+        )
+    )
+    try:
+        ok, _ = c_sd.preflight()
+        assert ok
+        assert c_sd._stdio_gemini_dir is None
+    finally:
+        c_sd.close()
+    sd_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--gemini-dir" not in sd_argv
+    assert "-gemini-dir" in sd_argv
+
+    c_dash = ACPClient(
+        ACPConfig(
+            agent=str(agy_wrap),
+            cwd=str(tmp_path),
+            transport="stdio",
+            args=("acp", "--stdio", "--", "--gemini-dir", "positional"),
+            timeout_sec=10,
+        )
+    )
+    try:
+        ok2, _ = c_dash.preflight()
+        assert ok2
+        assert c_dash._stdio_gemini_dir is not None
+    finally:
+        c_dash.close()
+    dash_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    dash_pos = dash_argv.index("--")
+    assert "--gemini-dir" in dash_argv[:dash_pos]

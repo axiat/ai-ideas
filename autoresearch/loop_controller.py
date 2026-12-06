@@ -833,7 +833,10 @@ def _record_colab_session_tracker(
     ]
     invalidated = {
         str(s)
-        for s in (getattr(sandbox, "_invalidated_attached_sessions", ()) or ())
+        for s in (
+            *(getattr(sandbox, "_invalidated_attached_sessions", ()) or ()),
+            *(getattr(sandbox, "_invalidated_owned_sessions", ()) or ()),
+        )
         if s
     }
     pending_set = set(pending)
@@ -1497,6 +1500,7 @@ def run_cycle(
 
         round_shared_colab_session: str | None = None
         round_shared_state_file: pathlib.Path | None = None
+        round_assigned_sessions: list[str] = []
         round_session_tracker: dict[str, list[str]] = {
             "active_sessions": [],
             "pending_stop_sessions": [],
@@ -1515,6 +1519,7 @@ def run_cycle(
                 work_dir / f"_round_{cycle_id}_{round_idx}_colab_sessions.json"
             )
             eff_colab_session = round_shared_colab_session
+            round_assigned_sessions.append(round_shared_colab_session)
             eff_colab_keep = True
 
         pass_eval_output_dir = (
@@ -1563,7 +1568,13 @@ def run_cycle(
                     if active_tracked:
                         eff_colab_session = active_tracked[-1]
                     elif eff_colab_session in pending_tracked:
-                        eff_colab_session = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
+                        used_names = pending_tracked | set(round_assigned_sessions)
+                        while True:
+                            cand_sess = f"rc-r{round_idx}-{uuid.uuid4().hex[:6]}"
+                            if cand_sess not in used_names:
+                                break
+                        eff_colab_session = cand_sess
+                        round_assigned_sessions.append(cand_sess)
                 eval_results.append(res)
                 dec = str(res.get("decision") or "PIVOT").upper()
                 counts[dec] = counts.get(dec, 0) + 1
@@ -1594,7 +1605,7 @@ def run_cycle(
                 failed_stops: list[str] = []
                 for sess_to_stop in dict.fromkeys(
                     [
-                        round_shared_colab_session,
+                        *round_assigned_sessions,
                         *(round_session_tracker.get("active_sessions") or ()),
                         *(round_session_tracker.get("pending_stop_sessions") or ()),
                     ]

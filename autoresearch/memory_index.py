@@ -417,9 +417,11 @@ def search_memory(
     top_k: int = 5,
     only_awr_ready: bool = False,
     include_revised: bool = False,
+    exclude_item_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Hybrid BM25 + dense cosine RRF retrieval with bounded output footprint."""
     top_k = max(1, min(int(top_k), 20))
+    excluded = frozenset(exclude_item_ids) if exclude_item_ids else frozenset()
     if not pathlib.Path(db_path).is_file():
         return []
 
@@ -437,9 +439,17 @@ def search_memory(
             params: list[Any] = [fts_expr]
             if only_awr_ready:
                 sql += " AND m.awr_ready = 1"
-            sql += " ORDER BY bm25(memory_fts) LIMIT 200"
-            for rank, row in enumerate(conn.execute(sql, params), start=1):
-                fts_ranks[row["item_id"]] = rank
+            sql += " ORDER BY bm25(memory_fts) LIMIT ?"
+            params.append(200 + len(excluded) if excluded else 200)
+            rank = 0
+            for row in conn.execute(sql, params):
+                iid = row["item_id"]
+                if iid in excluded:
+                    continue
+                rank += 1
+                fts_ranks[iid] = rank
+                if rank >= 200:
+                    break
 
         q_blob, q_norm = embed_text(query)
         q_vec = array.array("f")
@@ -451,14 +461,17 @@ def search_memory(
         scored_dense: list[tuple[float, str]] = []
         if q_norm > 0.0:
             for row in conn.execute(vec_sql):
+                iid = row["item_id"]
+                if iid in excluded:
+                    continue
                 sim = _cosine(q_vec, row["vector"], row["norm"])
                 if sim > 0.01:
-                    scored_dense.append((sim, row["item_id"]))
+                    scored_dense.append((sim, iid))
         scored_dense.sort(reverse=True)
         dense_ranks = {item_id: rank for rank, (_, item_id) in enumerate(scored_dense[:200], start=1)}
         dense_sims = {item_id: sim for sim, item_id in scored_dense[:200]}
 
-        candidate_ids = set(fts_ranks) | set(dense_ranks)
+        candidate_ids = (set(fts_ranks) | set(dense_ranks)) - excluded
         if not candidate_ids:
             return []
 

@@ -4,17 +4,17 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "researchclaw/experiment/colab_cli_sandbox.py": "8f44ffefc86c41ad5f9b7ebeefc9f055565b03c0c20ed449aa158cbdd79f1bdd",
-        "tests/test_agy_acp_and_ssh3.py": "43d75300a829750fef0dcd495ac79a2a0e00d177d6859a78546e27cefc31b159"
+        "researchclaw/experiment/colab_cli_sandbox.py": "0ad4b7791179ed24d243540992e96dd88eb71587680f4d178c1933032a006cae",
+        "tests/test_agy_acp_and_ssh3.py": "8329390c2d2ad09d0734b74819f9311366f95177d37b2a1e75be22c13127d380"
       },
       "patch_file": "autoresearchclaw.patch",
-      "patch_sha256": "adaa2fc018d369109bd4e7901dba205ce5ef42378ff6462653040741bef7b24c",
+      "patch_sha256": "a46eb7d17e5a2ea0dda61454e58935e2a9e5b8a0468849c30dbfd3f74c84d1af",
       "patched_files": {
         "researchclaw/config.py": "f9ca860e7a40974cbdc4fc90ddfe9bc70460e3905ea2403dc2252ce085ce1324",
-        "researchclaw/experiment/colab_sandbox.py": "58089f490c799f32d7657369163db6c2aeba4c1854e8338f6346a371cd0e06aa",
+        "researchclaw/experiment/colab_sandbox.py": "733ee517823e947bf78da67279c1b8766346b48bf61aa50963a602fce74e12dc",
         "researchclaw/experiment/factory.py": "a806b62e018b50eb4c1ff52ab7ba0d9ffd9d8e744722e69158143005199cf95c",
         "researchclaw/experiment/ssh_sandbox.py": "1fd4151fd5b959f52d832088d2ac5a1e4d7da73c739dd774a50ce054911ec5ea",
-        "researchclaw/llm/acp_client.py": "d6fd8342f7e1b8a2604a8304482268b2370b23bfc7f137d863e2b197ef24e1cb",
+        "researchclaw/llm/acp_client.py": "421f7ed85206f5286f0d0b081699eb7256293c865a9abe932b7065ce534fceda",
         "researchclaw/pipeline/runner.py": "36235fb113fad41d7757861d537fd6a080953720d0ae0714181aca96be58c852"
       },
       "rel_path": "external/autoresearchclaw",

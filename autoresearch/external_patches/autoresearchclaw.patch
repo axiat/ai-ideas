@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..d90ae46 100644
+index eec6ad7..d47a772 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -231,7 +231,7 @@ index eec6ad7..d90ae46 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -54,83 +66,315 @@ print(f"Worker ready. Watching {PENDING}")
+@@ -54,83 +66,327 @@ print(f"Worker ready. Watching {PENDING}")
  print("Press Ctrl+C or stop the cell to quit.\\n")
  
  while True:
@@ -321,7 +321,12 @@ index eec6ad7..d90ae46 100644
 +            if isinstance(expected_files, dict):
 +                manifest_ready = True
 +                for rel_p, exp_size in expected_files.items():
-+                    cand_fp = task_dir / str(rel_p)
++                    rel_s = str(rel_p)
++                    rel_path = Path(rel_s)
++                    if not rel_s or rel_path.is_absolute() or ".." in rel_path.parts:
++                        manifest_ready = False
++                        break
++                    cand_fp = task_dir / rel_path
 +                    try:
 +                        if not cand_fp.is_file() or cand_fp.stat().st_size != int(exp_size):
 +                            manifest_ready = False
@@ -444,10 +449,17 @@ index eec6ad7..d90ae46 100644
 +            tmp_res = run_dir / "result.json.tmp"
 +            tmp_res.write_text(json.dumps(result), encoding="utf-8")
 +            os.replace(tmp_res, run_dir / "result.json")
-+            if done_dir.exists():
-+                import shutil as _sh2
-+                _sh2.rmtree(done_dir, ignore_errors=True)
-+            run_dir.rename(done_dir)
++            for _rn_try in range(3):
++                try:
++                    if done_dir.exists():
++                        import shutil as _sh2
++                        _sh2.rmtree(done_dir, ignore_errors=True)
++                    run_dir.rename(done_dir)
++                    break
++                except OSError:
++                    if _rn_try == 2:
++                        raise
++                    time.sleep(1)
 +            (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
 +            print(f"[{task_id}] Done (exit {result['returncode']})")
 +        except OSError as _task_fuse_err:
@@ -605,7 +617,7 @@ index eec6ad7..d90ae46 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +393,7 @@ class ColabDriveSandbox:
+@@ -149,6 +405,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -613,7 +625,7 @@ index eec6ad7..d90ae46 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +450,19 @@ class ColabDriveSandbox:
+@@ -205,8 +462,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -633,7 +645,7 @@ index eec6ad7..d90ae46 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +470,82 @@ class ColabDriveSandbox:
+@@ -214,26 +482,82 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -724,7 +736,7 @@ index eec6ad7..d90ae46 100644
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -245,13 +557,63 @@ class ColabDriveSandbox:
+@@ -245,13 +569,63 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -789,7 +801,7 @@ index eec6ad7..d90ae46 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,29 +624,47 @@ class ColabDriveSandbox:
+@@ -262,41 +636,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -824,16 +836,22 @@ index eec6ad7..d90ae46 100644
 -        shutil.copytree(staging, task_pending)
 +        task_done = self.done_dir / task_id
 +        for d in (task_stage_drive, task_pending, task_done):
-+            if d.exists():
-+                shutil.rmtree(d, ignore_errors=True)
++            try:
++                if d.exists():
++                    shutil.rmtree(d, ignore_errors=True)
++            except OSError:
++                pass
 +        try:
 +            shutil.copytree(staging, task_stage_drive)
 +            task_stage_drive.rename(task_pending)
 +            (task_pending / "_READY").write_text("1\n", encoding="utf-8")
 +        except Exception:
 +            for d in (task_stage_drive, task_pending):
-+                if d.exists():
-+                    shutil.rmtree(d, ignore_errors=True)
++                try:
++                    if d.exists():
++                        shutil.rmtree(d, ignore_errors=True)
++                except OSError:
++                    pass
 +            raise
          logger.info("Task %s submitted to %s", task_id, self.pending_dir)
  
@@ -849,25 +867,38 @@ index eec6ad7..d90ae46 100644
          poll_interval = self.config.poll_interval_sec
  
          start = time.monotonic()
-@@ -293,10 +673,14 @@ class ColabDriveSandbox:
+         while time.monotonic() - start < effective_timeout:
+-            if task_done.exists():
++            try:
++                done_ready = task_done.exists()
++            except OSError:
++                done_ready = False
++            if done_ready:
                  return self._collect_result(task_done, time.monotonic() - start)
              time.sleep(poll_interval)
  
 -        # Timeout — clean up pending task if still there
 +        # Final check in case result arrived right at the deadline; otherwise clean up
-+        if task_done.exists():
++        try:
++            done_final = task_done.exists()
++        except OSError:
++            done_final = False
++        if done_final:
 +            return self._collect_result(task_done, time.monotonic() - start)
 +
          elapsed = time.monotonic() - start
 -        if task_pending.exists():
 -            shutil.rmtree(task_pending)
 +        for d in (task_stage_drive, task_pending, task_done):
-+            if d.exists():
-+                shutil.rmtree(d, ignore_errors=True)
++            try:
++                if d.exists():
++                    shutil.rmtree(d, ignore_errors=True)
++            except OSError:
++                pass
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +697,79 @@ class ColabDriveSandbox:
+@@ -313,46 +726,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -909,8 +940,15 @@ index eec6ad7..d90ae46 100644
 -
 -        metrics = parse_metrics(stdout)
 +            while time.monotonic() < wait_deadline:
-+                ready_present = ready_file.is_file()
-+                if result_file.is_file():
++                try:
++                    ready_present = ready_file.is_file()
++                    has_result = result_file.is_file()
++                except OSError as exc:
++                    last_exc = exc
++                    first_valid_without_ready_at = None
++                    time.sleep(0.25)
++                    continue
++                if has_result:
 +                    try:
 +                        raw = result_file.read_text(encoding="utf-8")
 +                        if raw.strip():
@@ -933,16 +971,30 @@ index eec6ad7..d90ae46 100644
 +                        first_valid_without_ready_at = None
 +                time.sleep(0.25)
 +
-+            if data is None and first_valid_without_ready_at is not None and result_file.is_file():
++            if data is None and first_valid_without_ready_at is not None:
 +                try:
-+                    parsed_final = json.loads(result_file.read_text(encoding="utf-8"))
-+                    if isinstance(parsed_final, dict):
-+                        data = parsed_final
++                    if result_file.is_file():
++                        parsed_final = json.loads(result_file.read_text(encoding="utf-8"))
++                        if isinstance(parsed_final, dict):
++                            data = parsed_final
 +                except (json.JSONDecodeError, OSError) as exc:
 +                    last_exc = exc
 +
 +            if data is None:
-+                if not result_file.exists():
++                try:
++                    res_exists = result_file.exists()
++                except OSError as exc:
++                    last_exc = exc
++                    res_exists = False
++                if not res_exists:
++                    if last_exc is not None:
++                        return SandboxResult(
++                            returncode=-1,
++                            stdout="",
++                            stderr=f"Failed to read result.json: {last_exc}",
++                            elapsed_sec=elapsed,
++                            metrics={},
++                        )
 +                    return SandboxResult(
 +                        returncode=-1,
 +                        stdout="",
@@ -1088,7 +1140,7 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..b0608dc 100644
+index 20f0336..2622693 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,22 @@ Key advantage: a single persistent session maintains context across all
@@ -1644,22 +1696,22 @@ index 20f0336..b0608dc 100644
 +                iso_gemini,
 +            )
 +        elif is_agy:
++            raw_args = list(self.config.args)
++            dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
++            flag_args = raw_args[:dash_idx]
 +            has_gemini_dir = any(
-+                a in ("--gemini-dir", "--gemini_dir")
-+                or a.startswith(("--gemini-dir=", "--gemini_dir="))
-+                for a in self.config.args
++                a in ("--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir")
++                or a.startswith(
++                    ("--gemini-dir=", "--gemini_dir=", "-gemini-dir=", "-gemini_dir=")
++                )
++                for a in flag_args
 +            )
 +            if has_gemini_dir:
 +                default_args = tuple(self.config.args)
 +            else:
 +                iso_gemini = self._create_isolated_agy_gemini_dir()
 +                self._stdio_gemini_dir = iso_gemini
-+                raw_args = list(self.config.args)
-+                if "--" in raw_args:
-+                    dash_idx = raw_args.index("--")
-+                    raw_args[dash_idx:dash_idx] = ["--gemini-dir", iso_gemini]
-+                else:
-+                    raw_args.extend(["--gemini-dir", iso_gemini])
++                raw_args[dash_idx:dash_idx] = ["--gemini-dir", iso_gemini]
 +                default_args = tuple(raw_args)
 +        else:
 +            default_args = self.config.args or ("acp", "--stdio")

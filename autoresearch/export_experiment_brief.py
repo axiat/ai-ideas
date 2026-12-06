@@ -284,6 +284,7 @@ def export_from_compact_memory(
         top_k=search_cap,
         only_awr_ready=only_awr_ready,
         include_revised=True,
+        exclude_item_ids=excluded_ids if only_untested else None,
     )
     kw_lower = [
         k.strip().lower()
@@ -353,8 +354,10 @@ def list_untested_awr_candidates(
             parts: list[str] = []
             for kw in keywords:
                 pat = f"%{kw}%"
-                parts.append("m.theme LIKE ? OR m.revised_markdown LIKE ? OR m.summary LIKE ?")
-                params.extend([pat, pat, pat])
+                parts.append(
+                    "m.theme LIKE ? OR m.title LIKE ? OR m.revised_markdown LIKE ? OR m.summary LIKE ?"
+                )
+                params.extend([pat, pat, pat, pat])
             kw_clause = " AND (" + " OR ".join(parts) + ")"
 
         rows = conn.execute(

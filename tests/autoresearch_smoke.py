@@ -3029,6 +3029,295 @@ def get_harness(): return MiniLm()
             self.assertEqual(res_rel["repos"]["mini"]["patch_action"], "applied")
             self.assertEqual((fake_repo / "a.txt").read_text(encoding="utf-8"), "hello patched\n")
 
+    def test_run_cycle_rotated_session_cleanup_on_abort_and_only_untested_beyond_top20_and_title_kw(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from autoresearch.loop_controller import (
+            _record_colab_session_tracker,
+            evaluate_brief_with_autoresearchclaw,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. `_record_colab_session_tracker` removes `_invalidated_owned_sessions` from
+            # `active_sessions` and queues them in `pending_stop_sessions`.
+            tracker: dict[str, list[str]] = {
+                "active_sessions": ["rc-r1-dead"],
+                "pending_stop_sessions": [],
+            }
+
+            class _DeadOwnedSb:
+                _provisioned_sessions = ["rc-r1-dead", "rc-fresh-live"]
+                _pending_stop_sessions: list[str] = []
+                _invalidated_attached_sessions: set[str] = set()
+                _invalidated_owned_sessions = {"rc-r1-dead"}
+                _active_session = "rc-fresh-live"
+
+            _record_colab_session_tracker(
+                tracker,
+                _DeadOwnedSb(),
+                live_active_sess="rc-fresh-live",
+                has_active_attr=True,
+            )
+            self.assertEqual(tracker["active_sessions"], ["rc-fresh-live"])
+            self.assertEqual(tracker["pending_stop_sessions"], ["rc-r1-dead"])
+
+            # 2. In `run_cycle`, if Eval 1 fails leaving its round session in `pending_stop_sessions`
+            # so `eff_colab_session` rotates for Eval 2, and Eval 2 aborts with an exception before
+            # recording into `round_session_tracker`, `finally:` MUST still stop BOTH the original
+            # round session AND the rotated Eval 2 session!
+            pdir = root / "dom_rot"
+            pdir.mkdir()
+            (pdir / "cand.py").write_text("VAL = 1.0\n", encoding="utf-8")
+            (pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{root.as_posix()}"\n', encoding="utf-8"
+            )
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: dom_rot\n  mode: full-auto\n"
+                "research:\n  topic: dom_rot\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    colab_binary: colab\n    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            (pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class DomRot(HarnessPlugin):\n"
+                "    name = 'dom_rot'\n"
+                "    default_theme = 'Systems'\n"
+                "    default_goal = 'DomRot test'\n"
+                "    default_query = 'systems'\n"
+                "    awr_theme_keywords = ('Systems',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'score'\n"
+                "    metric_direction = 'maximize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='colab_cli'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='colab_cli'): return 'dom_rot'\n"
+                "    def target_repo_label(self, backend='colab_cli'): return 'dom_rot'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return 'dom_rot'\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw):\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        (d / 'main.py').write_text(\"print('score: 0.99')\\n\", encoding='utf-8')\n"
+                "        return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a > b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['score'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['score'])\n"
+                "def get_harness(): return DomRot()\n",
+                encoding="utf-8",
+            )
+            rot_plugin = load_harness(str(pdir))
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '```python\\nVAL = 2.0\\n```'}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "co_scientist.db"
+            cc = sqlite3.connect(str(cosci_db))
+            cc.executescript(schema_sql)
+            with cc:
+                cc.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_rot', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'DomRot test', '{}', '{}', 1000, 1.0)"
+                )
+                for idx in (1, 2):
+                    cc.execute(
+                        "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                        "VALUES (?, 's_rot', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', ?, 'Summary', 'Body', '', ?, 2, 'in_tournament')",
+                        (f"h_rot_{idx}", f"DomRot Hyp {idx}", 1400.0 - idx),
+                    )
+            cc.close()
+            mem_db = root / "rot_mem.sqlite3"
+            open_db(mem_db).close()
+
+            seen_sess: list[str] = []
+            stopped_sess: list[str] = []
+            call_num = {"n": 0}
+
+            class _FailOnceSb:
+                def __init__(self, sess_name: str) -> None:
+                    self._active_session = None
+                    self._provisioned_sessions: list[str] = []
+                    self._pending_stop_sessions = [sess_name]
+
+                def run_project(self, *_a: Any, **_kw: Any) -> Any:
+                    return type(
+                        "R",
+                        (),
+                        {
+                            "returncode": -1,
+                            "stdout": "",
+                            "stderr": "Failed to provision Colab session",
+                            "elapsed_sec": 0.1,
+                            "timed_out": True,
+                            "metrics": {},
+                        },
+                    )()
+
+                def close(self) -> None:
+                    pass
+
+            def _create_sb_side_effect(exp_cfg: Any, _wd: Any) -> Any:
+                call_num["n"] += 1
+                sname = str(exp_cfg.colab_cli.session_name)
+                seen_sess.append(sname)
+                if call_num["n"] == 1:
+                    return _FailOnceSb(sname)
+                # Eval 2 aborts abruptly before sandbox/tracker recording!
+                raise KeyboardInterrupt("simulated ctrl-c during eval 2")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch(
+                    "researchclaw.experiment.factory.create_sandbox",
+                    side_effect=_create_sb_side_effect,
+                ),
+                mock.patch(
+                    "researchclaw.experiment.colab_cli_sandbox.ColabCliSandbox.stop_named_session",
+                    side_effect=lambda _cfg, s: (stopped_sess.append(s) or True),
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cycle(
+                        harness=rot_plugin,
+                        backend="colab_cli",
+                        rounds=1,
+                        evals_per_round=2,
+                        max_iterations=1,
+                        reuse_untested=True,
+                        fallback_awr=False,
+                        db_path=mem_db,
+                        cosci_db=cosci_db,
+                        cycle_output_dir=root / "rot_cycle_out",
+                        ideate_fn=lambda *_a, **_kw: [],
+                        eval_fn=evaluate_brief_with_autoresearchclaw,
+                    )
+
+            self.assertEqual(len(seen_sess), 2)
+            self.assertNotEqual(seen_sess[0], seen_sess[1])
+            self.assertIn(seen_sess[0], stopped_sess)
+            self.assertIn(seen_sess[1], stopped_sess)
+
+            # 3. `export_from_compact_memory(..., only_untested=True)` MUST NOT starve when >20
+            # top-ranked rows are already tested/error-capped, AND `list_untested_awr_candidates()`
+            # MUST match domain keywords present in `m.title`!
+            big_db = root / "big_top20.sqlite3"
+            big_ledger = root / "big_ledger.tsv"
+            big_awr = root / "big_awr"
+            big_awr.mkdir()
+            rows_tsv = ["date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory"]
+            for i in range(1, 26):
+                row_num = i + 1
+                rows_tsv.append(
+                    f"2026-12-01\thunt\tVLA - Memory\tVLA episodic memory slot {i:02d}\taccept-w-rev\tR\tlow\tcat"
+                )
+                (big_awr / f"r{row_num:06d}.md").write_text(
+                    f"Status: ready\nOriginal Idea: VLA episodic memory slot {i:02d}\n\n"
+                    f"## Revised Idea\nVLA episodic memory slot design number {i:02d}.\n",
+                    encoding="utf-8",
+                )
+            # Row 27: keyword "VLA" ONLY in title (theme="General", body has no "VLA" / "robomme" / "memory" etc.)
+            rows_tsv.append(
+                "2026-12-02\thunt\tGeneral\tVLA Title-Only Match Idea\taccept-w-rev\tR\tlow\tcat"
+            )
+            (big_awr / "r000027.md").write_text(
+                "Status: ready\nOriginal Idea: VLA Title-Only Match Idea\n\n"
+                "## Revised Idea\nSparse temporal routing for sequential control.\n",
+                encoding="utf-8",
+            )
+            big_ledger.write_text("\n".join(rows_tsv) + "\n", encoding="utf-8")
+            build_compact_index(db_path=big_db, ledger_path=big_ledger, awr_dir=big_awr)
+
+            # Mark 22 of the 25 items as tested (PIVOT) or 3x ERROR-capped
+            for row_num in range(2, 24):
+                if row_num <= 21:
+                    record_empirical_outcome(
+                        run_id=f"r-big-{row_num}",
+                        item_id=f"ledger:r{row_num:06d}",
+                        domain="robomme",
+                        backend="ssh3",
+                        hypothesis_title=f"VLA episodic memory slot {row_num - 1:02d}",
+                        source_framework="ai-ideas-awr",
+                        target_repo="ssh3:/r",
+                        eval_mode="feature-proxy",
+                        stage15_decision="PIVOT",
+                        failure_diagnosis="tested",
+                        db_path=big_db,
+                    )
+                else:
+                    for err_i in range(3):
+                        record_empirical_outcome(
+                            run_id=f"r-big-err-{row_num}-{err_i}",
+                            item_id=f"ledger:r{row_num:06d}",
+                            domain="robomme",
+                            backend="ssh3",
+                            hypothesis_title=f"VLA episodic memory slot {row_num - 1:02d}",
+                            source_framework="ai-ideas-awr",
+                            target_repo="ssh3:/r",
+                            eval_mode="feature-proxy",
+                            stage15_decision="ERROR",
+                            failure_diagnosis="SSH timed out",
+                            db_path=big_db,
+                        )
+
+            untested_cm = export_from_compact_memory(
+                "VLA episodic memory slot",
+                db_path=big_db,
+                only_untested=True,
+                max_error_retries=3,
+                limit=5,
+                harness="robomme",
+            )
+            got_ids = {b["item_id"] for b in untested_cm}
+            self.assertTrue(
+                {"ledger:r000024", "ledger:r000025", "ledger:r000026"}.issubset(got_ids),
+                f"Expected untested items beyond top-20 excluded set, got: {got_ids}",
+            )
+            for row_num in range(2, 24):
+                self.assertNotIn(f"ledger:r{row_num:06d}", got_ids)
+
+            # Title-only domain keyword match is returned by list_untested_awr_candidates()
+            awr_title_only = list_untested_awr_candidates(
+                db_path=big_db,
+                limit=10,
+                harness="robomme",
+                theme_keywords=("VLA",),
+            )
+            self.assertIn("ledger:r000027", [b["item_id"] for b in awr_title_only])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -437,6 +437,7 @@ class ColabCliSandbox:
         self._session_setup_done: bool = False
         self._allocated_hardware: str = ""
         self._invalidated_attached_sessions: set[str] = set()
+        self._invalidated_owned_sessions: set[str] = set()
         self._provisioned_sessions: list[str] = []
         self._pending_stop_sessions: list[str] = []
         self._pending_stop_state_files: dict[str, Path | None] = {}
@@ -945,6 +946,8 @@ class ColabCliSandbox:
         self._allocated_hardware = ""
         if stale and not was_owned:
             self._invalidated_attached_sessions.add(stale)
+        elif stale and was_owned:
+            self._invalidated_owned_sessions.add(stale)
         if stale and self._colab_bin and was_owned:
             if not self.config.keep_alive:
                 if not self._stop_session_checked(stale, timeout_sec=30.0):
@@ -1020,13 +1023,17 @@ class ColabCliSandbox:
         except Exception:  # noqa: BLE001
             return None
 
-    def _fresh_session_name(self) -> str:
-        """Generate a unique `rc-<hex>` session name not colliding with pending/invalidated names."""
+    def _fresh_session_name(
+        self, *, exclude: set[str] | frozenset[str] = frozenset()
+    ) -> str:
+        """Generate a unique `rc-<hex>` session name not colliding with pending/invalidated/existing names."""
         while True:
             cand = f"rc-{uuid.uuid4().hex[:8]}"
             if (
                 cand not in self._pending_stop_sessions
                 and cand not in self._invalidated_attached_sessions
+                and cand not in self._invalidated_owned_sessions
+                and cand not in exclude
             ):
                 return cand
 
@@ -1104,6 +1111,17 @@ class ColabCliSandbox:
                     "Timed-out `colab new -s %s` and post-check `colab sessions` failed; "
                     "%s was pre-existing so not auto-stopping it, rotating session name.",
                     sess_name,
+                    sess_name,
+                )
+                return False
+            if (
+                pre_entries is None
+                and sess_name == self.config.session_name
+                and not self._ephemeral_state_file
+            ):
+                logger.warning(
+                    "Timed-out `colab new -s %s` with both pre-snapshot and post-check unavailable; "
+                    "refusing to queue potentially pre-existing named session for stop and rotating session name.",
                     sess_name,
                 )
                 return False
@@ -1237,15 +1255,18 @@ class ColabCliSandbox:
 
         # Attach to an existing user-managed or round-shared session if present.
         # Fail closed if `colab sessions` cannot confirm whether `session_name` exists.
+        attach_probe_entries: list[tuple[str, str, str]] | None = None
         if (
             self.config.session_name
             and self.config.session_name not in self._invalidated_attached_sessions
+            and self.config.session_name not in self._invalidated_owned_sessions
             and self.config.session_name not in self._pending_stop_sessions
         ):
             validate_colab_session_name(self.config.session_name)
             explicit_state = (getattr(self.config, "state_file", "") or "").strip()
             if explicit_state:
                 clean_list = self._probe_existing_sessions_stdout()
+                attach_probe_entries = _parse_session_entries(clean_list)
                 if _session_line_matches(clean_list, self.config.session_name):
                     self._active_session = self.config.session_name
                     self._owns_session = False
@@ -1264,6 +1285,8 @@ class ColabCliSandbox:
                 clean_def = self._probe_existing_sessions_stdout(
                     state_file_override=None
                 )
+                if self._state_file is None and self._use_default_store:
+                    attach_probe_entries = _parse_session_entries(clean_def)
                 if _session_line_matches(clean_def, self.config.session_name):
                     if (
                         not self._pending_stop_sessions
@@ -1297,11 +1320,15 @@ class ColabCliSandbox:
             self.config.session_name
             and self.config.session_name in self._invalidated_attached_sessions
         )
+        owned_invalidated = bool(
+            self.config.session_name
+            and self.config.session_name in self._invalidated_owned_sessions
+        )
         if attached_invalidated and not self.config.keep_alive:
             self._ensure_ephemeral_state_file()
         candidate_sess = (
             ""
-            if attached_invalidated
+            if (attached_invalidated or owned_invalidated)
             else (self.config.session_name or "")
         )
         if not candidate_sess or candidate_sess in self._pending_stop_sessions:
@@ -1325,6 +1352,13 @@ class ColabCliSandbox:
             last_detail = ""
             for shape_idx, use_high_mem in enumerate(shape_attempts):
                 pre_entries = self._list_session_entries()
+                if (
+                    pre_entries is None
+                    and idx == 0
+                    and shape_idx == 0
+                    and attach_probe_entries is not None
+                ):
+                    pre_entries = list(attach_probe_entries)
                 if pre_entries is not None and any(
                     name == sess_name for name, _ep, _hw in pre_entries
                 ):
@@ -1333,7 +1367,9 @@ class ColabCliSandbox:
                         "rotating to a fresh session name to avoid overwriting it.",
                         sess_name,
                     )
-                    sess_name = self._fresh_session_name()
+                    sess_name = self._fresh_session_name(
+                        exclude={name for name, _ep, _hw in pre_entries}
+                    )
 
                 new_args = ["new", "-s", sess_name]
                 if hw_kind == "gpu" and hw_val:
