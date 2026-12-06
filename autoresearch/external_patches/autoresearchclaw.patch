@@ -200,18 +200,21 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..27ab0cf 100644
+index eec6ad7..c5e3659 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
-@@ -20,6 +20,7 @@ from __future__ import annotations
+@@ -18,8 +18,10 @@ Requirements:
  
+ from __future__ import annotations
+ 
++import hashlib
  import json
  import logging
 +import os
  import shutil
  import time
  import uuid
-@@ -36,13 +37,24 @@ COLAB_WORKER_TEMPLATE = '''\
+@@ -36,13 +38,24 @@ COLAB_WORKER_TEMPLATE = '''\
  # Run this cell in Google Colab with GPU enabled.
  # It polls Google Drive for experiment tasks and executes them.
  
@@ -238,7 +241,7 @@ index eec6ad7..27ab0cf 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -50,87 +62,442 @@ DONE = DRIVE_ROOT / "done"
+@@ -50,87 +63,516 @@ DONE = DRIVE_ROOT / "done"
  for d in [PENDING, RUNNING, DONE]:
      d.mkdir(parents=True, exist_ok=True)
  
@@ -252,36 +255,16 @@ index eec6ad7..27ab0cf 100644
 -    for task_dir in sorted(PENDING.iterdir()):
 -        if not task_dir.is_dir():
 -            continue
--
--        task_id = task_dir.name
--        run_dir = RUNNING / task_id
--        done_dir = DONE / task_id
--
--        # Move to running
--        task_dir.rename(run_dir)
--        print(f"[{task_id}] Running...")
--
--        # Run setup.sh if present
--        setup_sh = run_dir / "setup.sh"
--        if setup_sh.exists():
--            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
--                           capture_output=True, timeout=300)
--
--        # Find entry point
--        entry = run_dir / "main.py"
--        if not entry.exists():
--            # Try first .py file
--            py_files = sorted(run_dir.glob("*.py"))
--            entry = py_files[0] if py_files else None
--
--        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
 +    try:
 +        pending_dirs = sorted(PENDING.iterdir())
 +    except OSError as _fuse_err:
 +        print(f"[worker] Transient Drive FUSE error listing {PENDING}: {_fuse_err}")
 +        time.sleep(5)
 +        continue
-+
+ 
+-        task_id = task_dir.name
+-        run_dir = RUNNING / task_id
+-        done_dir = DONE / task_id
 +    for task_dir in pending_dirs:
 +        try:
 +            if not task_dir.is_dir():
@@ -289,37 +272,16 @@ index eec6ad7..27ab0cf 100644
 +            if not (task_dir / "_READY").is_file():
 +                continue
  
--        if entry:
+-        # Move to running
+-        task_dir.rename(run_dir)
+-        print(f"[{task_id}] Running...")
 +            # Verify task spec, entry point, setup.sh, and full file manifest have finished Drive sync before claiming
 +            spec_peek_file = task_dir / "_rc_task_spec.json"
 +            if not spec_peek_file.is_file():
 +                continue
-             try:
--                cp = subprocess.run(
--                    ["python3", "-u", str(entry)],
--                    cwd=str(run_dir),
--                    capture_output=True, text=True,
--                    timeout=1800,  # 30 min max per experiment
--                )
--                result = {
--                    "returncode": cp.returncode,
--                    "stdout": cp.stdout,
--                    "stderr": cp.stderr,
--                }
--            except subprocess.TimeoutExpired as e:
--                result = {
--                    "returncode": -1,
--                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace"),
--                    "stderr": "Timed out after 1800s",
--                    "timed_out": True,
--                }
++            try:
 +                spec_peek = json.loads(spec_peek_file.read_text(encoding="utf-8"))
-             except Exception:
--                result = {
--                    "returncode": -1,
--                    "stdout": "",
--                    "stderr": traceback.format_exc(),
--                }
++            except Exception:
 +                continue
 +            if not isinstance(spec_peek, dict):
 +                continue
@@ -362,7 +324,12 @@ index eec6ad7..27ab0cf 100644
 +                    )
 +                continue
 +            _MANIFEST_WAIT_LOG.pop(task_dir.name, None)
-+
+ 
+-        # Run setup.sh if present
+-        setup_sh = run_dir / "setup.sh"
+-        if setup_sh.exists():
+-            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
+-                           capture_output=True, timeout=300)
 +            task_id = task_dir.name
 +            run_dir = RUNNING / task_id
 +            done_dir = DONE / task_id
@@ -373,16 +340,18 @@ index eec6ad7..27ab0cf 100644
 +                    _CLAIM_SKIP_LOG[task_id] = _now_c
 +                    print(f"[{task_id}] Skipping claim: {run_dir} already exists")
 +                continue
- 
--        # Write result and move to done
--        (run_dir / "result.json").write_text(json.dumps(result))
--        run_dir.rename(done_dir)
--        print(f"[{task_id}] Done (exit {result['returncode']})")
++
 +            # Move to running
 +            task_dir.rename(run_dir)
 +            _CLAIM_SKIP_LOG.pop(task_id, None)
 +            print(f"[{task_id}] Running...")
-+
+ 
+-        # Find entry point
+-        entry = run_dir / "main.py"
+-        if not entry.exists():
+-            # Try first .py file
+-            py_files = sorted(run_dir.glob("*.py"))
+-            entry = py_files[0] if py_files else None
 +            spec = dict(spec_peek)
 +            spec_file = run_dir / "_rc_task_spec.json"
 +            if spec_file.is_file():
@@ -392,15 +361,41 @@ index eec6ad7..27ab0cf 100644
 +                        spec = _loaded_spec
 +                except Exception:
 +                    pass
-+
+ 
+-        result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
 +            child_env = os.environ.copy()
 +            _raw_env = spec.get("env_vars")
 +            if isinstance(_raw_env, dict):
 +                for k, v in _raw_env.items():
 +                    child_env[str(k)] = str(v)
-+
+ 
+-        if entry:
 +            result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
-+            try:
+             try:
+-                cp = subprocess.run(
+-                    ["python3", "-u", str(entry)],
+-                    cwd=str(run_dir),
+-                    capture_output=True, text=True,
+-                    timeout=1800,  # 30 min max per experiment
+-                )
+-                result = {
+-                    "returncode": cp.returncode,
+-                    "stdout": cp.stdout,
+-                    "stderr": cp.stderr,
+-                }
+-            except subprocess.TimeoutExpired as e:
+-                result = {
+-                    "returncode": -1,
+-                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace"),
+-                    "stderr": "Timed out after 1800s",
+-                    "timed_out": True,
+-                }
+-            except Exception:
+-                result = {
+-                    "returncode": -1,
+-                    "stdout": "",
+-                    "stderr": traceback.format_exc(),
+-                }
 +                setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
 +            except (TypeError, ValueError):
 +                setup_timeout = 900
@@ -510,11 +505,9 @@ index eec6ad7..27ab0cf 100644
 +                try:
 +                    if not _done_res_fp.is_file():
 +                        return False
-+                    if not run_dir.exists():
-+                        return True
-+                    if allow_stale_run_dir:
-+                        return _done_res_fp.read_text(encoding="utf-8") == _res_json
-+                    return False
++                    if not allow_stale_run_dir and run_dir.exists():
++                        return False
++                    return _done_res_fp.read_text(encoding="utf-8") == _res_json
 +                except OSError:
 +                    return False
 +
@@ -543,14 +536,14 @@ index eec6ad7..27ab0cf 100644
 +                        if _done_already_has_result(allow_stale_run_dir=_attempted_rename):
 +                            _moved_to_done = True
 +                            break
-+                        if done_dir.exists():
++                        if not _attempted_rename and done_dir.exists():
 +                            shutil.rmtree(done_dir, ignore_errors=True)
 +                        _attempted_rename = True
 +                        run_dir.rename(done_dir)
 +                        _moved_to_done = True
 +                        break
 +                    except OSError:
-+                        if _done_already_has_result(allow_stale_run_dir=True):
++                        if _done_already_has_result(allow_stale_run_dir=_attempted_rename):
 +                            _moved_to_done = True
 +                            break
 +                        if _rn_try < 4:
@@ -570,7 +563,11 @@ index eec6ad7..27ab0cf 100644
 +                        if _fb_try == 4:
 +                            raise
 +                        time.sleep(1)
-+
+ 
+-        # Write result and move to done
+-        (run_dir / "result.json").write_text(json.dumps(result))
+-        run_dir.rename(done_dir)
+-        print(f"[{task_id}] Done (exit {result['returncode']})")
 +            for _dr_try in range(5):
 +                try:
 +                    (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
@@ -579,15 +576,15 @@ index eec6ad7..27ab0cf 100644
 +                    if _dr_try == 4:
 +                        raise
 +                    time.sleep(1)
-+
+ 
+-    time.sleep(10)
 +            if not _moved_to_done:
 +                shutil.rmtree(run_dir, ignore_errors=True)
 +            print(f"[{task_id}] Done (exit {result['returncode']})")
 +        except OSError as _task_fuse_err:
 +            print(f"[worker] Transient Drive FUSE error on {task_dir.name}: {_task_fuse_err}")
 +            continue
- 
--    time.sleep(10)
++
 +    time.sleep(5)
  '''
  
@@ -709,6 +706,82 @@ index eec6ad7..27ab0cf 100644
 +    return resolved, None
 +
 +
++def _atomic_write_bytes(output_path: Path, data: bytes) -> None:
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    tmp_path = output_path.parent / f".{output_path.name}.{uuid.uuid4().hex[:8]}.tmp"
++    try:
++        tmp_path.write_bytes(data)
++        os.replace(tmp_path, output_path)
++    except BaseException:
++        try:
++            tmp_path.unlink(missing_ok=True)
++        except OSError:
++            pass
++        raise
++
++
++def _write_if_sha256_differs(output_path: Path, content: str) -> bool:
++    expected_bytes = content.encode("utf-8")
++    expected_digest = hashlib.sha256(expected_bytes).digest()
++    if output_path.is_file():
++        try:
++            current_digest = hashlib.sha256(output_path.read_bytes()).digest()
++            if current_digest == expected_digest:
++                return False
++        except OSError:
++            pass
++    _atomic_write_bytes(output_path, expected_bytes)
++    return True
++
++
++def _find_worker_code_cell(cells: list[object]) -> dict[str, object] | None:
++    first_code: dict[str, object] | None = None
++    for cell in cells:
++        if not isinstance(cell, dict):
++            continue
++        meta = cell.get("metadata")
++        cell_type = cell.get("cell_type")
++        if (
++            isinstance(meta, dict)
++            and meta.get("id") == "rc_colab_drive_worker"
++            and cell_type in (None, "code")
++        ):
++            return cell
++        if first_code is None and cell_type == "code":
++            first_code = cell
++    return first_code
++
++
++def _sync_worker_ipynb(
++    output_path: Path, source: str, fallback_ipynb: str
++) -> bool:
++    if output_path.is_file():
++        try:
++            nb = json.loads(output_path.read_text(encoding="utf-8"))
++        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
++            nb = None
++        if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
++            target_cell = _find_worker_code_cell(nb["cells"])
++            if target_cell is not None:
++                raw_src = target_cell.get("source")
++                if isinstance(raw_src, list) and all(
++                    isinstance(part, str) for part in raw_src
++                ):
++                    existing_source: str | None = "".join(raw_src)
++                elif isinstance(raw_src, str):
++                    existing_source = raw_src
++                else:
++                    existing_source = None
++                if existing_source == source:
++                    return False
++                target_cell["source"] = source.splitlines(keepends=True)
++                updated_text = json.dumps(nb, indent=2) + "\n"
++                _atomic_write_bytes(output_path, updated_text.encode("utf-8"))
++                return True
++    _atomic_write_bytes(output_path, fallback_ipynb.encode("utf-8"))
++    return True
++
++
  class ColabDriveSandbox:
      """Execute experiments asynchronously via Google Drive + Colab worker.
  
@@ -738,7 +811,7 @@ index eec6ad7..27ab0cf 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +516,7 @@ class ColabDriveSandbox:
+@@ -149,6 +591,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -746,7 +819,7 @@ index eec6ad7..27ab0cf 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +573,19 @@ class ColabDriveSandbox:
+@@ -205,8 +648,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -766,7 +839,7 @@ index eec6ad7..27ab0cf 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +593,88 @@ class ColabDriveSandbox:
+@@ -214,25 +668,89 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -796,11 +869,8 @@ index eec6ad7..27ab0cf 100644
              )
 -        return True, f"Google Drive accessible at {root}"
 +        return True, f"Google Drive accessible at {queue_dir}"
- 
-     @staticmethod
--    def write_worker_notebook(output_path: Path) -> None:
--        """Write the Colab worker template to a file for the user to upload."""
--        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
++
++    @staticmethod
 +    def _render_worker_source(colab_drive_root: str = "") -> str:
 +        content = COLAB_WORKER_TEMPLATE
 +        if colab_drive_root.strip():
@@ -815,17 +885,20 @@ index eec6ad7..27ab0cf 100644
 +    def write_worker_notebook(
 +        cls, output_path: Path, *, colab_drive_root: str = ""
 +    ) -> None:
-+        """Write the Colab worker template (`.py` or `.ipynb`) for Colab execution."""
++        """Write or upgrade the Colab worker template (`.py` or `.ipynb`) atomically."""
 +        if output_path.suffix.lower() == ".ipynb":
 +            cls.write_worker_ipynb(output_path, colab_drive_root=colab_drive_root)
 +            return
 +        content = cls._render_worker_source(colab_drive_root)
-+        output_path.write_text(content, encoding="utf-8")
-         logger.info("Colab worker template written to %s", output_path)
++        if _write_if_sha256_differs(output_path, content):
++            logger.info("Colab worker template written to %s", output_path)
  
-+    @classmethod
-+    def _render_worker_ipynb(cls, colab_drive_root: str = "") -> str:
-+        source = cls._render_worker_source(colab_drive_root)
+     @staticmethod
+-    def write_worker_notebook(output_path: Path) -> None:
+-        """Write the Colab worker template to a file for the user to upload."""
+-        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
+-        logger.info("Colab worker template written to %s", output_path)
++    def _build_worker_ipynb(source: str) -> str:
 +        notebook = {
 +            "nbformat": 4,
 +            "nbformat_minor": 5,
@@ -851,19 +924,21 @@ index eec6ad7..27ab0cf 100644
 +        return json.dumps(notebook, indent=2) + "\n"
 +
 +    @classmethod
++    def _render_worker_ipynb(cls, colab_drive_root: str = "") -> str:
++        return cls._build_worker_ipynb(cls._render_worker_source(colab_drive_root))
++
++    @classmethod
 +    def write_worker_ipynb(
 +        cls, output_path: Path, *, colab_drive_root: str = ""
 +    ) -> None:
-+        """Write a ready-to-open Jupyter `.ipynb` Colab worker notebook."""
-+        output_path.write_text(
-+            cls._render_worker_ipynb(colab_drive_root), encoding="utf-8"
-+        )
-+        logger.info("Colab worker notebook written to %s", output_path)
-+
++        """Write or upgrade a Jupyter `.ipynb` Colab worker notebook while preserving Colab metadata/outputs."""
++        source = cls._render_worker_source(colab_drive_root)
++        if _sync_worker_ipynb(output_path, source, cls._build_worker_ipynb(source)):
++            logger.info("Colab worker notebook written to %s", output_path)
+ 
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
-         harness_src = Path(__file__).parent / "harness_template.py"
-@@ -245,13 +686,81 @@ class ColabDriveSandbox:
+@@ -245,13 +763,81 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -946,7 +1021,7 @@ index eec6ad7..27ab0cf 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +771,80 @@ class ColabDriveSandbox:
+@@ -262,41 +848,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -1043,7 +1118,7 @@ index eec6ad7..27ab0cf 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +861,100 @@ class ColabDriveSandbox:
+@@ -313,46 +938,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -1077,13 +1152,6 @@ index eec6ad7..27ab0cf 100644
 -                stderr=f"Failed to read result.json: {exc}",
 -                elapsed_sec=elapsed, metrics={},
 -            )
--
--        stdout = data.get("stdout", "")
--        stderr = data.get("stderr", "")
--        returncode = data.get("returncode", -1)
--        timed_out = data.get("timed_out", False)
--
--        metrics = parse_metrics(stdout)
 +            while time.monotonic() < wait_deadline:
 +                try:
 +                    ready_present = ready_file.is_file()
@@ -1115,7 +1183,11 @@ index eec6ad7..27ab0cf 100644
 +                        last_exc = exc
 +                        first_valid_without_ready_at = None
 +                time.sleep(0.25)
-+
+ 
+-        stdout = data.get("stdout", "")
+-        stderr = data.get("stderr", "")
+-        returncode = data.get("returncode", -1)
+-        timed_out = data.get("timed_out", False)
 +            if data is None and first_valid_without_ready_at is not None:
 +                try:
 +                    if result_file.is_file():
@@ -1124,7 +1196,8 @@ index eec6ad7..27ab0cf 100644
 +                            data = parsed_final
 +                except (json.JSONDecodeError, OSError) as exc:
 +                    last_exc = exc
-+
+ 
+-        metrics = parse_metrics(stdout)
 +            if data is None:
 +                try:
 +                    res_exists = result_file.exists()

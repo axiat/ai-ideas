@@ -1513,6 +1513,7 @@ def run_cycle(
 
         round_shared_colab_session: str | None = None
         round_shared_state_file: pathlib.Path | None = None
+        round_cached_colab_cfg: Any = None
         round_assigned_sessions: list[str] = []
         round_session_tracker: dict[str, list[str]] = {
             "active_sessions": [],
@@ -1534,6 +1535,18 @@ def run_cycle(
             eff_colab_session = round_shared_colab_session
             round_assigned_sessions.append(round_shared_colab_session)
             eff_colab_keep = True
+            try:
+                _init_cleanup_root = work_dir if cycle_output_dir is not None else ROOT
+                round_cached_colab_cfg = _load_and_customize_rc_config(
+                    plugin,
+                    norm_backend,
+                    colab_gpu=colab_gpu,
+                    colab_state_file=round_shared_state_file,
+                    colab_proxy_url=colab_proxy_url,
+                    project_root=_init_cleanup_root,
+                ).experiment.colab_cli
+            except Exception:  # noqa: BLE001
+                round_cached_colab_cfg = None
 
         pass_eval_output_dir = (
             cycle_output_dir is not None and _eval_fn_accepts_output_dir(eval_fn)
@@ -1630,45 +1643,48 @@ def run_cycle(
                     )
 
                     colab_cls = ColabCliSandbox
-                    try:
-                        cleanup_cfg = _load_and_customize_rc_config(
-                            plugin,
-                            norm_backend,
-                            colab_gpu=colab_gpu,
-                            colab_state_file=round_shared_state_file,
-                            colab_proxy_url=colab_proxy_url,
-                            project_root=cleanup_root,
-                        )
-                        cc_cleanup = cleanup_cfg.experiment.colab_cli
-                    except Exception as cfg_exc:  # noqa: BLE001
-                        print(
-                            f"[loop_controller] WARNING: failed to load RC config during round Colab cleanup "
-                            f"({cfg_exc}); falling back to base ColabCliConfig to stop {sessions_to_stop}.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        sf_str = (
-                            str(round_shared_state_file.expanduser().resolve())
-                            if round_shared_state_file is not None
-                            else ""
-                        )
+                    if round_cached_colab_cfg is not None:
+                        cc_cleanup = round_cached_colab_cfg
+                    else:
                         try:
-                            raw_rc = RCConfig.load(
-                                plugin.researchclaw_config_path(norm_backend),
+                            cleanup_cfg = _load_and_customize_rc_config(
+                                plugin,
+                                norm_backend,
+                                colab_gpu=colab_gpu,
+                                colab_state_file=round_shared_state_file,
+                                colab_proxy_url=colab_proxy_url,
                                 project_root=cleanup_root,
-                                check_paths=False,
                             )
-                            fb_updates: dict[str, Any] = {"state_file": sf_str}
-                            if colab_proxy_url is not None:
-                                fb_updates["proxy_url"] = colab_proxy_url
-                            cc_cleanup = dataclasses.replace(
-                                raw_rc.experiment.colab_cli, **fb_updates
+                            cc_cleanup = cleanup_cfg.experiment.colab_cli
+                        except Exception as cfg_exc:  # noqa: BLE001
+                            print(
+                                f"[loop_controller] WARNING: failed to load RC config during round Colab cleanup "
+                                f"({cfg_exc}); falling back to base ColabCliConfig to stop {sessions_to_stop}.",
+                                file=sys.stderr,
+                                flush=True,
                             )
-                        except Exception:  # noqa: BLE001
-                            cc_cleanup = ColabCliConfig(
-                                state_file=sf_str,
-                                proxy_url=colab_proxy_url or "",
+                            sf_str = (
+                                str(round_shared_state_file.expanduser().resolve())
+                                if round_shared_state_file is not None
+                                else ""
                             )
+                            try:
+                                raw_rc = RCConfig.load(
+                                    plugin.researchclaw_config_path(norm_backend),
+                                    project_root=cleanup_root,
+                                    check_paths=False,
+                                )
+                                fb_updates: dict[str, Any] = {"state_file": sf_str}
+                                if colab_proxy_url is not None:
+                                    fb_updates["proxy_url"] = colab_proxy_url
+                                cc_cleanup = dataclasses.replace(
+                                    raw_rc.experiment.colab_cli, **fb_updates
+                                )
+                            except Exception:  # noqa: BLE001
+                                cc_cleanup = ColabCliConfig(
+                                    state_file=sf_str,
+                                    proxy_url=colab_proxy_url or "",
+                                )
                 except Exception as imp_exc:  # noqa: BLE001
                     failed_stops = list(sessions_to_stop)
                     print(

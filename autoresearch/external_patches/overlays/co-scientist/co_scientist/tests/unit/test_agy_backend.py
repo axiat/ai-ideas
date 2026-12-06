@@ -677,3 +677,64 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
     assert mt_bad.raw["tool_uses"] == []
     assert mt_bad.text == "Fallback prose."
 
+    # 6. When returncode != 0 or status_bad, distinct stderr (e.g. HTTP 429 / RESOURCE_EXHAUSTED
+    #    AGY_ERROR) is appended to raw_error so classify_failure() classifies it as retryable!
+    rc_err_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "error": "generic model invocation failure",
+                    "response": "",
+                },
+            }
+        )
+        + "\n"
+    )
+    long_prefix = "INFO noisy startup line\n" * 40
+    stderr_429 = (
+        long_prefix
+        + 'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}\n'
+    )
+    with pytest.raises(CliRetryableError) as exc_info:
+        provider.parse_outcome(
+            stdout=rc_err_stdout,
+            stderr=stderr_429,
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    msg_429 = str(exc_info.value)
+    assert "generic model invocation failure" in msg_429
+    assert "429" in msg_429
+    assert "RESOURCE_EXHAUSTED" in msg_429
+
+    # Also applies when returncode == 0 but status_bad is True (status="ERROR")
+    with pytest.raises(CliRetryableError) as exc_info_sb:
+        provider.parse_outcome(
+            stdout=rc_err_stdout,
+            stderr='AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}\n',
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+    assert "generic model invocation failure" in str(exc_info_sb.value)
+    assert "429" in str(exc_info_sb.value)
+
+    # When raw_error is empty so stderr IS primary, do not duplicate stderr
+    no_raw_err_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {"status": "ERROR", "response": ""},
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(CliRetryableError) as exc_info_nodup:
+        provider.parse_outcome(
+            stdout=no_raw_err_stdout,
+            stderr='AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}\n',
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert "| stderr:" not in str(exc_info_nodup.value)

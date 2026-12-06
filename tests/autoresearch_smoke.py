@@ -3732,6 +3732,254 @@ def get_harness(): return MiniLm()
             self.assertEqual(len(picked_briefs), 1)
             self.assertEqual(picked_briefs[0]["item_id"], "ledger:r000003")
 
+    def test_colab_worker_ipynb_preserves_colab_metadata_and_run_cycle_caches_colab_cfg(
+        self,
+    ) -> None:
+        from unittest import mock
+        from autoresearch import loop_controller as lc_mod
+        from autoresearch.harnesses import load_harness
+        from autoresearch.loop_controller import run_cycle
+
+        lc_mod._ensure_rc_importable()
+        from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+        from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            qdir = root / "My Drive" / "autoresearch" / "colab_queue"
+            qdir.mkdir(parents=True)
+
+            # 1. Simulate a Colab-saved notebook with execution_count, outputs, gpuType="H100",
+            #    provenance, and an extra user cell.
+            worker_py = write_colab_drive_worker(qdir, home=root)
+            current_py = worker_py.read_text(encoding="utf-8")
+            worker_ipynb = qdir / "colab_worker.ipynb"
+
+            sample_outputs = [
+                {
+                    "output_type": "stream",
+                    "name": "stdout",
+                    "text": ["[worker] polling Drive queue...\n"],
+                }
+            ]
+            extra_user_cell = {
+                "cell_type": "code",
+                "execution_count": 2,
+                "metadata": {"id": "user_gpu_check"},
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ["NVIDIA H100 80GB HBM3\n"],
+                    }
+                ],
+                "source": ["!nvidia-smi\n"],
+            }
+            colab_saved_nb = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {
+                    "colab": {
+                        "provenance": [{"file_id": "colab_saved_123"}],
+                        "gpuType": "H100",
+                    },
+                    "accelerator": "GPU",
+                    "kernelspec": {
+                        "display_name": "Python 3",
+                        "language": "python",
+                        "name": "python3",
+                    },
+                },
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "execution_count": 7,
+                        "metadata": {"id": "rc_colab_drive_worker"},
+                        "outputs": sample_outputs,
+                        "source": current_py.splitlines(keepends=True),
+                    },
+                    extra_user_cell,
+                ],
+            }
+            worker_ipynb.write_text(
+                json.dumps(colab_saved_nb, indent=2) + "\n", encoding="utf-8"
+            )
+            pinned_mtime = 1_700_000_123.0
+            os.utime(worker_py, (pinned_mtime, pinned_mtime))
+            os.utime(worker_ipynb, (pinned_mtime, pinned_mtime))
+
+            # 1a. Up-to-date worker cell -> skip write completely (preserve mtime, outputs, metadata, extra cell)
+            write_colab_drive_worker(qdir, home=root)
+            self.assertEqual(int(worker_py.stat().st_mtime), int(pinned_mtime))
+            self.assertEqual(int(worker_ipynb.stat().st_mtime), int(pinned_mtime))
+            kept_nb = json.loads(worker_ipynb.read_text(encoding="utf-8"))
+            self.assertEqual(kept_nb["metadata"]["colab"]["gpuType"], "H100")
+            self.assertEqual(kept_nb["cells"][0]["execution_count"], 7)
+            self.assertEqual(kept_nb["cells"][0]["outputs"], sample_outputs)
+            self.assertEqual(kept_nb["cells"][1], extra_user_cell)
+
+            # 1b. Outdated worker cell -> update ONLY worker cell source, preserving outputs,
+            #     execution_count, gpuType="H100", provenance, and extra user cell (atomic replace, no .tmp)!
+            colab_saved_nb["cells"][0]["source"] = ["# outdated colab worker v1\n"]
+            worker_ipynb.write_text(
+                json.dumps(colab_saved_nb, indent=2) + "\n", encoding="utf-8"
+            )
+            write_colab_drive_worker(qdir, home=root)
+            upgraded_nb = json.loads(worker_ipynb.read_text(encoding="utf-8"))
+            self.assertEqual("".join(upgraded_nb["cells"][0]["source"]), current_py)
+            self.assertEqual(upgraded_nb["cells"][0]["execution_count"], 7)
+            self.assertEqual(upgraded_nb["cells"][0]["outputs"], sample_outputs)
+            self.assertEqual(upgraded_nb["metadata"]["colab"]["gpuType"], "H100")
+            self.assertEqual(
+                upgraded_nb["metadata"]["colab"]["provenance"],
+                [{"file_id": "colab_saved_123"}],
+            )
+            self.assertEqual(len(upgraded_nb["cells"]), 2)
+            self.assertEqual(upgraded_nb["cells"][1], extra_user_cell)
+            self.assertEqual(list(qdir.glob("*.tmp")), [])
+
+            # 1c. Fallback to first code cell when metadata.id is stripped (with preceding markdown cell)
+            #     via direct ColabDriveSandbox.write_worker_ipynb()
+            direct_nb_path = root / "direct_worker.ipynb"
+            markdown_cell = {
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": ["# Custom Notes\n"],
+            }
+            direct_nb = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {"colab": {"provenance": [], "gpuType": "H100"}},
+                "cells": [
+                    markdown_cell,
+                    {
+                        "cell_type": "code",
+                        "execution_count": 4,
+                        "metadata": {},
+                        "outputs": sample_outputs,
+                        "source": ["# stale without id\n"],
+                    },
+                    extra_user_cell,
+                ],
+            }
+            direct_nb_path.write_text(
+                json.dumps(direct_nb, indent=2) + "\n", encoding="utf-8"
+            )
+            custom_mount = "/content/drive/MyDrive/autoresearch/custom_queue"
+            ColabDriveSandbox.write_worker_ipynb(
+                direct_nb_path, colab_drive_root=custom_mount
+            )
+            direct_out = json.loads(direct_nb_path.read_text(encoding="utf-8"))
+            expected_direct_src = ColabDriveSandbox._render_worker_source(custom_mount)
+            self.assertEqual(direct_out["cells"][0], markdown_cell)
+            self.assertEqual("".join(direct_out["cells"][1]["source"]), expected_direct_src)
+            self.assertEqual(direct_out["cells"][1]["execution_count"], 4)
+            self.assertEqual(direct_out["cells"][1]["outputs"], sample_outputs)
+            self.assertEqual(direct_out["cells"][2], extra_user_cell)
+            self.assertEqual(direct_out["metadata"]["colab"]["gpuType"], "H100")
+
+            # Re-running write_worker_ipynb when already equal preserves mtime
+            os.utime(direct_nb_path, (pinned_mtime, pinned_mtime))
+            ColabDriveSandbox.write_worker_ipynb(
+                direct_nb_path, colab_drive_root=custom_mount
+            )
+            self.assertEqual(int(direct_nb_path.stat().st_mtime), int(pinned_mtime))
+
+            # 2. run_cycle caches resolved round ColabCliConfig at round start and reuses it in
+            #    finally: even if the YAML config file disappears mid-round!
+            compact_db = root / "cached_compact.sqlite3"
+            open_db(compact_db).close()
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "cached_cosci.sqlite3"
+            cconn = sqlite3.connect(str(cosci_db))
+            cconn.executescript(schema_sql)
+            with cconn:
+                cconn.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s1', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z', 'done', 'goal', '{}', '{}', 1000, 1.0)"
+                )
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h1', 's1', '2026-12-06T00:00:30Z', 'generation', 'literature', '[]', 'Hyp 1', 'S1', 'M1', '', 1300.0, 1, 'in_tournament')"
+                )
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h2', 's1', '2026-12-06T00:00:31Z', 'generation', 'literature', '[]', 'Hyp 2', 'S2', 'M2', '', 1250.0, 1, 'in_tournament')"
+                )
+            cconn.close()
+
+            ephemeral_yaml = root / "ephemeral_adc_rc.yaml"
+            ephemeral_yaml.write_text(
+                "project:\n  name: cache_test\n  mode: full-auto\n"
+                "research:\n  topic: cache_test\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n"
+                "    colab_binary: /cached/bin/colab\n"
+                "    auth: adc\n"
+                "    public_api: false\n"
+                "    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            plugin = load_harness("robomme")
+            cached_stop_cfgs: list[Any] = []
+
+            def _eval_deletes_yaml_then_succeeds(
+                brief: dict[str, Any], **kwargs: Any
+            ) -> dict[str, Any]:
+                if ephemeral_yaml.exists():
+                    ephemeral_yaml.unlink()
+                return {
+                    "item_id": brief["item_id"],
+                    "decision": "PIVOT",
+                    "best_metrics": {"proxy_score": 0.5},
+                }
+
+            with (
+                mock.patch.object(
+                    plugin,
+                    "researchclaw_config_path",
+                    return_value=ephemeral_yaml,
+                ),
+                mock.patch.object(
+                    ColabCliSandbox,
+                    "stop_named_session",
+                    side_effect=lambda cfg, s: (cached_stop_cfgs.append((cfg, s)) or True),
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "evaluate_brief_with_autoresearchclaw",
+                    side_effect=_eval_deletes_yaml_then_succeeds,
+                ),
+            ):
+                run_cycle(
+                    goal="goal",
+                    harness=plugin,
+                    backend="colab_cli",
+                    rounds=1,
+                    evals_per_round=2,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=compact_db,
+                    cosci_db=cosci_db,
+                    cycle_output_dir=root / "cached_out",
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=lc_mod.evaluate_brief_with_autoresearchclaw,
+                )
+            self.assertFalse(ephemeral_yaml.exists())
+            self.assertEqual(len(cached_stop_cfgs), 1)
+            cfg_reused, _sess = cached_stop_cfgs[0]
+            self.assertEqual(cfg_reused.auth, "adc")
+            self.assertEqual(cfg_reused.colab_binary, "/cached/bin/colab")
+            self.assertIs(cfg_reused.public_api, False)
+            self.assertIs(cfg_reused.auto_proxy, False)
+            self.assertTrue(str(cfg_reused.state_file).endswith("_colab_sessions.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -200,9 +200,15 @@ def _is_session_lost_upload(sess_name: str, diag_lower: str) -> bool:
     return any(tok in diag_lower for tok in _SESSION_LOST_UPLOAD_TOKENS)
 
 
+def _is_session_lost_exec(sess_name: str, diag_lower: str) -> bool:
+    if f"session '{sess_name.lower()}' not found" in diag_lower:
+        return True
+    return any(tok in diag_lower for tok in _SESSION_LOST_EXEC_TOKENS)
+
+
 def _is_session_lost_diag(sess_name: str, diag_lower: str) -> bool:
-    return _is_session_lost_upload(sess_name, diag_lower) or any(
-        tok in diag_lower for tok in _SESSION_LOST_EXEC_TOKENS
+    return _is_session_lost_upload(sess_name, diag_lower) or _is_session_lost_exec(
+        sess_name, diag_lower
     )
 
 _CACHED_AUTO_PROXY: str | None = None
@@ -1739,7 +1745,7 @@ class ColabCliSandbox:
                     f"Colab package install failed on {sess_name}: "
                     f"{(cp_pkg.stderr or cp_pkg.stdout)[-400:]}"
                 )
-                if _is_session_lost_diag(sess_name, pkg_diag.lower()):
+                if _is_session_lost_exec(sess_name, pkg_diag.lower()):
                     raise _SessionLostDuringBootstrapError(msg)
                 raise RuntimeError(msg)
         if self.config.setup_script.strip():
@@ -1747,6 +1753,7 @@ class ColabCliSandbox:
                 sess_name,
                 "import subprocess, sys\n"
                 f"cp = subprocess.run(['bash', '-lc', {self.config.setup_script!r}], text=True)\n"
+                "print(f'\\n__RC_SETUP_EXIT__:{cp.returncode}', flush=True)\n"
                 "sys.exit(cp.returncode)\n",
                 timeout_sec=max(300.0, float(self.config.timeout_sec)),
             )
@@ -1756,7 +1763,12 @@ class ColabCliSandbox:
                     f"Colab setup_script failed on {sess_name}: "
                     f"{(cp_set.stderr or cp_set.stdout)[-400:]}"
                 )
-                if _is_session_lost_diag(sess_name, set_diag.lower()):
+                setup_script_exited = bool(
+                    re.search(r"(?m)^__RC_SETUP_EXIT__:-?[1-9]\d*$", cp_set.stdout)
+                )
+                if not setup_script_exited and _is_session_lost_exec(
+                    sess_name, set_diag.lower()
+                ):
                     raise _SessionLostDuringBootstrapError(msg)
                 raise RuntimeError(msg)
         self._session_setup_done = True
@@ -1887,10 +1899,7 @@ class ColabCliSandbox:
                 clean_stdout, meta = _clean_colab_stdout(cp_exec.stdout)
                 if meta is None and cp_exec.returncode != 0:
                     exec_diag = f"{cp_exec.stdout}\n{cp_exec.stderr}".lower()
-                    session_missing = (
-                        f"session '{sess_name.lower()}' not found" in exec_diag
-                        or any(tok in exec_diag for tok in _SESSION_LOST_EXEC_TOKENS)
-                    )
+                    session_missing = _is_session_lost_exec(sess_name, exec_diag)
                     if session_missing:
                         logger.warning(
                             "Colab session %s lost before/during exec; invalidating...",

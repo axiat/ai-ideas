@@ -2427,8 +2427,9 @@ sys.exit(2)
 
 
 def test_colab_drive_manifest_sync_guard_fuse_oserror_and_project_setup_sh_detection(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("RC_COLAB_DRIVE_ROOT", raising=False)
     from researchclaw.experiment.colab_sandbox import COLAB_WORKER_TEMPLATE
 
     # 1. Worker template compiles cleanly as valid Python and contains manifest + OSError guards
@@ -2744,6 +2745,7 @@ sys.exit(2)
 def test_colab_drive_mac_fuse_oserror_resilience_worker_rename_retry_and_acp_single_dash_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("RC_COLAB_DRIVE_ROOT", raising=False)
     import types
 
     # 1. Mac-side `_submit_and_wait` and `_collect_result` survive transient Drive FUSE OSError!
@@ -2790,10 +2792,10 @@ def test_colab_drive_mac_fuse_oserror_resilience_worker_rename_retry_and_acp_sin
             raise OSError("Simulated Mac Drive FUSE EIO on is_file()")
         return orig_is_file(self_p)
 
-    monkeypatch.setattr(Path, "exists", _flaky_exists)
-    monkeypatch.setattr(Path, "is_file", _flaky_is_file)
-    res_mac = sb._submit_and_wait(staging, "rc-fuse-mac-1", timeout_sec=5)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "exists", _flaky_exists)
+        mp.setattr(Path, "is_file", _flaky_is_file)
+        res_mac = sb._submit_and_wait(staging, "rc-fuse-mac-1", timeout_sec=5)
     assert res_mac.returncode == 0, res_mac.stderr
     assert pytest.approx(res_mac.metrics["proxy_score"], rel=1e-5) == 0.97
     assert state["exists_errs"] == 1
@@ -2945,8 +2947,11 @@ for line in sys.stdin:
 
 
 def test_colab_drive_split_brain_rename_spec_hardening_junk_filter_and_post_claim_retries(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("RC_COLAB_DRIVE_ROOT", raising=False)
     import os
     import types
 
@@ -3627,3 +3632,370 @@ sys.exit(0)
     finally:
         sb_ep.close()
 
+
+def test_colab_bootstrap_narrow_session_lost_and_worker_post_rename_eio_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RC_COLAB_DRIVE_ROOT", raising=False)
+    import shutil
+    import types
+
+    proj = tmp_path / "proj_c3"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.975')\n", encoding="utf-8")
+
+    # 1. C3a: `colab install` emitting bare 404/401/expired from pip MUST NOT trigger
+    # `_SessionLostDuringBootstrapError` or allocate a second VM under keep_alive=True!
+    pkg_log = tmp_path / "pkg_new.jsonl"
+    fake_pkg = tmp_path / "fake_pkg.py"
+    fake_pkg.write_text(
+        f"""
+import json, pathlib, sys
+LOG = pathlib.Path({str(pkg_log)!r})
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.exit(0)
+if sub == "new":
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sess) + "\\n")
+    sys.exit(0)
+if sub == "install":
+    sys.stderr.write("ERROR: HTTP error 404 while getting https://pypi.org/simple/missing/ (401 token expired)\\n")
+    sys.exit(1)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_pkg = tmp_path / "colab_pkg"
+    bin_pkg.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_pkg}" "$@"\n', encoding="utf-8")
+    bin_pkg.chmod(0o755)
+
+    sb_pkg = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_pkg),
+            session_name="rc-pkg-404",
+            gpu="L4",
+            gpu_fallbacks=(),
+            packages=("missing-pkg",),
+            keep_alive=True,
+            state_file=str(tmp_path / "pkg_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_pkg",
+    )
+    try:
+        r_pkg = sb_pkg.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_pkg.returncode == -1
+        assert "Colab package install failed" in r_pkg.stderr
+        assert sb_pkg._active_session == "rc-pkg-404"
+        assert sb_pkg._invalidated_owned_sessions == set()
+        new_calls = [json.loads(ln) for ln in pkg_log.read_text(encoding="utf-8").splitlines()]
+        assert new_calls == ["rc-pkg-404"], f"Leaked extra VM on pip 404: {new_calls}"
+    finally:
+        sb_pkg.close()
+
+    # 2. C3b: `setup_script` failing on a live VM with curl/HF 404 or 401 Client Error
+    # MUST NOT trigger `_SessionLostDuringBootstrapError` or allocate a second VM!
+    vm_set = tmp_path / "vm_set" / "content"
+    vm_set.mkdir(parents=True)
+    set_log = tmp_path / "set_new.jsonl"
+    fake_set = tmp_path / "fake_set.py"
+    fake_set.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_set)!r})
+LOG = pathlib.Path({str(set_log)!r})
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.exit(0)
+if sub == "new":
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sess) + "\\n")
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_set = tmp_path / "colab_set"
+    bin_set.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_set}" "$@"\n', encoding="utf-8")
+    bin_set.chmod(0o755)
+
+    sb_set = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_set),
+            session_name="rc-set-hf401",
+            gpu="L4",
+            gpu_fallbacks=(),
+            setup_script=(
+                "printf 'curl: (22) 404 Not Found\\n401 Client Error: Unauthorized for url: https://huggingface.co/private' >&2; exit 1"
+            ),
+            keep_alive=True,
+            state_file=str(tmp_path / "set_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_set",
+    )
+    try:
+        r_set = sb_set.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_set.returncode == -1
+        assert "Colab setup_script failed" in r_set.stderr
+        assert sb_set._active_session == "rc-set-hf401"
+        assert sb_set._invalidated_owned_sessions == set()
+        new_calls_set = [json.loads(ln) for ln in set_log.read_text(encoding="utf-8").splitlines()]
+        assert new_calls_set == ["rc-set-hf401"], f"Leaked extra VM on setup_script HF error: {new_calls_set}"
+    finally:
+        sb_set.close()
+
+    # 3. C3c: Genuine Colab session loss during `setup_script` (explicit `session '<name>' not found`)
+    # MUST still raise `_SessionLostDuringBootstrapError`, invalidate dead session, and recover!
+    lost_state = tmp_path / "lost_set_state.json"
+    fake_set_lost = tmp_path / "fake_set_lost.py"
+    fake_set_lost.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_set)!r})
+ST = pathlib.Path({str(lost_state)!r})
+st = json.loads(ST.read_text(encoding="utf-8")) if ST.exists() else {{"lost_once": False, "new": []}}
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.exit(0)
+if sub == "new":
+    st["new"].append(sess)
+    ST.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    if not st["lost_once"]:
+        st["lost_once"] = True
+        ST.write_text(json.dumps(st), encoding="utf-8")
+        sys.stderr.write(f"[colab] Session '{{sess}}' not found\\n")
+        sys.exit(1)
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run_lost.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_set_lost = tmp_path / "colab_set_lost"
+    bin_set_lost.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_set_lost}" "$@"\n', encoding="utf-8"
+    )
+    bin_set_lost.chmod(0o755)
+
+    sb_lost = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_set_lost),
+            session_name="rc-set-lost0",
+            gpu="L4",
+            gpu_fallbacks=(),
+            setup_script="echo setup_ok",
+            keep_alive=True,
+            state_file=str(tmp_path / "lost_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_lost",
+    )
+    try:
+        r_lost = sb_lost.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_lost.returncode == 0, r_lost.stderr
+        assert "rc-set-lost0" in sb_lost._invalidated_owned_sessions
+        assert sb_lost._active_session is not None
+        assert sb_lost._active_session != "rc-set-lost0"
+        assert pytest.approx(r_lost.metrics["proxy_score"], rel=1e-5) == 0.975
+    finally:
+        sb_lost.close()
+
+    # 4. C1b: Post-rename FUSE EIO when reading `done_dir/result.json` MUST NOT `rmtree(done_dir)`
+    # AND `_done_already_has_result` MUST verify `_done_res_fp.read_text() == _res_json` consistently!
+    dr = tmp_path / "DriveC1b"
+    for sub in ("pending", "running", "done"):
+        (dr / sub).mkdir(parents=True, exist_ok=True)
+
+    # Task A: split-brain rename followed by 2 transient EIOs on reading done_dir/result.json
+    t_eio = dr / "pending" / "rc-01-post-rename-eio"
+    t_eio.mkdir()
+    (t_eio / "main.py").write_text("print('POST_RENAME_EIO_OK')\n", encoding="utf-8")
+    (t_eio / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_eio / "_READY").write_text("1\n", encoding="utf-8")
+
+    # Task B: pre-existing stale done_dir/result.json with mismatched content while run_dir.exists()
+    # transiently flickers False during the write loop -> MUST NOT falsely accept stale done_dir!
+    t_stale_done = dr / "pending" / "rc-02-stale-done-mismatch"
+    t_stale_done.mkdir()
+    (t_stale_done / "main.py").write_text("print('FRESH_RESULT_OK')\n", encoding="utf-8")
+    (t_stale_done / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_stale_done / "_READY").write_text("1\n", encoding="utf-8")
+    stale_done_dir = dr / "done" / "rc-02-stale-done-mismatch"
+    stale_done_dir.mkdir(parents=True)
+    (stale_done_dir / "result.json").write_text(
+        json.dumps({"returncode": 0, "stdout": "STALE_WRONG_RESULT\n", "stderr": ""}),
+        encoding="utf-8",
+    )
+
+    w_src = ColabDriveSandbox._render_worker_source(str(dr))
+
+    class _StopC1b(BaseException):
+        pass
+
+    orig_rename = Path.rename
+    orig_read_text = Path.read_text
+    orig_exists = Path.exists
+    orig_rmtree = shutil.rmtree
+    orig_sleep = time.sleep
+    eio_state = {
+        "split_done": False,
+        "read_eio_count": 0,
+        "flickered_false": False,
+        "ticks": 0,
+    }
+    eio_rmtree_calls: list[str] = []
+
+    def _c1b_rename(self_p: Path, target: Path) -> Path:
+        if target == (dr / "done" / "rc-01-post-rename-eio") and not eio_state["split_done"]:
+            eio_state["split_done"] = True
+            orig_rename(self_p, target)
+            raise OSError("Simulated FUSE split-brain rename")
+        return orig_rename(self_p, target)
+
+    def _c1b_read_text(self_p: Path, *a: object, **kw: object) -> str:
+        if (
+            self_p == (dr / "done" / "rc-01-post-rename-eio" / "result.json")
+            and eio_state["split_done"]
+            and eio_state["read_eio_count"] < 2
+        ):
+            eio_state["read_eio_count"] += 1
+            raise OSError("Simulated post-rename FUSE EIO reading result.json")
+        return orig_read_text(self_p, *a, **kw)  # type: ignore[arg-type]
+
+    def _c1b_exists(self_p: Path) -> bool:
+        if (
+            self_p == (dr / "running" / "rc-02-stale-done-mismatch")
+            and orig_exists(self_p)
+            and not eio_state["flickered_false"]
+            and orig_exists(self_p / "main.py")
+        ):
+            eio_state["flickered_false"] = True
+            return False  # Transient negative dentry cache while stale done_dir exists!
+        return orig_exists(self_p)
+
+    def _c1b_rmtree(p: object, *a: object, **kw: object) -> None:
+        pp = Path(str(p))
+        if pp == (dr / "done" / "rc-01-post-rename-eio"):
+            eio_rmtree_calls.append(str(pp))
+        orig_rmtree(p, *a, **kw)  # type: ignore[arg-type]
+
+    def _c1b_sleep(sec: float) -> None:
+        if sec >= 5:
+            eio_state["ticks"] += 1
+            if eio_state["ticks"] >= 1:
+                raise _StopC1b()
+
+    fake_colab_mod = types.ModuleType("google.colab")
+    fake_colab_mod.drive = types.SimpleNamespace(mount=lambda *_a, **_kw: None)  # type: ignore[attr-defined]
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.colab = fake_colab_mod  # type: ignore[attr-defined]
+    old_g = sys.modules.get("google")
+    old_gc = sys.modules.get("google.colab")
+    sys.modules["google"] = fake_google_mod
+    sys.modules["google.colab"] = fake_colab_mod
+    try:
+        Path.rename = _c1b_rename  # type: ignore[method-assign]
+        Path.read_text = _c1b_read_text  # type: ignore[method-assign]
+        Path.exists = _c1b_exists  # type: ignore[method-assign]
+        shutil.rmtree = _c1b_rmtree  # type: ignore[assignment]
+        time.sleep = _c1b_sleep  # type: ignore[assignment]
+        try:
+            exec(compile(w_src, "<colab_worker_c1b>", "exec"), {})
+        except _StopC1b:
+            pass
+    finally:
+        Path.rename = orig_rename  # type: ignore[method-assign]
+        Path.read_text = orig_read_text  # type: ignore[method-assign]
+        Path.exists = orig_exists  # type: ignore[method-assign]
+        shutil.rmtree = orig_rmtree
+        time.sleep = orig_sleep  # type: ignore[assignment]
+        if old_g is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = old_g
+        if old_gc is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = old_gc
+
+    assert eio_state["split_done"] is True
+    assert eio_state["read_eio_count"] == 2
+    assert eio_rmtree_calls == [], f"Post-rename EIO caused rmtree(done_dir): {eio_rmtree_calls}"
+    eio_done = dr / "done" / "rc-01-post-rename-eio"
+    assert (eio_done / "_DONE_READY").is_file()
+    eio_res = json.loads((eio_done / "result.json").read_text(encoding="utf-8"))
+    assert eio_res["returncode"] == 0 and "POST_RENAME_EIO_OK" in eio_res["stdout"]
+
+    assert eio_state["flickered_false"] is True
+    stale_res = json.loads((stale_done_dir / "result.json").read_text(encoding="utf-8"))
+    assert "FRESH_RESULT_OK" in stale_res["stdout"]
+    assert "STALE_WRONG_RESULT" not in stale_res["stdout"]
+    assert (stale_done_dir / "_DONE_READY").is_file()

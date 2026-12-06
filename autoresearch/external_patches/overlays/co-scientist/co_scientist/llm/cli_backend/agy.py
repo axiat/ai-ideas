@@ -236,13 +236,21 @@ class AgyCliProvider(AgentCliProvider):
                 raise classify_failure(
                     f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
                 )
-            detail = str(
+            primary = str(
                 raw_error
                 or payload.get("response")
                 or stderr_clean
                 or finished_reason
                 or "unknown agy error"
-            )[:800]
+            ).strip()
+            if (
+                (returncode != 0 or status_bad)
+                and stderr_clean
+                and stderr_clean not in primary
+            ):
+                detail = f"{primary[:400]} | stderr: {stderr_clean[-400:]}"
+            else:
+                detail = primary[:800]
             raise classify_failure(
                 f"agy failed (status={status}, exit={returncode}): {detail}"
             )
