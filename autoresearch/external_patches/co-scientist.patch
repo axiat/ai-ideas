@@ -197,6 +197,18 @@ index cd20f8f..9bf7219 100644
          )
      except (OSError, ValueError, subprocess_mod.SubprocessError):
          return None, ""
+diff --git a/co_scientist/llm/retry.py b/co_scientist/llm/retry.py
+index daf106e..3066b3e 100644
+--- a/co_scientist/llm/retry.py
++++ b/co_scientist/llm/retry.py
+@@ -190,6 +190,7 @@ RATE_LIMIT_MARKERS: tuple[str, ...] = (
+     "rate_limit",
+     "usage limit",
+     "quota exceeded",
++    "resource_exhausted",
+     "too many requests",
+     "overloaded",
+ )
 diff --git a/co_scientist/llm/routing.py b/co_scientist/llm/routing.py
 index 79ecf64..ec28c62 100644
 --- a/co_scientist/llm/routing.py

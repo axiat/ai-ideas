@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..c5e3659 100644
+index eec6ad7..37a9854 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -18,8 +18,10 @@ Requirements:
@@ -241,7 +241,7 @@ index eec6ad7..c5e3659 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -50,87 +63,516 @@ DONE = DRIVE_ROOT / "done"
+@@ -50,87 +63,537 @@ DONE = DRIVE_ROOT / "done"
  for d in [PENDING, RUNNING, DONE]:
      d.mkdir(parents=True, exist_ok=True)
  
@@ -466,7 +466,11 @@ index eec6ad7..c5e3659 100644
 +                exec_timeout = max(1, int(spec.get("timeout_sec") or 1800))
 +            except (TypeError, ValueError):
 +                exec_timeout = 1800
-+
+ 
+-        # Write result and move to done
+-        (run_dir / "result.json").write_text(json.dumps(result))
+-        run_dir.rename(done_dir)
+-        print(f"[{task_id}] Done (exit {result['returncode']})")
 +            if not setup_failed and entry:
 +                try:
 +                    cp = subprocess.run(
@@ -496,7 +500,8 @@ index eec6ad7..c5e3659 100644
 +                        "stdout": "",
 +                        "stderr": traceback.format_exc(),
 +                    }
-+
+ 
+-    time.sleep(10)
 +            # Write result atomically with bounded FUSE retry recovery, move to done/, and emit _DONE_READY after rename
 +            _res_json = json.dumps(result)
 +            _done_res_fp = done_dir / "result.json"
@@ -508,7 +513,7 @@ index eec6ad7..c5e3659 100644
 +                    if not allow_stale_run_dir and run_dir.exists():
 +                        return False
 +                    return _done_res_fp.read_text(encoding="utf-8") == _res_json
-+                except OSError:
++                except (OSError, UnicodeDecodeError):
 +                    return False
 +
 +            _wrote_in_running = False
@@ -563,11 +568,7 @@ index eec6ad7..c5e3659 100644
 +                        if _fb_try == 4:
 +                            raise
 +                        time.sleep(1)
- 
--        # Write result and move to done
--        (run_dir / "result.json").write_text(json.dumps(result))
--        run_dir.rename(done_dir)
--        print(f"[{task_id}] Done (exit {result['returncode']})")
++
 +            for _dr_try in range(5):
 +                try:
 +                    (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
@@ -576,8 +577,7 @@ index eec6ad7..c5e3659 100644
 +                    if _dr_try == 4:
 +                        raise
 +                    time.sleep(1)
- 
--    time.sleep(10)
++
 +            if not _moved_to_done:
 +                shutil.rmtree(run_dir, ignore_errors=True)
 +            print(f"[{task_id}] Done (exit {result['returncode']})")
@@ -734,22 +734,40 @@ index eec6ad7..c5e3659 100644
 +    return True
 +
 +
++def _cell_source_text(cell: dict[str, object]) -> str | None:
++    raw_src = cell.get("source")
++    if isinstance(raw_src, list) and all(isinstance(part, str) for part in raw_src):
++        return "".join(raw_src)
++    if isinstance(raw_src, str):
++        return raw_src
++    return None
++
++
++def _normalize_cell_source(text: str) -> str:
++    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
++
++
 +def _find_worker_code_cell(cells: list[object]) -> dict[str, object] | None:
++    header_match: dict[str, object] | None = None
 +    first_code: dict[str, object] | None = None
 +    for cell in cells:
 +        if not isinstance(cell, dict):
 +            continue
 +        meta = cell.get("metadata")
 +        cell_type = cell.get("cell_type")
-+        if (
-+            isinstance(meta, dict)
-+            and meta.get("id") == "rc_colab_drive_worker"
-+            and cell_type in (None, "code")
++        if cell_type in (None, "code") and (
++            (isinstance(meta, dict) and meta.get("id") == "rc_colab_drive_worker")
++            or cell.get("id") == "rc_colab_drive_worker"
 +        ):
 +            return cell
-+        if first_code is None and cell_type == "code":
-+            first_code = cell
-+    return first_code
++        if cell_type == "code":
++            if first_code is None:
++                first_code = cell
++            if header_match is None:
++                src_txt = _cell_source_text(cell) or ""
++                if "# === ResearchClaw Colab Worker ===" in src_txt:
++                    header_match = cell
++    return header_match if header_match is not None else first_code
 +
 +
 +def _sync_worker_ipynb(
@@ -757,27 +775,30 @@ index eec6ad7..c5e3659 100644
 +) -> bool:
 +    if output_path.is_file():
 +        try:
-+            nb = json.loads(output_path.read_text(encoding="utf-8"))
-+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-+            nb = None
-+        if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
-+            target_cell = _find_worker_code_cell(nb["cells"])
-+            if target_cell is not None:
-+                raw_src = target_cell.get("source")
-+                if isinstance(raw_src, list) and all(
-+                    isinstance(part, str) for part in raw_src
-+                ):
-+                    existing_source: str | None = "".join(raw_src)
-+                elif isinstance(raw_src, str):
-+                    existing_source = raw_src
-+                else:
-+                    existing_source = None
-+                if existing_source == source:
-+                    return False
-+                target_cell["source"] = source.splitlines(keepends=True)
-+                updated_text = json.dumps(nb, indent=2) + "\n"
-+                _atomic_write_bytes(output_path, updated_text.encode("utf-8"))
-+                return True
++            raw_text: str | None = output_path.read_text(encoding="utf-8")
++        except FileNotFoundError:
++            raw_text = None
++        except UnicodeDecodeError:
++            raw_text = ""
++        if raw_text is not None:
++            try:
++                nb = json.loads(raw_text)
++            except json.JSONDecodeError:
++                nb = None
++            if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
++                target_cell = _find_worker_code_cell(nb["cells"])
++                if target_cell is not None:
++                    existing_source = _cell_source_text(target_cell)
++                    if (
++                        existing_source is not None
++                        and _normalize_cell_source(existing_source)
++                        == _normalize_cell_source(source)
++                    ):
++                        return False
++                    target_cell["source"] = source.splitlines(keepends=True)
++                    updated_text = json.dumps(nb, indent=2) + "\n"
++                    _atomic_write_bytes(output_path, updated_text.encode("utf-8"))
++                    return True
 +    _atomic_write_bytes(output_path, fallback_ipynb.encode("utf-8"))
 +    return True
 +
@@ -811,7 +832,7 @@ index eec6ad7..c5e3659 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +591,7 @@ class ColabDriveSandbox:
+@@ -149,6 +612,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -819,7 +840,7 @@ index eec6ad7..c5e3659 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +648,19 @@ class ColabDriveSandbox:
+@@ -205,8 +669,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -839,7 +860,7 @@ index eec6ad7..c5e3659 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,25 +668,89 @@ class ColabDriveSandbox:
+@@ -214,25 +689,89 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -869,8 +890,12 @@ index eec6ad7..c5e3659 100644
              )
 -        return True, f"Google Drive accessible at {root}"
 +        return True, f"Google Drive accessible at {queue_dir}"
-+
-+    @staticmethod
+ 
+     @staticmethod
+-    def write_worker_notebook(output_path: Path) -> None:
+-        """Write the Colab worker template to a file for the user to upload."""
+-        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
+-        logger.info("Colab worker template written to %s", output_path)
 +    def _render_worker_source(colab_drive_root: str = "") -> str:
 +        content = COLAB_WORKER_TEMPLATE
 +        if colab_drive_root.strip():
@@ -892,12 +917,8 @@ index eec6ad7..c5e3659 100644
 +        content = cls._render_worker_source(colab_drive_root)
 +        if _write_if_sha256_differs(output_path, content):
 +            logger.info("Colab worker template written to %s", output_path)
- 
-     @staticmethod
--    def write_worker_notebook(output_path: Path) -> None:
--        """Write the Colab worker template to a file for the user to upload."""
--        output_path.write_text(COLAB_WORKER_TEMPLATE, encoding="utf-8")
--        logger.info("Colab worker template written to %s", output_path)
++
++    @staticmethod
 +    def _build_worker_ipynb(source: str) -> str:
 +        notebook = {
 +            "nbformat": 4,
@@ -938,7 +959,7 @@ index eec6ad7..c5e3659 100644
  
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
-@@ -245,13 +763,81 @@ class ColabDriveSandbox:
+@@ -245,13 +784,81 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -1021,7 +1042,7 @@ index eec6ad7..c5e3659 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +848,80 @@ class ColabDriveSandbox:
+@@ -262,41 +869,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -1118,7 +1139,7 @@ index eec6ad7..c5e3659 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +938,100 @@ class ColabDriveSandbox:
+@@ -313,46 +959,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:

@@ -738,3 +738,52 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
             capture_dir=cap_stream,
         )
     assert "| stderr:" not in str(exc_info_nodup.value)
+
+    # AGY_ERROR 429 at start of stderr followed by >600 chars of trailing stack trace
+    # MUST NOT be dropped by tail-only truncation!
+    from co_scientist.llm.retry import (
+        RATE_LIMIT_BASE_MS,
+        CliRetryPolicy,
+        backoff_seconds,
+        is_rate_limit,
+    )
+
+    stderr_head_trace = (
+        'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}\n'
+        + ("    at stackFrame (/opt/agy/dist/cli.js:123:45)\n" * 15)
+    )
+    with pytest.raises(CliRetryableError) as exc_info_head:
+        provider.parse_outcome(
+            stdout=rc_err_stdout,
+            stderr=stderr_head_trace,
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert "429" in str(exc_info_head.value)
+    assert is_rate_limit(str(exc_info_head.value))
+
+    # RESOURCE_EXHAUSTED without literal 429 or "quota exceeded" MUST still classify as rate-limit retryable!
+    with pytest.raises(CliRetryableError) as exc_info_re:
+        provider.parse_outcome(
+            stdout=rc_err_stdout,
+            stderr='AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "message": "Model capacity exhausted"}\n',
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert is_rate_limit(str(exc_info_re.value))
+    assert (
+        backoff_seconds(1, str(exc_info_re.value), CliRetryPolicy(), jitter=1.0)
+        >= RATE_LIMIT_BASE_MS / 1000.0
+    )
+
+    # When payload is None and stderr has >800 chars of prefix before AGY_ERROR 429,
+    # excerpt extraction MUST preserve the rate-limit signal instead of truncating [:800]!
+    with pytest.raises(CliRetryableError) as exc_info_nopayload:
+        provider.parse_outcome(
+            stdout="",
+            stderr=("INFO verbose startup line\n" * 45)
+            + 'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}\n',
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert is_rate_limit(str(exc_info_nopayload.value))

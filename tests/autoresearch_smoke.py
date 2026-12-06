@@ -3885,6 +3885,103 @@ def get_harness(): return MiniLm()
             )
             self.assertEqual(int(direct_nb_path.stat().st_mtime), int(pinned_mtime))
 
+            # 1d. Colab-saved trailing-newline strip and CRLF endings MUST still count as equal (no rewrite / mtime churn)
+            colab_stripped_nb = json.loads(worker_ipynb.read_text(encoding="utf-8"))
+            colab_stripped_nb["cells"][0]["source"] = (
+                current_py.rstrip("\n").replace("\n", "\r\n").splitlines(keepends=True)
+            )
+            worker_ipynb.write_text(
+                json.dumps(colab_stripped_nb, indent=2) + "\n", encoding="utf-8"
+            )
+            os.utime(worker_ipynb, (pinned_mtime, pinned_mtime))
+            write_colab_drive_worker(qdir, home=root)
+            self.assertEqual(int(worker_ipynb.stat().st_mtime), int(pinned_mtime))
+
+            # 1e. Transient Drive FUSE OSError reading existing .ipynb MUST propagate instead of
+            #     clobbering gpuType="H100", outputs, and extra user cells with fallback_ipynb!
+            orig_nb_bytes = worker_ipynb.read_bytes()
+            resolved_worker_ipynb = worker_ipynb.resolve()
+            orig_read_text = pathlib.Path.read_text
+
+            def _flaky_nb_read_text(self_p: pathlib.Path, *a: Any, **kw: Any) -> str:
+                if self_p.resolve() == resolved_worker_ipynb:
+                    raise OSError("Simulated transient Drive FUSE EIO")
+                return orig_read_text(self_p, *a, **kw)
+
+            with mock.patch.object(pathlib.Path, "read_text", _flaky_nb_read_text):
+                with self.assertRaises(OSError):
+                    write_colab_drive_worker(qdir, home=root)
+            self.assertEqual(worker_ipynb.read_bytes(), orig_nb_bytes)
+
+            # 1f. nbformat 4.5 top-level cell["id"] == "rc_colab_drive_worker" (and regenerated ID
+            #     carrying the worker header) placed AFTER a user code cell MUST NOT clobber cell 0!
+            nb45_path = root / "nb45_worker.ipynb"
+            leading_user_cell = {
+                "cell_type": "code",
+                "id": "user_setup_cell",
+                "execution_count": 1,
+                "metadata": {},
+                "outputs": [],
+                "source": ["!nvidia-smi\n"],
+            }
+            nb45_doc = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {"colab": {"gpuType": "H100"}},
+                "cells": [
+                    leading_user_cell,
+                    {
+                        "cell_type": "code",
+                        "id": "rc_colab_drive_worker",
+                        "execution_count": 9,
+                        "metadata": {},
+                        "outputs": sample_outputs,
+                        "source": ["# outdated v4.5 worker\n"],
+                    },
+                ],
+            }
+            nb45_path.write_text(json.dumps(nb45_doc, indent=2) + "\n", encoding="utf-8")
+            ColabDriveSandbox.write_worker_ipynb(
+                nb45_path, colab_drive_root=custom_mount
+            )
+            nb45_after = json.loads(nb45_path.read_text(encoding="utf-8"))
+            self.assertEqual(nb45_after["cells"][0], leading_user_cell)
+            self.assertEqual("".join(nb45_after["cells"][1]["source"]), expected_direct_src)
+            self.assertEqual(nb45_after["cells"][1]["execution_count"], 9)
+            self.assertEqual(nb45_after["cells"][1]["outputs"], sample_outputs)
+
+            # Also when Colab regenerates cell id but worker header remains in cell 1
+            nb45_after["cells"][1]["id"] = "random_colab_id_99"
+            nb45_after["cells"][1]["source"] = [
+                "# === ResearchClaw Colab Worker ===\n",
+                "# outdated header worker\n",
+            ]
+            nb45_path.write_text(json.dumps(nb45_after, indent=2) + "\n", encoding="utf-8")
+            ColabDriveSandbox.write_worker_ipynb(
+                nb45_path, colab_drive_root=custom_mount
+            )
+            nb45_hdr = json.loads(nb45_path.read_text(encoding="utf-8"))
+            self.assertEqual(nb45_hdr["cells"][0], leading_user_cell)
+            self.assertEqual("".join(nb45_hdr["cells"][1]["source"]), expected_direct_src)
+
+            # 1g. End-to-end ModuleNotFoundError stdlib fallback path of write_colab_drive_worker
+            from autoresearch import colab_bridge as cb_mod
+
+            fb_nb = json.loads(worker_ipynb.read_text(encoding="utf-8"))
+            fb_nb["cells"][0]["source"] = ["# outdated for stdlib fallback\n"]
+            worker_ipynb.write_text(json.dumps(fb_nb, indent=2) + "\n", encoding="utf-8")
+            with mock.patch.object(
+                cb_mod,
+                "ensure_rc_importable",
+                side_effect=ModuleNotFoundError("simulated missing researchclaw"),
+            ):
+                write_colab_drive_worker(qdir, home=root)
+            fb_after = json.loads(worker_ipynb.read_text(encoding="utf-8"))
+            self.assertEqual("".join(fb_after["cells"][0]["source"]), current_py)
+            self.assertEqual(fb_after["metadata"]["colab"]["gpuType"], "H100")
+            self.assertEqual(fb_after["cells"][0]["execution_count"], 7)
+            self.assertEqual(fb_after["cells"][1], extra_user_cell)
+
             # 2. run_cycle caches resolved round ColabCliConfig at round start and reuses it in
             #    finally: even if the YAML config file disappears mid-round!
             compact_db = root / "cached_compact.sqlite3"

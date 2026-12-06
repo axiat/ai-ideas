@@ -447,22 +447,40 @@ def _write_if_sha256_differs(output_path: pathlib.Path, content: str) -> bool:
     return True
 
 
+def _cell_source_text(cell: dict[str, Any]) -> str | None:
+    raw_src = cell.get("source")
+    if isinstance(raw_src, list) and all(isinstance(part, str) for part in raw_src):
+        return "".join(raw_src)
+    if isinstance(raw_src, str):
+        return raw_src
+    return None
+
+
+def _normalize_cell_source(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
 def _find_worker_code_cell(cells: list[Any]) -> dict[str, Any] | None:
+    header_match: dict[str, Any] | None = None
     first_code: dict[str, Any] | None = None
     for cell in cells:
         if not isinstance(cell, dict):
             continue
         meta = cell.get("metadata")
         cell_type = cell.get("cell_type")
-        if (
-            isinstance(meta, dict)
-            and meta.get("id") == "rc_colab_drive_worker"
-            and cell_type in (None, "code")
+        if cell_type in (None, "code") and (
+            (isinstance(meta, dict) and meta.get("id") == "rc_colab_drive_worker")
+            or cell.get("id") == "rc_colab_drive_worker"
         ):
             return cell
-        if first_code is None and cell_type == "code":
-            first_code = cell
-    return first_code
+        if cell_type == "code":
+            if first_code is None:
+                first_code = cell
+            if header_match is None:
+                src_txt = _cell_source_text(cell) or ""
+                if "# === ResearchClaw Colab Worker ===" in src_txt:
+                    header_match = cell
+    return header_match if header_match is not None else first_code
 
 
 def _sync_worker_ipynb(
@@ -470,27 +488,30 @@ def _sync_worker_ipynb(
 ) -> bool:
     if output_path.is_file():
         try:
-            nb = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            nb = None
-        if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
-            target_cell = _find_worker_code_cell(nb["cells"])
-            if target_cell is not None:
-                raw_src = target_cell.get("source")
-                if isinstance(raw_src, list) and all(
-                    isinstance(part, str) for part in raw_src
-                ):
-                    existing_source: str | None = "".join(raw_src)
-                elif isinstance(raw_src, str):
-                    existing_source = raw_src
-                else:
-                    existing_source = None
-                if existing_source == py_content:
-                    return False
-                target_cell["source"] = py_content.splitlines(keepends=True)
-                updated_text = json.dumps(nb, indent=2) + "\n"
-                _atomic_write_bytes(output_path, updated_text.encode("utf-8"))
-                return True
+            raw_text: str | None = output_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raw_text = None
+        except UnicodeDecodeError:
+            raw_text = ""
+        if raw_text is not None:
+            try:
+                nb = json.loads(raw_text)
+            except json.JSONDecodeError:
+                nb = None
+            if isinstance(nb, dict) and isinstance(nb.get("cells"), list):
+                target_cell = _find_worker_code_cell(nb["cells"])
+                if target_cell is not None:
+                    existing_source = _cell_source_text(target_cell)
+                    if (
+                        existing_source is not None
+                        and _normalize_cell_source(existing_source)
+                        == _normalize_cell_source(py_content)
+                    ):
+                        return False
+                    target_cell["source"] = py_content.splitlines(keepends=True)
+                    updated_text = json.dumps(nb, indent=2) + "\n"
+                    _atomic_write_bytes(output_path, updated_text.encode("utf-8"))
+                    return True
     _atomic_write_bytes(output_path, fallback_ipynb.encode("utf-8"))
     return True
 
@@ -523,11 +544,13 @@ def write_colab_drive_worker(
         py_content = ColabDriveSandbox._render_worker_source(colab_mount_path)
         ipynb_content = ColabDriveSandbox._render_worker_ipynb(colab_mount_path)
     except ModuleNotFoundError:
-        py_content = _read_worker_template_stdlib().replace(
-            '_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"',
-            f"_CONFIGURED_DRIVE_ROOT = {colab_mount_path!r}",
-            1,
-        )
+        py_content = _read_worker_template_stdlib()
+        if colab_mount_path.strip():
+            py_content = py_content.replace(
+                '_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"',
+                f"_CONFIGURED_DRIVE_ROOT = {colab_mount_path.strip()!r}",
+                1,
+            )
         ipynb_content = _render_ipynb_fallback(py_content)
     _write_if_sha256_differs(worker_py, py_content)
     _sync_worker_ipynb(worker_ipynb, py_content, ipynb_content)

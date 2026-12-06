@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config import Config
-from ..retry import CliBackendError, classify_failure
+from ..retry import CliBackendError, classify_failure, is_transient
 from ..routing import effort_for_thinking_tokens
 from ..types import (
     AgentCallSpec,
@@ -54,6 +54,37 @@ _AGY_DENY_RULES: tuple[str, ...] = (
     "execute_url(*)",
     "download_url(*)",
 )
+_STDERR_SIGNAL_RE = re.compile(
+    r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"too many requests|overloaded|deadline_exceeded|timed out|"
+    r"internal server error|connection error|network error|socket hang up|"
+    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503)(?!\w)",
+    re.I,
+)
+
+
+def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
+    """Keep high-signal error lines (e.g. AGY_ERROR / 429 / RESOURCE_EXHAUSTED) intact under truncation."""
+    if len(text) <= max_chars:
+        return text
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    signal_lines = [ln for ln in lines if _STDERR_SIGNAL_RE.search(ln)]
+    if signal_lines:
+        joined = " | ".join(signal_lines)
+        if len(joined) <= max_chars:
+            return joined
+        transient_lines = [ln for ln in signal_lines if is_transient(ln)]
+        pick = transient_lines[-1] if transient_lines else signal_lines[-1]
+        if len(pick) <= max_chars:
+            return pick
+        m = _STDERR_SIGNAL_RE.search(pick)
+        if m is not None:
+            half = max_chars // 2
+            start = max(0, min(m.start() - half, len(pick) - max_chars))
+            return pick[start : start + max_chars]
+        return pick[-max_chars:]
+    half = max(1, (max_chars - 5) // 2)
+    return f"{text[:half]} ... {text[-half:]}"
 
 
 def _extract_agy_result_payload(
@@ -185,7 +216,9 @@ class AgyCliProvider(AgentCliProvider):
             stdout, require_stream_result=stream_json
         )
         if payload is None:
-            detail = (stderr or stdout or "no output").strip()[:800]
+            detail = _extract_error_excerpt(
+                (stderr or stdout or "no output").strip(), 800
+            )
             kind = "stream-json result event" if stream_json else "parseable JSON"
             raise classify_failure(
                 f"agy did not emit {kind} (exit {returncode}): {detail}"
@@ -243,14 +276,13 @@ class AgyCliProvider(AgentCliProvider):
                 or finished_reason
                 or "unknown agy error"
             ).strip()
-            if (
-                (returncode != 0 or status_bad)
-                and stderr_clean
-                and stderr_clean not in primary
-            ):
-                detail = f"{primary[:400]} | stderr: {stderr_clean[-400:]}"
+            if stderr_clean and stderr_clean not in primary:
+                detail = (
+                    f"{_extract_error_excerpt(primary, 400)} | stderr: "
+                    f"{_extract_error_excerpt(stderr_clean, 400)}"
+                )
             else:
-                detail = primary[:800]
+                detail = _extract_error_excerpt(primary, 800)
             raise classify_failure(
                 f"agy failed (status={status}, exit={returncode}): {detail}"
             )

@@ -1741,11 +1741,15 @@ class ColabCliSandbox:
             )
             if cp_pkg.returncode != 0:
                 pkg_diag = f"{cp_pkg.stdout}\n{cp_pkg.stderr}"
+                pkg_diag_lower = pkg_diag.lower()
                 msg = (
                     f"Colab package install failed on {sess_name}: "
                     f"{(cp_pkg.stderr or cp_pkg.stdout)[-400:]}"
                 )
-                if _is_session_lost_exec(sess_name, pkg_diag.lower()):
+                pip_ran_remotely = "calledprocesserror" in pkg_diag_lower
+                if not pip_ran_remotely and _is_session_lost_exec(
+                    sess_name, pkg_diag_lower
+                ):
                     raise _SessionLostDuringBootstrapError(msg)
                 raise RuntimeError(msg)
         if self.config.setup_script.strip():
@@ -1764,7 +1768,7 @@ class ColabCliSandbox:
                     f"{(cp_set.stderr or cp_set.stdout)[-400:]}"
                 )
                 setup_script_exited = bool(
-                    re.search(r"(?m)^__RC_SETUP_EXIT__:-?[1-9]\d*$", cp_set.stdout)
+                    re.search(r"(?m)^__RC_SETUP_EXIT__:-?[1-9]\d*\r?$", cp_set.stdout)
                 )
                 if not setup_script_exited and _is_session_lost_exec(
                     sess_name, set_diag.lower()

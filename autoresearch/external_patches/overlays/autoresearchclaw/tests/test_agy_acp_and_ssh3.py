@@ -3671,7 +3671,11 @@ if sub == "new":
         fh.write(json.dumps(sess) + "\\n")
     sys.exit(0)
 if sub == "install":
-    sys.stderr.write("ERROR: HTTP error 404 while getting https://pypi.org/simple/missing/ (401 token expired)\\n")
+    sys.stderr.write(
+        "ERROR: HTTP error 404 while getting https://pypi.org/simple/missing/ (401 token expired)\\n"
+        "HTTPError: 404 Client Error: Not Found for url: https://private-pypi.example.com/missing.whl\\n"
+        "subprocess.CalledProcessError: Command '['/usr/bin/python3', '-m', 'pip', 'install', 'missing-pkg']' returned non-zero exit status 1.\\n"
+    )
     sys.exit(1)
 sys.exit(0)
 """,
@@ -3746,7 +3750,7 @@ if sub == "exec":
     rf = VM.parent / "_run.py"
     rf.write_text(code, encoding="utf-8")
     cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
-    sys.stdout.write(cp.stdout)
+    sys.stdout.write(cp.stdout.replace("\\n", "\\r\\n"))
     sys.stderr.write(cp.stderr)
     sys.exit(cp.returncode)
 sys.exit(0)
@@ -3895,6 +3899,19 @@ sys.exit(0)
         encoding="utf-8",
     )
 
+    # Task C: pre-existing corrupt non-UTF-8 done_dir/result.json while run_dir.exists()
+    # flickers False -> `_done_already_has_result` MUST catch UnicodeDecodeError instead of crashing worker!
+    t_corrupt_utf8 = dr / "pending" / "rc-03-corrupt-utf8-done"
+    t_corrupt_utf8.mkdir()
+    (t_corrupt_utf8 / "main.py").write_text("print('UTF8_RECOVERY_OK')\n", encoding="utf-8")
+    (t_corrupt_utf8 / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_corrupt_utf8 / "_READY").write_text("1\n", encoding="utf-8")
+    corrupt_done_dir = dr / "done" / "rc-03-corrupt-utf8-done"
+    corrupt_done_dir.mkdir(parents=True)
+    (corrupt_done_dir / "result.json").write_bytes(b"\xff\xfe\x00corrupt_utf8")
+
     w_src = ColabDriveSandbox._render_worker_source(str(dr))
 
     class _StopC1b(BaseException):
@@ -3909,6 +3926,7 @@ sys.exit(0)
         "split_done": False,
         "read_eio_count": 0,
         "flickered_false": False,
+        "corrupt_flickered": False,
         "ticks": 0,
     }
     eio_rmtree_calls: list[str] = []
@@ -3939,6 +3957,14 @@ sys.exit(0)
         ):
             eio_state["flickered_false"] = True
             return False  # Transient negative dentry cache while stale done_dir exists!
+        if (
+            self_p == (dr / "running" / "rc-03-corrupt-utf8-done")
+            and orig_exists(self_p)
+            and not eio_state["corrupt_flickered"]
+            and orig_exists(self_p / "main.py")
+        ):
+            eio_state["corrupt_flickered"] = True
+            return False  # Transient negative dentry cache while corrupt UTF-8 done_dir exists!
         return orig_exists(self_p)
 
     def _c1b_rmtree(p: object, *a: object, **kw: object) -> None:
@@ -3999,3 +4025,8 @@ sys.exit(0)
     assert "FRESH_RESULT_OK" in stale_res["stdout"]
     assert "STALE_WRONG_RESULT" not in stale_res["stdout"]
     assert (stale_done_dir / "_DONE_READY").is_file()
+
+    assert eio_state["corrupt_flickered"] is True
+    corrupt_res = json.loads((corrupt_done_dir / "result.json").read_text(encoding="utf-8"))
+    assert corrupt_res["returncode"] == 0 and "UTF8_RECOVERY_OK" in corrupt_res["stdout"]
+    assert (corrupt_done_dir / "_DONE_READY").is_file()
