@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..d47a772 100644
+index eec6ad7..7913a63 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -211,7 +211,14 @@ index eec6ad7..d47a772 100644
  import shutil
  import time
  import uuid
-@@ -42,7 +43,18 @@ from google.colab import drive
+@@ -36,13 +37,24 @@ COLAB_WORKER_TEMPLATE = '''\
+ # Run this cell in Google Colab with GPU enabled.
+ # It polls Google Drive for experiment tasks and executes them.
+ 
+-import os, json, time, subprocess, traceback
++import os, json, time, shutil, subprocess, traceback
+ from pathlib import Path
+ from google.colab import drive
  
  drive.mount("/content/drive")
  
@@ -231,7 +238,14 @@ index eec6ad7..d47a772 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -54,83 +66,327 @@ print(f"Worker ready. Watching {PENDING}")
+@@ -50,87 +62,425 @@ DONE = DRIVE_ROOT / "done"
+ for d in [PENDING, RUNNING, DONE]:
+     d.mkdir(parents=True, exist_ok=True)
+ 
++_MANIFEST_WAIT_LOG = {}
++_CLAIM_SKIP_LOG = {}
++
+ print(f"Worker ready. Watching {PENDING}")
  print("Press Ctrl+C or stop the cell to quit.\\n")
  
  while True:
@@ -306,13 +320,13 @@ index eec6ad7..d47a772 100644
 -                    "stdout": "",
 -                    "stderr": traceback.format_exc(),
 -                }
--
--        # Write result and move to done
--        (run_dir / "result.json").write_text(json.dumps(result))
--        run_dir.rename(done_dir)
--        print(f"[{task_id}] Done (exit {result['returncode']})")
++                continue
++            if not isinstance(spec_peek, dict):
 +                continue
 +            ep_peek = str(spec_peek.get("entry_point") or "main.py")
++            ep_peek_path = Path(ep_peek)
++            if not ep_peek or ep_peek_path.is_absolute() or ".." in ep_peek_path.parts:
++                continue
 +            if not (task_dir / ep_peek).is_file():
 +                continue
 +            if spec_peek.get("has_setup_script") and not (task_dir / "setup.sh").is_file():
@@ -320,45 +334,74 @@ index eec6ad7..d47a772 100644
 +            expected_files = spec_peek.get("expected_files")
 +            if isinstance(expected_files, dict):
 +                manifest_ready = True
++                _missing_files = []
 +                for rel_p, exp_size in expected_files.items():
 +                    rel_s = str(rel_p)
 +                    rel_path = Path(rel_s)
 +                    if not rel_s or rel_path.is_absolute() or ".." in rel_path.parts:
 +                        manifest_ready = False
++                        _missing_files.append(f"{rel_s!r}(invalid_path)")
 +                        break
 +                    cand_fp = task_dir / rel_path
 +                    try:
 +                        if not cand_fp.is_file() or cand_fp.stat().st_size != int(exp_size):
 +                            manifest_ready = False
-+                            break
++                            _act_sz = cand_fp.stat().st_size if cand_fp.is_file() else "missing"
++                            _missing_files.append(f"{rel_s}({_act_sz}/{exp_size})")
++                            if len(_missing_files) >= 3:
++                                break
 +                    except (OSError, ValueError, TypeError):
 +                        manifest_ready = False
-+                        break
++                        _missing_files.append(f"{rel_s}(unreadable)")
++                        if len(_missing_files) >= 3:
++                            break
 +                if not manifest_ready:
++                    _now_m = time.monotonic()
++                    _last_log = _MANIFEST_WAIT_LOG.get(task_dir.name)
++                    if _last_log is None or (_now_m - _last_log) >= 30.0:
++                        _MANIFEST_WAIT_LOG[task_dir.name] = _now_m
++                        print(
++                            f"[{task_dir.name}] Waiting for Drive sync of manifest files: "
++                            + ", ".join(_missing_files)
++                        )
 +                    continue
++            _MANIFEST_WAIT_LOG.pop(task_dir.name, None)
 +
 +            task_id = task_dir.name
 +            run_dir = RUNNING / task_id
 +            done_dir = DONE / task_id
 +            if run_dir.exists():
-+                import shutil as _sh
-+                _sh.rmtree(run_dir, ignore_errors=True)
-+
++                _now_c = time.monotonic()
++                _last_c = _CLAIM_SKIP_LOG.get(task_id)
++                if _last_c is None or (_now_c - _last_c) >= 30.0:
++                    _CLAIM_SKIP_LOG[task_id] = _now_c
++                    print(f"[{task_id}] Skipping claim: {run_dir} already exists")
++                continue
+ 
+-        # Write result and move to done
+-        (run_dir / "result.json").write_text(json.dumps(result))
+-        run_dir.rename(done_dir)
+-        print(f"[{task_id}] Done (exit {result['returncode']})")
 +            # Move to running
 +            task_dir.rename(run_dir)
++            _CLAIM_SKIP_LOG.pop(task_id, None)
 +            print(f"[{task_id}] Running...")
 +
-+            spec = {}
++            spec = dict(spec_peek)
 +            spec_file = run_dir / "_rc_task_spec.json"
 +            if spec_file.is_file():
 +                try:
-+                    spec = json.loads(spec_file.read_text(encoding="utf-8"))
++                    _loaded_spec = json.loads(spec_file.read_text(encoding="utf-8"))
++                    if isinstance(_loaded_spec, dict):
++                        spec = _loaded_spec
 +                except Exception:
-+                    spec = {}
++                    pass
 +
 +            child_env = os.environ.copy()
-+            for k, v in (spec.get("env_vars") or {}).items():
-+                child_env[str(k)] = str(v)
++            _raw_env = spec.get("env_vars")
++            if isinstance(_raw_env, dict):
++                for k, v in _raw_env.items():
++                    child_env[str(k)] = str(v)
 +
 +            result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
 +            setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
@@ -401,18 +444,30 @@ index eec6ad7..d47a772 100644
 +                        "stderr": f"setup.sh error:\\n{traceback.format_exc()}",
 +                    }
 +
-+            # Find entry point
++            # Resolve declared entry point without falling back to unrelated *.py files
 +            ep_rel = str(spec.get("entry_point") or "main.py")
-+            entry = run_dir / ep_rel
-+            if not entry.exists():
-+                # Try first .py file
-+                py_files = [
-+                    p for p in sorted(run_dir.glob("*.py"))
-+                    if p.name != "experiment_harness.py"
-+                ]
-+                entry = py_files[0] if py_files else None
++            ep_rel_path = Path(ep_rel)
++            if not ep_rel or ep_rel_path.is_absolute() or ".." in ep_rel_path.parts:
++                entry = None
++                if not setup_failed:
++                    result = {
++                        "returncode": -1,
++                        "stdout": "",
++                        "stderr": f"Invalid declared entry point: {ep_rel}",
++                    }
++            else:
++                entry = run_dir / ep_rel_path
++                if not entry.is_file():
++                    entry = None
++                    if not setup_failed:
++                        result = {
++                            "returncode": -1,
++                            "stdout": "",
++                            "stderr": f"Declared entry point not found: {ep_rel}",
++                        }
 +
-+            extra_args = [str(a) for a in (spec.get("args") or [])]
++            _raw_args = spec.get("args")
++            extra_args = [str(a) for a in _raw_args] if isinstance(_raw_args, list) else []
 +            exec_timeout = int(spec.get("timeout_sec") or 1800)
 +
 +            if not setup_failed and entry:
@@ -445,22 +500,71 @@ index eec6ad7..d47a772 100644
 +                        "stderr": traceback.format_exc(),
 +                    }
 +
-+            # Write result atomically, move to done/, and emit _DONE_READY after rename
-+            tmp_res = run_dir / "result.json.tmp"
-+            tmp_res.write_text(json.dumps(result), encoding="utf-8")
-+            os.replace(tmp_res, run_dir / "result.json")
-+            for _rn_try in range(3):
++            # Write result atomically with bounded FUSE retry recovery, move to done/, and emit _DONE_READY after rename
++            _res_json = json.dumps(result)
++            _wrote_in_running = False
++            for _wr_try in range(5):
 +                try:
-+                    if done_dir.exists():
-+                        import shutil as _sh2
-+                        _sh2.rmtree(done_dir, ignore_errors=True)
-+                    run_dir.rename(done_dir)
++                    if not run_dir.exists() and (done_dir / "result.json").is_file():
++                        _wrote_in_running = True
++                        break
++                    tmp_res = run_dir / "result.json.tmp"
++                    tmp_res.write_text(_res_json, encoding="utf-8")
++                    os.replace(tmp_res, run_dir / "result.json")
++                    _wrote_in_running = True
++                    break
++                except OSError as _wr_err:
++                    if _wr_try < 4:
++                        time.sleep(1)
++                    else:
++                        print(f"[{task_id}] FUSE write retry exhausted in running/: {_wr_err}")
++
++            _moved_to_done = False
++            if _wrote_in_running:
++                for _rn_try in range(5):
++                    try:
++                        if not run_dir.exists() and (done_dir / "result.json").is_file():
++                            _moved_to_done = True
++                            break
++                        if done_dir.exists():
++                            shutil.rmtree(done_dir, ignore_errors=True)
++                        run_dir.rename(done_dir)
++                        _moved_to_done = True
++                        break
++                    except OSError:
++                        try:
++                            if not run_dir.exists() and (done_dir / "result.json").is_file():
++                                _moved_to_done = True
++                                break
++                        except OSError:
++                            pass
++                        if _rn_try < 4:
++                            time.sleep(1)
++
++            if not _moved_to_done:
++                for _fb_try in range(5):
++                    try:
++                        if not run_dir.exists() and (done_dir / "result.json").is_file():
++                            break
++                        done_dir.mkdir(parents=True, exist_ok=True)
++                        _fb_tmp = done_dir / "result.json.tmp"
++                        _fb_tmp.write_text(_res_json, encoding="utf-8")
++                        os.replace(_fb_tmp, done_dir / "result.json")
++                        break
++                    except OSError:
++                        if _fb_try == 4:
++                            raise
++                        time.sleep(1)
++                shutil.rmtree(run_dir, ignore_errors=True)
++
++            for _dr_try in range(5):
++                try:
++                    (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
 +                    break
 +                except OSError:
-+                    if _rn_try == 2:
++                    if _dr_try == 4:
 +                        raise
 +                    time.sleep(1)
-+            (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
 +            print(f"[{task_id}] Done (exit {result['returncode']})")
 +        except OSError as _task_fuse_err:
 +            print(f"[worker] Transient Drive FUSE error on {task_dir.name}: {_task_fuse_err}")
@@ -617,7 +721,7 @@ index eec6ad7..d47a772 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +405,7 @@ class ColabDriveSandbox:
+@@ -149,6 +499,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -625,7 +729,7 @@ index eec6ad7..d47a772 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +462,19 @@ class ColabDriveSandbox:
+@@ -205,8 +556,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -645,7 +749,7 @@ index eec6ad7..d47a772 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +482,82 @@ class ColabDriveSandbox:
+@@ -214,26 +576,88 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -703,10 +807,7 @@ index eec6ad7..d47a772 100644
          logger.info("Colab worker template written to %s", output_path)
  
 +    @classmethod
-+    def write_worker_ipynb(
-+        cls, output_path: Path, *, colab_drive_root: str = ""
-+    ) -> None:
-+        """Write a ready-to-open Jupyter `.ipynb` Colab worker notebook."""
++    def _render_worker_ipynb(cls, colab_drive_root: str = "") -> str:
 +        source = cls._render_worker_source(colab_drive_root)
 +        notebook = {
 +            "nbformat": 4,
@@ -730,13 +831,22 @@ index eec6ad7..d47a772 100644
 +                }
 +            ],
 +        }
-+        output_path.write_text(json.dumps(notebook, indent=2) + "\n", encoding="utf-8")
++        return json.dumps(notebook, indent=2) + "\n"
++
++    @classmethod
++    def write_worker_ipynb(
++        cls, output_path: Path, *, colab_drive_root: str = ""
++    ) -> None:
++        """Write a ready-to-open Jupyter `.ipynb` Colab worker notebook."""
++        output_path.write_text(
++            cls._render_worker_ipynb(colab_drive_root), encoding="utf-8"
++        )
 +        logger.info("Colab worker notebook written to %s", output_path)
 +
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -245,13 +569,63 @@ class ColabDriveSandbox:
+@@ -245,13 +669,76 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -763,6 +873,17 @@ index eec6ad7..d47a772 100644
 +        raw = getattr(self.config, "setup_timeout_sec", self._DEFAULT_SETUP_TIMEOUT_SEC)
 +        return max(600, int(raw or self._DEFAULT_SETUP_TIMEOUT_SEC))
 +
++    @staticmethod
++    def _is_drive_ignored_junk_file(fp: Path) -> bool:
++        name = fp.name
++        lower = name.lower()
++        return (
++            lower in (".ds_store", "thumbs.db", "desktop.ini")
++            or name.startswith("~$")
++            or name.startswith("._")
++            or lower.endswith(".tmp")
++        )
++
 +    def _write_task_spec(
 +        self,
 +        staging: Path,
@@ -779,6 +900,8 @@ index eec6ad7..d47a772 100644
 +        expected_files: dict[str, int] = {}
 +        for fp in sorted(staging.rglob("*")):
 +            if not fp.is_file():
++                continue
++            if self._is_drive_ignored_junk_file(fp):
 +                continue
 +            rel = fp.relative_to(staging).as_posix()
 +            if rel in ("_rc_task_spec.json", "_READY"):
@@ -801,7 +924,7 @@ index eec6ad7..d47a772 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +636,80 @@ class ColabDriveSandbox:
+@@ -262,41 +749,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -898,7 +1021,7 @@ index eec6ad7..d47a772 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +726,100 @@ class ColabDriveSandbox:
+@@ -313,46 +839,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -1140,7 +1263,7 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..2622693 100644
+index 20f0336..cd5e300 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,22 @@ Key advantage: a single persistent session maintains context across all
@@ -1166,7 +1289,7 @@ index 20f0336..2622693 100644
  from typing import Any
  
  from researchclaw.llm.client import LLMResponse
-@@ -31,6 +37,32 @@ _DONE_RE = re.compile(r"^\[done\]")
+@@ -31,6 +37,31 @@ _DONE_RE = re.compile(r"^\[done\]")
  _CLIENT_RE = re.compile(r"^\[client\]")
  _ACPX_RE = re.compile(r"^\[acpx\]")
  _TOOL_RE = re.compile(r"^\[tool\]")
@@ -1194,12 +1317,11 @@ index 20f0336..2622693 100644
 +    "mcp(*)",
 +    "execute_url(*)",
 +    "download_url(*)",
-+    "unsandboxed(*)",
 +)
  
  
  @dataclass
-@@ -43,6 +75,10 @@ class ACPConfig:
+@@ -43,6 +74,10 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -1210,7 +1332,7 @@ index 20f0336..2622693 100644
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +111,14 @@ class ACPClient:
+@@ -75,6 +110,14 @@ class ACPClient:
          self.config = acp_config
          self._acpx: str | None = acp_config.acpx_command or None
          self._session_ready = False
@@ -1225,7 +1347,7 @@ index 20f0336..2622693 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +130,34 @@ class ACPClient:
+@@ -86,13 +129,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -1264,7 +1386,7 @@ index 20f0336..2622693 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +189,64 @@ class ACPClient:
+@@ -124,28 +188,64 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -1336,7 +1458,7 @@ index 20f0336..2622693 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -153,8 +254,148 @@ class ACPClient:
+@@ -153,8 +253,148 @@ class ACPClient:
          except Exception as exc:  # noqa: BLE001
              return False, f"ACP session init failed: {exc}"
  
@@ -1486,7 +1608,7 @@ index 20f0336..2622693 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +446,406 @@ class ACPClient:
+@@ -205,6 +445,406 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  

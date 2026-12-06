@@ -245,7 +245,8 @@ def export_from_compact_memory(
 ) -> list[dict[str, Any]]:
     plugin = load_harness(harness)
     h_fields = _brief_harness_fields(plugin, backend)
-    eff_query = (query or plugin.default_query).strip()
+    raw_query = query.strip() if isinstance(query, str) else ""
+    eff_query = raw_query or plugin.default_query.strip()
     excluded_ids: set[str] = set()
     if only_untested and pathlib.Path(db_path).is_file():
         eff_err_cap = (
@@ -427,10 +428,15 @@ def main(argv: list[str] | None = None) -> int:
             harness=plugin,
             backend=args.backend,
         )
+    norm_query = (
+        args.query.strip()
+        if isinstance(args.query, str) and args.query.strip()
+        else None
+    )
     if not briefs and args.source in ("auto", "awr"):
-        if args.query is not None:
+        if norm_query is not None:
             briefs = export_from_compact_memory(
-                args.query,
+                norm_query,
                 limit=args.limit,
                 harness=plugin,
                 backend=args.backend,

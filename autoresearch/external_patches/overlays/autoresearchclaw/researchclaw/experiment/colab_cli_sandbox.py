@@ -1018,6 +1018,9 @@ class ColabCliSandbox:
             )
             if cp.returncode != 0:
                 return None
+            combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
+            if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
+                return None
             clean_out, _ = _clean_colab_stdout(cp.stdout)
             return _parse_session_entries(clean_out)
         except Exception:  # noqa: BLE001
@@ -1055,6 +1058,13 @@ class ColabCliSandbox:
             except OSError as exc:
                 last_err = f"OS error ({exc})"
             else:
+                combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
+                if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
+                    diag = (cp.stderr or cp.stdout or "").strip()[-300:]
+                    raise RuntimeError(
+                        f"Failed to probe existing Colab session {self.config.session_name!r}: "
+                        f"not yet authenticated (rc={cp.returncode}): {diag}"
+                    )
                 if cp.returncode == 0:
                     clean_out, _ = _clean_colab_stdout(cp.stdout)
                     return clean_out
@@ -1102,7 +1112,7 @@ class ColabCliSandbox:
         """
         pre_has_sess = bool(
             pre_entries is not None
-            and any(name == sess_name for name, _ep, _hw in pre_entries)
+            and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
         )
         post_entries = self._list_session_entries()
         if post_entries is None:
@@ -1135,7 +1145,9 @@ class ColabCliSandbox:
             return False
 
         matching_post = [
-            (name, ep, hw) for name, ep, hw in post_entries if name == sess_name
+            (name, ep, hw)
+            for name, ep, hw in post_entries
+            if sess_name in (name, ep)
         ]
         if matching_post:
             if pre_entries is not None:
@@ -1360,7 +1372,7 @@ class ColabCliSandbox:
                 ):
                     pre_entries = list(attach_probe_entries)
                 if pre_entries is not None and any(
-                    name == sess_name for name, _ep, _hw in pre_entries
+                    sess_name in (name, ep) for name, ep, _hw in pre_entries
                 ):
                     logger.warning(
                         "Colab session %s already exists in store before `colab new`; "
@@ -1368,7 +1380,12 @@ class ColabCliSandbox:
                         sess_name,
                     )
                     sess_name = self._fresh_session_name(
-                        exclude={name for name, _ep, _hw in pre_entries}
+                        exclude={
+                            tok
+                            for name, ep, _hw in pre_entries
+                            for tok in (name, ep)
+                            if tok
+                        }
                     )
 
                 new_args = ["new", "-s", sess_name]
@@ -1408,7 +1425,16 @@ class ColabCliSandbox:
                         self._allocated_hardware,
                         use_high_mem,
                     )
-                    self._run_session_bootstrap_once(sess_name)
+                    try:
+                        self._run_session_bootstrap_once(sess_name)
+                    except _SessionLostDuringBootstrapError as exc:
+                        logger.warning(
+                            "Newly provisioned Colab session %s lost during bootstrap (%s); invalidating...",
+                            sess_name,
+                            exc,
+                        )
+                        self._invalidate_dead_session()
+                        raise
                     return sess_name
 
                 last_detail = f"{cp_new.stdout}\n{cp_new.stderr}".strip()
@@ -1730,6 +1756,20 @@ class ColabCliSandbox:
             for attempt in range(2):
                 try:
                     sess_name = self._ensure_session()
+                except _SessionLostDuringBootstrapError as exc:
+                    if attempt == 0:
+                        logger.warning(
+                            "Colab session lost during post-provision bootstrap (%s); retrying...",
+                            exc,
+                        )
+                        continue
+                    return SandboxResult(
+                        returncode=-1,
+                        stdout="",
+                        stderr=str(exc),
+                        elapsed_sec=time.monotonic() - t0,
+                        metrics={},
+                    )
                 except Exception as exc:  # noqa: BLE001
                     return SandboxResult(
                         returncode=-1,
@@ -1742,14 +1782,15 @@ class ColabCliSandbox:
                 cp_up = self._upload_file(sess_name, bundle_local, bundle_remote)
                 if cp_up.returncode != 0:
                     up_diag = f"{cp_up.stdout}\n{cp_up.stderr}".lower()
-                    if attempt == 0 and _is_session_lost_upload(sess_name, up_diag):
+                    if _is_session_lost_upload(sess_name, up_diag):
                         logger.warning(
-                            "Colab session %s lost during upload (%s); re-provisioning...",
+                            "Colab session %s lost during upload (%s); invalidating...",
                             sess_name,
                             (cp_up.stderr or cp_up.stdout).strip()[-160:],
                         )
                         self._invalidate_dead_session()
-                        continue
+                        if attempt == 0:
+                            continue
                     return SandboxResult(
                         returncode=-1,
                         stdout="",

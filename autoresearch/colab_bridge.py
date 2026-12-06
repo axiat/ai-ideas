@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -391,7 +392,7 @@ def _read_worker_template_stdlib() -> str:
     raise RuntimeError(f"COLAB_WORKER_TEMPLATE not found in {colab_sb_py}")
 
 
-def _write_ipynb_fallback(output_path: pathlib.Path, source: str) -> None:
+def _render_ipynb_fallback(source: str) -> str:
     notebook = {
         "nbformat": 4,
         "nbformat_minor": 5,
@@ -414,7 +415,21 @@ def _write_ipynb_fallback(output_path: pathlib.Path, source: str) -> None:
             }
         ],
     }
-    output_path.write_text(json.dumps(notebook, indent=2) + "\n", encoding="utf-8")
+    return json.dumps(notebook, indent=2) + "\n"
+
+
+def _write_if_sha256_differs(output_path: pathlib.Path, content: str) -> bool:
+    expected_bytes = content.encode("utf-8")
+    expected_digest = hashlib.sha256(expected_bytes).digest()
+    if output_path.is_file():
+        try:
+            current_digest = hashlib.sha256(output_path.read_bytes()).digest()
+            if current_digest == expected_digest:
+                return False
+        except OSError:
+            pass
+    output_path.write_bytes(expected_bytes)
+    return True
 
 
 def write_colab_drive_worker(
@@ -423,7 +438,7 @@ def write_colab_drive_worker(
     home: pathlib.Path | None = None,
     account_hint: str = "",
 ) -> pathlib.Path:
-    """Write hardened `colab_worker.py` and `colab_worker.ipynb` into a Google Drive queue folder."""
+    """Write or upgrade `colab_worker.py` and `colab_worker.ipynb` when missing or stale (SHA-256 diff)."""
     norm_dir = normalize_colab_drive_queue_dir(
         drive_queue_dir if drive_queue_dir is not None else "auto",
         home=home,
@@ -442,20 +457,17 @@ def write_colab_drive_worker(
         ensure_rc_importable()
         from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
 
-        ColabDriveSandbox.write_worker_notebook(
-            worker_py, colab_drive_root=colab_mount_path
-        )
-        ColabDriveSandbox.write_worker_ipynb(
-            worker_ipynb, colab_drive_root=colab_mount_path
-        )
+        py_content = ColabDriveSandbox._render_worker_source(colab_mount_path)
+        ipynb_content = ColabDriveSandbox._render_worker_ipynb(colab_mount_path)
     except ModuleNotFoundError:
-        tpl = _read_worker_template_stdlib().replace(
+        py_content = _read_worker_template_stdlib().replace(
             '_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"',
             f"_CONFIGURED_DRIVE_ROOT = {colab_mount_path!r}",
             1,
         )
-        worker_py.write_text(tpl, encoding="utf-8")
-        _write_ipynb_fallback(worker_ipynb, tpl)
+        ipynb_content = _render_ipynb_fallback(py_content)
+    _write_if_sha256_differs(worker_py, py_content)
+    _write_if_sha256_differs(worker_ipynb, ipynb_content)
     return worker_py
 
 

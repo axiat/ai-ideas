@@ -5,8 +5,10 @@ Runs in driven tool-loop mode (`runs_own_loop = False`):
   and records `seen_urls` directly for citation verification.
 - Each LLM turn invokes `agy --sandbox --disable-slash-commands --settings <deny-file>
   --output-format json --model <model> [--effort <effort>]` in an isolated temporary
-  directory with metered API keys stripped from the environment and built-in shell,
-  file-write, and web/browser tools denied via session `--settings`.
+  directory with metered API keys stripped from the environment and the 7 active local
+  permission deny rules (`command(*)`, `read_file(*)`, `write_file(*)`, `read_url(*)`,
+  `mcp(*)`, `execute_url(*)`, `download_url(*)`) enforced via session `--settings`
+  (note: `search_web` is server-side and is not controlled by local permission rules).
 - Structured tool calls and final `record_*` schemas are enforced natively via
   `--json-schema <file>` with Gemini function-declaration schema normalization.
 """
@@ -51,7 +53,6 @@ _AGY_DENY_RULES: tuple[str, ...] = (
     "mcp(*)",
     "execute_url(*)",
     "download_url(*)",
-    "unsandboxed(*)",
 )
 
 
@@ -196,15 +197,49 @@ class AgyCliProvider(AgentCliProvider):
             if stream_json
             else (bool(status) and status.upper() != "SUCCESS")
         )
-        if returncode != 0 or status_bad:
-            detail = str(
-                payload.get("error") or payload.get("response") or stderr or "unknown agy error"
-            )[:800]
-            raise classify_failure(f"agy failed (status={status}, exit={returncode}): {detail}")
-
-        mode = mode_meta.get("mode", "text")
         structured = payload.get("structured_output")
         response_text = str(payload.get("response") or "").strip()
+        finished_reason = str(
+            payload.get("finished_reason") or payload.get("finish_reason") or ""
+        ).strip().lower()
+        raw_error = payload.get("error")
+        has_payload_error = (
+            bool(raw_error.strip()) if isinstance(raw_error, str) else bool(raw_error)
+        )
+        is_timeout_reason = finished_reason in (
+            "print_timeout",
+            "deadline_exceeded",
+            "timeout",
+        )
+        stderr_deadline = (
+            "deadline_exceeded" in (stderr or "").lower()
+            and not response_text
+            and not structured
+        )
+        if (
+            returncode != 0
+            or status_bad
+            or is_timeout_reason
+            or has_payload_error
+            or stderr_deadline
+        ):
+            detail = str(
+                raw_error
+                or payload.get("response")
+                or stderr
+                or finished_reason
+                or "unknown agy error"
+            )[:800]
+            if is_timeout_reason or stderr_deadline:
+                reason_tag = finished_reason or "deadline_exceeded"
+                raise classify_failure(
+                    f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
+                )
+            raise classify_failure(
+                f"agy failed (status={status}, exit={returncode}): {detail}"
+            )
+
+        mode = mode_meta.get("mode", "text")
 
         tool_uses: list[dict[str, Any]] = []
         stop_reason = "end_turn"
@@ -227,23 +262,32 @@ class AgyCliProvider(AgentCliProvider):
             stop_reason = "tool_use"
             text_out = ""
         elif mode == "multi_tool":
+            from_fallback = False
             if not isinstance(structured, dict):
                 parsed_fallback = _extract_json_object(response_text)
                 if isinstance(parsed_fallback, dict):
                     structured = parsed_fallback
+                    from_fallback = True
             if isinstance(structured, dict):
+                allowed_tools = {str(n) for n in (mode_meta.get("tool_names") or ())}
                 raw_calls = structured.get("tool_calls") or []
-                for item in raw_calls:
-                    if not isinstance(item, dict):
-                        continue
-                    tname = item.get("tool_name")
-                    if not isinstance(tname, str) or not tname:
-                        continue
-                    targs = item.get(tname)
-                    if not isinstance(targs, dict):
-                        targs = {}
-                    tool_uses.append({"name": tname, "input": targs})
-                text_out = str(structured.get("final_response") or "").strip()
+                if isinstance(raw_calls, list):
+                    for item in raw_calls:
+                        if not isinstance(item, dict):
+                            continue
+                        tname = item.get("tool_name")
+                        if (
+                            not isinstance(tname, str)
+                            or not tname
+                            or tname not in allowed_tools
+                        ):
+                            continue
+                        targs = item.get(tname)
+                        if not isinstance(targs, dict):
+                            targs = {}
+                        tool_uses.append({"name": tname, "input": targs})
+                if "final_response" in structured or tool_uses or not from_fallback:
+                    text_out = str(structured.get("final_response") or "").strip()
             if tool_uses:
                 stop_reason = "tool_use"
 

@@ -2082,7 +2082,6 @@ for line in sys.stdin:
         "mcp(*)",
         "execute_url(*)",
         "download_url(*)",
-        "unsandboxed(*)",
     }
     assert iso_snap["has_token"] is True
     assert iso_snap["has_gemini_md"] is False
@@ -2092,11 +2091,13 @@ for line in sys.stdin:
     assert us["enableTerminalSandbox"] is True
     assert us["globalPermissionGrants"]["allow"] == []
     assert set(us["globalPermissionGrants"]["deny"]) == expected_deny
-    assert len(us["globalPermissionGrants"]["deny"]) == 8
+    assert len(us["globalPermissionGrants"]["deny"]) == 7
+    assert "unsandboxed(*)" not in us["globalPermissionGrants"]["deny"]
     assert iso_snap["settings"]["allowNonWorkspaceAccess"] is False
     assert iso_snap["settings"]["permissions"]["allow"] == []
     assert set(iso_snap["settings"]["permissions"]["deny"]) == expected_deny
-    assert len(iso_snap["settings"]["permissions"]["deny"]) == 8
+    assert len(iso_snap["settings"]["permissions"]["deny"]) == 7
+    assert "unsandboxed(*)" not in iso_snap["settings"]["permissions"]["deny"]
     # Isolated dir is cleaned up on close() while the real symlinked auth token stays intact!
     assert not iso_path.exists()
     assert real_token.read_text(encoding="utf-8") == "secret-oauth-token-must-survive"
@@ -2938,3 +2939,495 @@ for line in sys.stdin:
     dash_argv = json.loads(argv_log.read_text(encoding="utf-8"))
     dash_pos = dash_argv.index("--")
     assert "--gemini-dir" in dash_argv[:dash_pos]
+
+
+def test_colab_drive_split_brain_rename_spec_hardening_junk_filter_and_post_claim_retries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import types
+
+    # 1. Junk files (.DS_Store, ~$*, *.tmp, Thumbs.db) are excluded from expected_files manifest
+    dr = tmp_path / "DriveHardening"
+    for sub in ("pending", "running", "done"):
+        (dr / sub).mkdir(parents=True, exist_ok=True)
+    sb = ColabDriveSandbox(
+        ColabDriveConfig(drive_root=str(dr), poll_interval_sec=1, timeout_sec=60),
+        tmp_path / "w_junk",
+    )
+    st = tmp_path / "st_junk"
+    (st / "pkg").mkdir(parents=True)
+    (st / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (st / ".DS_Store").write_bytes(b"finder")
+    (st / "pkg" / ".DS_Store").write_bytes(b"finder2")
+    (st / "~$draft.py").write_text("office", encoding="utf-8")
+    (st / "scratch.tmp").write_text("tmp", encoding="utf-8")
+    (st / "Thumbs.db").write_bytes(b"thumbs")
+    (st / "pkg" / "util.py").write_text("X = 1\n", encoding="utf-8")
+    sb._write_task_spec(st, entry_point="main.py", timeout_sec=60, args=None, env_overrides=None)
+    spec_junk = json.loads((st / "_rc_task_spec.json").read_text(encoding="utf-8"))
+    assert set(spec_junk["expected_files"].keys()) == {"main.py", "pkg/util.py"}
+
+    # 2. Populate pending/ with edge-case tasks to test the rendered COLAB_WORKER_TEMPLATE:
+    # (a) Non-dict JSON in _rc_task_spec.json -> must NOT crash worker loop
+    t_nondict = dr / "pending" / "rc-01-nondict"
+    t_nondict.mkdir()
+    (t_nondict / "main.py").write_text("print('skip')\n", encoding="utf-8")
+    (t_nondict / "_rc_task_spec.json").write_text('["not", "a", "dict"]', encoding="utf-8")
+    (t_nondict / "_READY").write_text("1\n", encoding="utf-8")
+
+    # (b) Pre-claim existing running/<task_id> -> MUST NOT be deleted (dual-worker safety!)
+    t_inflight_p = dr / "pending" / "rc-02-inflight"
+    t_inflight_p.mkdir()
+    (t_inflight_p / "main.py").write_text("print('dup')\n", encoding="utf-8")
+    (t_inflight_p / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_inflight_p / "_READY").write_text("1\n", encoding="utf-8")
+    t_inflight_r = dr / "running" / "rc-02-inflight"
+    t_inflight_r.mkdir()
+    (t_inflight_r / "in_flight.marker").write_text("alive-worker-1", encoding="utf-8")
+
+    # (c) Missing manifest file -> stays pending and logs periodic wait message
+    t_wait = dr / "pending" / "rc-03-wait"
+    t_wait.mkdir()
+    (t_wait / "main.py").write_text("print('wait')\n", encoding="utf-8")
+    (t_wait / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py", "expected_files": {"main.py": 14, "data.bin": 100}}),
+        encoding="utf-8",
+    )
+    (t_wait / "_READY").write_text("1\n", encoding="utf-8")
+
+    # (d) Post-claim spec read failure -> keeps spec_peek (custom entry_point + args + env_vars)!
+    #     AND split-brain rename: run_dir.rename(done_dir) physically moves dir THEN raises OSError!
+    #     Worker MUST preserve done_dir/result.json (never rmtree it!) and write _DONE_READY.
+    t_split = dr / "pending" / "rc-04-splitbrain"
+    t_split.mkdir()
+    custom_code = (
+        "import os, sys\n"
+        "print('CUSTOM_EP_OK', os.environ.get('RC_TEST_ENV'), sys.argv[1:])\n"
+    )
+    (t_split / "custom_run.py").write_text(custom_code, encoding="utf-8")
+    (t_split / "_rc_task_spec.json").write_text(
+        json.dumps(
+            {
+                "entry_point": "custom_run.py",
+                "args": ["--flag", "42"],
+                "env_vars": {"RC_TEST_ENV": "kept_from_peek"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_split / "_READY").write_text("1\n", encoding="utf-8")
+
+    # (e) Missing declared entry point after claim (removed by setup.sh) with unrelated other.py present:
+    #     MUST fail explicitly instead of running other.py!
+    #     ALSO simulate transient OSError on result.json.tmp write + os.replace + _DONE_READY write!
+    t_missing_ep = dr / "pending" / "rc-05-missingep"
+    t_missing_ep.mkdir()
+    (t_missing_ep / "declared.py").write_text("print('should be removed')\n", encoding="utf-8")
+    (t_missing_ep / "unrelated_other.py").write_text("print('WRONG_SCRIPT_EXECUTED')\n", encoding="utf-8")
+    (t_missing_ep / "setup.sh").write_text("#!/bin/bash\nrm -f declared.py\n", encoding="utf-8")
+    (t_missing_ep / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "declared.py", "has_setup_script": True}),
+        encoding="utf-8",
+    )
+    (t_missing_ep / "_READY").write_text("1\n", encoding="utf-8")
+
+    # (f) Persistent rename OSError across all 5 retries -> fallback writes result.json
+    #     directly into done_dir and cleans up running/ so work is never stranded!
+    t_fb = dr / "pending" / "rc-06-rename-fallback"
+    t_fb.mkdir()
+    (t_fb / "main.py").write_text("print('proxy_score: 0.991')\n", encoding="utf-8")
+    (t_fb / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}),
+        encoding="utf-8",
+    )
+    (t_fb / "_READY").write_text("1\n", encoding="utf-8")
+
+    worker_src = ColabDriveSandbox._render_worker_source(str(dr))
+
+    class _StopW(BaseException):
+        pass
+
+    orig_rename = Path.rename
+    orig_read_text = Path.read_text
+    orig_write_text = Path.write_text
+    orig_replace = os.replace
+    orig_sleep = time.sleep
+    state = {
+        "split_raised": False,
+        "post_spec_failed": False,
+        "tmp_write_failed": False,
+        "replace_failed": False,
+        "done_ready_failed": False,
+        "fb_rename_fails": 0,
+        "outer_ticks": 0,
+    }
+
+    def _hook_read_text(self_p: Path, *args: object, **kwargs: object) -> str:
+        if (
+            self_p == (dr / "running" / "rc-04-splitbrain" / "_rc_task_spec.json")
+            and not state["post_spec_failed"]
+        ):
+            state["post_spec_failed"] = True
+            raise OSError("Simulated transient post-claim spec read error")
+        return orig_read_text(self_p, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _hook_rename(self_p: Path, target: Path) -> Path:
+        if target == (dr / "done" / "rc-04-splitbrain") and not state["split_raised"]:
+            state["split_raised"] = True
+            # Drive FUSE split-brain: physically complete rename THEN raise OSError!
+            orig_rename(self_p, target)
+            raise OSError("Simulated FUSE split-brain rename EIO after move")
+        if target == (dr / "done" / "rc-06-rename-fallback"):
+            state["fb_rename_fails"] += 1
+            raise OSError("Simulated persistent FUSE rename EXDEV")
+        return orig_rename(self_p, target)
+
+    def _hook_write_text(self_p: Path, data: str, *args: object, **kwargs: object) -> int:
+        if (
+            self_p == (dr / "running" / "rc-05-missingep" / "result.json.tmp")
+            and not state["tmp_write_failed"]
+        ):
+            state["tmp_write_failed"] = True
+            raise OSError("Simulated transient FUSE EIO on result.json.tmp")
+        if (
+            self_p == (dr / "done" / "rc-05-missingep" / "_DONE_READY")
+            and not state["done_ready_failed"]
+        ):
+            state["done_ready_failed"] = True
+            raise OSError("Simulated transient FUSE EIO on _DONE_READY")
+        return orig_write_text(self_p, data, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _hook_replace(src: object, dst: object) -> None:
+        if (
+            Path(str(dst)) == (dr / "running" / "rc-05-missingep" / "result.json")
+            and not state["replace_failed"]
+        ):
+            state["replace_failed"] = True
+            raise OSError("Simulated transient FUSE EIO on os.replace")
+        orig_replace(src, dst)  # type: ignore[arg-type]
+
+    def _fast_sleep(sec: float) -> None:
+        if sec >= 5:
+            state["outer_ticks"] += 1
+            if state["outer_ticks"] >= 2:
+                raise _StopW()
+
+    fake_colab_mod = types.ModuleType("google.colab")
+    fake_colab_mod.drive = types.SimpleNamespace(mount=lambda *_a, **_kw: None)  # type: ignore[attr-defined]
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.colab = fake_colab_mod  # type: ignore[attr-defined]
+    old_g = sys.modules.get("google")
+    old_gc = sys.modules.get("google.colab")
+    sys.modules["google"] = fake_google_mod
+    sys.modules["google.colab"] = fake_colab_mod
+    try:
+        Path.rename = _hook_rename  # type: ignore[method-assign]
+        Path.read_text = _hook_read_text  # type: ignore[method-assign]
+        Path.write_text = _hook_write_text  # type: ignore[method-assign]
+        os.replace = _hook_replace  # type: ignore[assignment]
+        time.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            exec(compile(worker_src, "<colab_worker_hardening>", "exec"), {})
+        except _StopW:
+            pass
+    finally:
+        Path.rename = orig_rename  # type: ignore[method-assign]
+        Path.read_text = orig_read_text  # type: ignore[method-assign]
+        Path.write_text = orig_write_text  # type: ignore[method-assign]
+        os.replace = orig_replace
+        time.sleep = orig_sleep  # type: ignore[assignment]
+        if old_g is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = old_g
+        if old_gc is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = old_gc
+
+    captured_out = capsys.readouterr().out
+    # Periodic manifest wait logged once (throttled across the 2 immediate ticks)
+    assert captured_out.count("[rc-03-wait] Waiting for Drive sync of manifest files:") == 1
+    assert "data.bin(missing/100)" in captured_out
+
+    # (a) Non-dict spec skipped cleanly without crashing loop
+    assert t_nondict.exists() and not (dr / "done" / "rc-01-nondict").exists()
+
+    # (b) In-flight running/<task_id> preserved intact (never rmtree'd!)
+    assert (t_inflight_r / "in_flight.marker").read_text(encoding="utf-8") == "alive-worker-1"
+    assert t_inflight_p.exists()
+
+    # (d) Split-brain rename preserved done_dir/result.json AND spec_peek survived post-claim read error!
+    assert state["split_raised"] is True
+    assert state["post_spec_failed"] is True
+    split_done = dr / "done" / "rc-04-splitbrain"
+    assert (split_done / "_DONE_READY").is_file()
+    split_res = json.loads((split_done / "result.json").read_text(encoding="utf-8"))
+    assert split_res["returncode"] == 0, split_res
+    assert "CUSTOM_EP_OK kept_from_peek ['--flag', '42']" in split_res["stdout"]
+
+    # (e) Missing declared entry point failed explicitly (never ran unrelated_other.py!) and recovered all FUSE retries!
+    assert state["tmp_write_failed"] is True
+    assert state["replace_failed"] is True
+    assert state["done_ready_failed"] is True
+    miss_done = dr / "done" / "rc-05-missingep"
+    assert (miss_done / "_DONE_READY").is_file()
+    miss_res = json.loads((miss_done / "result.json").read_text(encoding="utf-8"))
+    assert miss_res["returncode"] == -1
+    assert "Declared entry point not found: declared.py" in miss_res["stderr"]
+    assert "WRONG_SCRIPT_EXECUTED" not in miss_res["stdout"]
+
+    # (f) Persistent rename OSError fell back to direct done_dir publish without stranding running/
+    assert state["fb_rename_fails"] == 5
+    fb_done = dr / "done" / "rc-06-rename-fallback"
+    assert (fb_done / "_DONE_READY").is_file()
+    fb_res = json.loads((fb_done / "result.json").read_text(encoding="utf-8"))
+    assert fb_res["returncode"] == 0, fb_res
+    assert "proxy_score: 0.991" in fb_res["stdout"]
+    assert not (dr / "running" / "rc-06-rename-fallback").exists()
+
+
+def test_colab_cli_attempt2_upload_invalidation_bootstrap_loss_retry_adc_auth_and_ep_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+
+    monkeypatch.setattr(ccs_mod, "_ATTACH_PROBE_RETRY_BACKOFF_SEC", (0.01,))
+
+    proj = tmp_path / "proj_item69"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.96')\n", encoding="utf-8")
+
+    # 1. Item 6a: `_is_session_lost_upload` on BOTH attempt 0 AND attempt 1 MUST unconditionally
+    # call `_invalidate_dead_session()` so `_active_session` is cleared (not leaked as active!).
+    vm1 = tmp_path / "vm_up2" / "content"
+    vm1.mkdir(parents=True)
+    fake_up2 = tmp_path / "fake_up2.py"
+    fake_up2.write_text(
+        """
+import sys
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+if sub in ("sessions", "new", "stop"):
+    sys.exit(0)
+if sub == "upload":
+    sys.stderr.write("[colab] 401 Client Error: session expired\\n")
+    sys.exit(1)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_up2 = tmp_path / "colab_up2"
+    bin_up2.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_up2}" "$@"\n', encoding="utf-8")
+    bin_up2.chmod(0o755)
+
+    sb_up2 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_up2),
+            session_name="rc-up-fail-0",
+            gpu="L4",
+            gpu_fallbacks=(),
+            keep_alive=True,
+            state_file=str(tmp_path / "up2_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_up2",
+    )
+    try:
+        res_up2 = sb_up2.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert res_up2.returncode == -1
+        assert sb_up2._active_session is None
+        assert len(sb_up2._invalidated_owned_sessions) == 2
+        assert "rc-up-fail-0" in sb_up2._invalidated_owned_sessions
+    finally:
+        sb_up2.close()
+
+    # 2. Item 6b: `_SessionLostDuringBootstrapError` after `colab new` succeeds ->
+    # invalidates the dead session AND retries on attempt 1 to succeed with a fresh session!
+    vm_boot = tmp_path / "vm_boot" / "content"
+    vm_boot.mkdir(parents=True)
+    boot_state = tmp_path / "boot_state.json"
+    fake_boot = tmp_path / "fake_boot.py"
+    fake_boot.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_boot)!r})
+ST = pathlib.Path({str(boot_state)!r})
+st = json.loads(ST.read_text(encoding="utf-8")) if ST.exists() else {{"boot_fails": 0, "new_sessions": []}}
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.exit(0)
+if sub == "new":
+    st["new_sessions"].append(sess)
+    ST.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+if sub == "install":
+    if st["boot_fails"] == 0:
+        st["boot_fails"] += 1
+        ST.write_text(json.dumps(st), encoding="utf-8")
+        sys.stderr.write("[colab] 404 Client Error: runtime disappeared during bootstrap\\n")
+        sys.exit(1)
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_boot = tmp_path / "colab_boot"
+    bin_boot.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_boot}" "$@"\n', encoding="utf-8")
+    bin_boot.chmod(0o755)
+
+    sb_boot = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_boot),
+            session_name="rc-boot-1",
+            gpu="L4",
+            gpu_fallbacks=(),
+            packages=("dummy-pkg",),
+            keep_alive=True,
+            state_file=str(tmp_path / "boot_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_boot",
+    )
+    try:
+        res_boot = sb_boot.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert res_boot.returncode == 0, res_boot.stderr
+        assert "rc-boot-1" in sb_boot._invalidated_owned_sessions
+        assert sb_boot._active_session is not None
+        assert sb_boot._active_session != "rc-boot-1"
+        assert pytest.approx(res_boot.metrics["proxy_score"], rel=1e-5) == 0.96
+    finally:
+        sb_boot.close()
+
+    # 3. Item 9a: `colab --auth adc --config <missing> sessions` returning RC=0 with
+    # "No valid default credentials found" on stderr MUST be treated as auth failure (never empty list!)
+    fake_adc = tmp_path / "fake_adc.py"
+    fake_adc.write_text(
+        """
+import sys
+args = sys.argv[1:]
+if "sessions" in args:
+    sys.stderr.write("No valid default credentials found. Run gcloud auth application-default login.\\n")
+    sys.exit(0)
+if "new" in args:
+    sys.stderr.write("FATAL: called colab new despite ADC auth error!\\n")
+    sys.exit(99)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_adc = tmp_path / "colab_adc"
+    bin_adc.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_adc}" "$@"\n', encoding="utf-8")
+    bin_adc.chmod(0o755)
+
+    sb_adc = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_adc),
+            auth="adc",
+            session_name="adc-sess",
+            keep_alive=True,
+            state_file=str(tmp_path / "missing_adc_cfg.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_adc",
+    )
+    try:
+        assert sb_adc._list_session_entries() is None
+        with pytest.raises(RuntimeError, match="not yet authenticated"):
+            sb_adc._probe_existing_sessions_stdout()
+        res_adc = sb_adc.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert res_adc.returncode == -1
+        assert "not yet authenticated" in res_adc.stderr
+    finally:
+        sb_adc.close()
+
+    # 4. Item 9b: `sess_name in (name, ep)` guards pre-existing endpoint IDs in both
+    # `_reconcile_timed_out_allocation` (L1105) and `_ensure_session` (L1363)!
+    sb_ep = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_boot),
+            session_name="m-s-existing99",
+            gpu="L4",
+            gpu_fallbacks=(),
+            keep_alive=True,
+            state_file=str(tmp_path / "ep_sf.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_ep",
+    )
+    try:
+        monkeypatch.setattr(sb_ep, "_list_session_entries", lambda **_kw: None)
+        reusable_ep = sb_ep._reconcile_timed_out_allocation(
+            "m-s-existing99",
+            pre_entries=[("?", "m-s-existing99", "A100")],
+            requested_hw="L4",
+        )
+        assert reusable_ep is False
+        assert "m-s-existing99" not in sb_ep._pending_stop_sessions
+
+        # In `_ensure_session`, colliding with an existing endpoint ID rotates to a fresh `rc-<hex>`!
+        seen_new_args: list[list[str]] = []
+        monkeypatch.setattr(
+            sb_ep,
+            "_probe_existing_sessions_stdout",
+            lambda **_kw: "[?] m-s-existing99 | Hardware: A100 | Shape: Standard | Variant: GPU\n",
+        )
+        monkeypatch.setattr(
+            sb_ep,
+            "_list_session_entries",
+            lambda **_kw: [("?", "m-s-existing99", "A100")],
+        )
+        monkeypatch.setattr(sb_ep, "_run_session_bootstrap_once", lambda _s: None)
+
+        def _cap_new(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_new_args.append(list(sub_args))
+            return subprocess.CompletedProcess(args=["colab", *sub_args], returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(sb_ep, "_run_colab", _cap_new)
+        provisioned = sb_ep._ensure_session()
+        assert provisioned != "m-s-existing99"
+        assert provisioned.startswith("rc-")
+        assert seen_new_args and seen_new_args[0][:3] == ["new", "-s", provisioned]
+    finally:
+        sb_ep.close()
+

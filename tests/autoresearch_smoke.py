@@ -3249,17 +3249,29 @@ def get_harness(): return MiniLm()
                     f"## Revised Idea\nVLA episodic memory slot design number {i:02d}.\n",
                     encoding="utf-8",
                 )
-            # Row 27: keyword "VLA" ONLY in title (theme="General", body has no "VLA" / "robomme" / "memory" etc.)
-            rows_tsv.append(
-                "2026-12-02\thunt\tGeneral\tVLA Title-Only Match Idea\taccept-w-rev\tR\tlow\tcat"
-            )
-            (big_awr / "r000027.md").write_text(
-                "Status: ready\nOriginal Idea: VLA Title-Only Match Idea\n\n"
+            # Standalone awr: row where keyword "VLA" appears ONLY in m.title
+            # (m.theme="General", and both m.summary and m.revised_markdown lack "VLA")
+            (big_awr / "r000099.md").write_text(
+                "Status: ready\nTheme: General\nOriginal Idea: VLA Title-Only Match Idea\n\n"
                 "## Revised Idea\nSparse temporal routing for sequential control.\n",
                 encoding="utf-8",
             )
             big_ledger.write_text("\n".join(rows_tsv) + "\n", encoding="utf-8")
             build_compact_index(db_path=big_db, ledger_path=big_ledger, awr_dir=big_awr)
+
+            # Verify SQL row truly isolates keyword "VLA" to m.title only
+            check_conn = open_db(big_db)
+            try:
+                title_row = check_conn.execute(
+                    "SELECT theme, title, summary, revised_markdown FROM memory_items WHERE item_id = 'awr:r000099'"
+                ).fetchone()
+            finally:
+                check_conn.close()
+            self.assertIsNotNone(title_row)
+            self.assertIn("VLA", str(title_row["title"]))
+            self.assertNotIn("vla", str(title_row["theme"]).lower())
+            self.assertNotIn("vla", str(title_row["summary"]).lower())
+            self.assertNotIn("vla", str(title_row["revised_markdown"]).lower())
 
             # Mark 22 of the 25 items as tested (PIVOT) or 3x ERROR-capped
             for row_num in range(2, 24):
@@ -3316,7 +3328,344 @@ def get_harness(): return MiniLm()
                 harness="robomme",
                 theme_keywords=("VLA",),
             )
-            self.assertIn("ledger:r000027", [b["item_id"] for b in awr_title_only])
+            self.assertIn("awr:r000099", [b["item_id"] for b in awr_title_only])
+
+    def test_drive_worker_auto_upgrade_finally_resilience_reused_cycle_dir_and_blank_query(
+        self,
+    ) -> None:
+        from unittest import mock
+        import io
+        from autoresearch import export_experiment_brief as eeb_mod
+        from autoresearch import loop_controller as lc_mod
+        from autoresearch.harnesses import load_harness
+        from autoresearch.loop_controller import (
+            _load_and_customize_rc_config,
+            run_cycle,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. Item 4: Stale pre-manifest colab_worker.py / colab_worker.ipynb on an existing
+            # Drive queue are automatically upgraded via SHA-256 comparison in ensure_drive_queue,
+            # while already up-to-date worker files are NOT rewritten (mtime preserved).
+            qdir = root / "My Drive" / "autoresearch" / "colab_queue"
+            qdir.mkdir(parents=True)
+            old_py = qdir / "colab_worker.py"
+            old_ipynb = qdir / "colab_worker.ipynb"
+            old_py.write_text("# stale pre-manifest worker v0\n", encoding="utf-8")
+            old_ipynb.write_text('{"cells": [{"source": ["# stale"]}]}\n', encoding="utf-8")
+
+            plugin = load_harness("robomme")
+            _load_and_customize_rc_config(
+                plugin,
+                "colab_drive",
+                colab_drive_root=str(qdir),
+                ensure_drive_queue=True,
+                project_root=root,
+            )
+            upgraded_py = old_py.read_text(encoding="utf-8")
+            upgraded_nb = json.loads(old_ipynb.read_text(encoding="utf-8"))
+            self.assertIn("expected_files", upgraded_py)
+            self.assertIn("Declared entry point not found", upgraded_py)
+            nb_src = "".join(upgraded_nb["cells"][0]["source"])
+            self.assertEqual(nb_src, upgraded_py)
+
+            # Second call with identical content must not rewrite files (mtime untouched)
+            old_mtime = 1_700_000_000.0
+            os.utime(old_py, (old_mtime, old_mtime))
+            os.utime(old_ipynb, (old_mtime, old_mtime))
+            _load_and_customize_rc_config(
+                plugin,
+                "colab_drive",
+                colab_drive_root=str(qdir),
+                ensure_drive_queue=True,
+                project_root=root,
+            )
+            self.assertEqual(int(old_py.stat().st_mtime), int(old_mtime))
+            self.assertEqual(int(old_ipynb.stat().st_mtime), int(old_mtime))
+
+            # 2. Item 7a: run_cycle's finally block wraps `_load_and_customize_rc_config` and each
+            # `stop_named_session` in try/except so one failure never skips remaining VMs or masks
+            # the original exception from the round body!
+            compact_db = root / "compact.sqlite3"
+            open_db(compact_db).close()
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "cosci.sqlite3"
+            cconn = sqlite3.connect(str(cosci_db))
+            cconn.executescript(schema_sql)
+            with cconn:
+                cconn.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s1', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'goal', '{}', '{}', 1000, 1.0)"
+                )
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h1', 's1', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', 'Hyp 1', 'S1', 'M1', '', 1300.0, 1, 'in_tournament')"
+                )
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h2', 's1', '2026-12-05T00:00:31Z', 'generation', 'literature', '[]', 'Hyp 2', 'S2', 'M2', '', 1250.0, 1, 'in_tournament')"
+                )
+            cconn.close()
+
+            stop_attempts: list[str] = []
+
+            class _BoomEvalError(RuntimeError):
+                pass
+
+            def _eval_registers_two_sessions_then_raises(
+                brief: dict[str, Any], **kwargs: Any
+            ) -> dict[str, Any]:
+                tracker = kwargs.get("colab_session_tracker")
+                if isinstance(tracker, dict):
+                    tracker["active_sessions"].extend(["rc-extra-vm-a", "rc-extra-vm-b"])
+                raise _BoomEvalError("original eval failure must not be masked")
+
+            def _flaky_stop(_cfg: Any, sess_name: str) -> bool:
+                stop_attempts.append(sess_name)
+                if len(stop_attempts) == 1:
+                    raise RuntimeError("simulated transient stop crash on first session")
+                return True
+
+            lc_mod._ensure_rc_importable()
+            from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+            with (
+                mock.patch.object(
+                    lc_mod,
+                    "_load_and_customize_rc_config",
+                    side_effect=RuntimeError("simulated config load failure in finally"),
+                ),
+                mock.patch.object(
+                    ColabCliSandbox,
+                    "stop_named_session",
+                    side_effect=_flaky_stop,
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "evaluate_brief_with_autoresearchclaw",
+                    side_effect=_eval_registers_two_sessions_then_raises,
+                ),
+            ):
+                # Rebind default eval_fn identity match by calling run_cycle with patched symbol
+                with self.assertRaisesRegex(
+                    _BoomEvalError, "original eval failure must not be masked"
+                ):
+                    run_cycle(
+                        goal="goal",
+                        harness=plugin,
+                        backend="colab_cli",
+                        rounds=1,
+                        evals_per_round=2,
+                        reuse_untested=True,
+                        fallback_awr=False,
+                        db_path=compact_db,
+                        cosci_db=cosci_db,
+                        cycle_output_dir=root / "fin_out",
+                        ideate_fn=lambda *_a, **_kw: [],
+                        eval_fn=lc_mod.evaluate_brief_with_autoresearchclaw,
+                    )
+            # First stop raised, yet ALL remaining round sessions were still attempted!
+            self.assertEqual(len(stop_attempts), 3)
+            self.assertIn("rc-extra-vm-a", stop_attempts)
+            self.assertIn("rc-extra-vm-b", stop_attempts)
+
+            # 3. Item 7b: Reusing `cycle_output_dir` across consecutive `run_cycle` calls scopes
+            # second cycle's child eval dirs under `{cycle_id}_round_{round_idx}_eval_{eval_idx}`
+            # without overwriting first cycle's `round_1_eval_1` evidence!
+            reused_dir = root / "reused_cycle_dir"
+            seen_out_dirs: list[pathlib.Path] = []
+
+            def _stub_eval(
+                brief: dict[str, Any],
+                *,
+                output_dir: pathlib.Path | None = None,
+                **_kw: Any,
+            ) -> dict[str, Any]:
+                assert output_dir is not None
+                output_dir.mkdir(parents=True, exist_ok=True)
+                seen_out_dirs.append(output_dir)
+                marker = output_dir / "closed_loop_summary.json"
+                marker.write_text(
+                    json.dumps({"item_id": brief["item_id"], "dir": output_dir.name}),
+                    encoding="utf-8",
+                )
+                return {
+                    "item_id": brief["item_id"],
+                    "decision": "PIVOT",
+                    "artifact_dir": str(output_dir),
+                }
+
+            cyc1 = run_cycle(
+                goal="goal",
+                harness=plugin,
+                backend="local",
+                rounds=1,
+                evals_per_round=1,
+                reuse_untested=True,
+                fallback_awr=False,
+                db_path=compact_db,
+                cosci_db=cosci_db,
+                cycle_output_dir=reused_dir,
+                ideate_fn=lambda *_a, **_kw: [],
+                eval_fn=_stub_eval,
+            )
+            first_dir = (reused_dir / "round_1_eval_1").resolve()
+            self.assertEqual(seen_out_dirs[-1].resolve(), first_dir)
+            first_payload = json.loads(
+                (first_dir / "closed_loop_summary.json").read_text(encoding="utf-8")
+            )
+
+            cyc2 = run_cycle(
+                goal="goal",
+                harness=plugin,
+                backend="local",
+                rounds=1,
+                evals_per_round=1,
+                reuse_untested=True,
+                fallback_awr=False,
+                db_path=compact_db,
+                cosci_db=cosci_db,
+                cycle_output_dir=reused_dir,
+                ideate_fn=lambda *_a, **_kw: [],
+                eval_fn=_stub_eval,
+            )
+            second_dir = seen_out_dirs[-1].resolve()
+            self.assertEqual(
+                second_dir,
+                (reused_dir / f"{cyc2['cycle_id']}_round_1_eval_1").resolve(),
+            )
+            self.assertNotEqual(first_dir, second_dir)
+            # Earlier cycle's evidence in round_1_eval_1 is completely untouched!
+            self.assertEqual(
+                json.loads((first_dir / "closed_loop_summary.json").read_text(encoding="utf-8")),
+                first_payload,
+            )
+            self.assertNotEqual(cyc1["cycle_id"], cyc2["cycle_id"])
+
+            # 4. Item 7c: Blank `--query ""` and `--query "   "` normalize to `None` in CLI parsing
+            # (never bypassing `only_untested`), and `export_from_compact_memory("   ")` falls back
+            # to `plugin.default_query` rather than `""`.
+            q_db = root / "q_compact.sqlite3"
+            q_ledger = root / "q_ledger.tsv"
+            q_awr = root / "q_awr"
+            q_awr.mkdir()
+            q_ledger.write_text(
+                "\n".join(
+                    [
+                        "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory",
+                        "2026-12-01\thunt\tVLA - Memory\tTested RoboMME memory item\taccept-w-rev\tR\tlow\tcat",
+                        "2026-12-02\thunt\tVLA - Memory\tUntested RoboMME memory item\taccept-w-rev\tR\tlow\tcat",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (q_awr / "r000002.md").write_text(
+                "Status: ready\nOriginal Idea: Tested RoboMME memory item\n\n"
+                "## Revised Idea\nTested episodic memory routing for RoboMME VLA.\n",
+                encoding="utf-8",
+            )
+            (q_awr / "r000003.md").write_text(
+                "Status: ready\nOriginal Idea: Untested RoboMME memory item\n\n"
+                "## Revised Idea\nUntested episodic memory routing for RoboMME VLA.\n",
+                encoding="utf-8",
+            )
+            build_compact_index(db_path=q_db, ledger_path=q_ledger, awr_dir=q_awr)
+            record_empirical_outcome(
+                run_id="r-tested-q",
+                item_id="ledger:r000002",
+                domain="robomme",
+                backend="ssh3",
+                hypothesis_title="Tested RoboMME memory item",
+                source_framework="ai-ideas-awr",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="already tested",
+                db_path=q_db,
+            )
+
+            # Whitespace-only query falls back to plugin.default_query instead of empty string
+            ws_hits = export_from_compact_memory(
+                "   ",
+                db_path=q_db,
+                only_untested=True,
+                limit=5,
+                harness="robomme",
+            )
+            self.assertEqual([b["item_id"] for b in ws_hits], ["ledger:r000003"])
+
+            # export_experiment_brief CLI with `--query ""` and `--query "   "` must NOT bypass only_untested
+            for blank_q in ("", "   "):
+                out_json = root / f"brief_{len(blank_q)}.json"
+                with (
+                    mock.patch.object(eeb_mod, "DEFAULT_COMPACT_DB", q_db),
+                    mock.patch.object(
+                        eeb_mod,
+                        "list_untested_awr_candidates",
+                        wraps=lambda **kw: list_untested_awr_candidates(db_path=q_db, **kw),
+                    ),
+                ):
+                    rc = eeb_mod.main(
+                        [
+                            "--harness",
+                            "robomme",
+                            "--source",
+                            "awr",
+                            "--query",
+                            blank_q,
+                            "--limit",
+                            "5",
+                            "--out",
+                            str(out_json),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                exported = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual([b["item_id"] for b in exported], ["ledger:r000003"])
+
+            # loop_controller CLI `evaluate --source awr --query ""` must NOT pick already-tested item
+            picked_briefs: list[dict[str, Any]] = []
+            with (
+                mock.patch.object(
+                    lc_mod,
+                    "list_untested_awr_candidates",
+                    side_effect=lambda **kw: list_untested_awr_candidates(db_path=q_db, **kw),
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "export_from_compact_memory",
+                    side_effect=lambda *a, **kw: export_from_compact_memory(
+                        *a, db_path=q_db, **kw
+                    ),
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "evaluate_brief_with_autoresearchclaw",
+                    side_effect=lambda brief, **_kw: (
+                        picked_briefs.append(brief) or {"item_id": brief["item_id"], "decision": "PIVOT"}
+                    ),
+                ),
+                mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                rc_lc = lc_mod.main(
+                    [
+                        "evaluate",
+                        "--harness",
+                        "robomme",
+                        "--source",
+                        "awr",
+                        "--query",
+                        "   ",
+                    ]
+                )
+            self.assertEqual(rc_lc, 0)
+            self.assertEqual(len(picked_briefs), 1)
+            self.assertEqual(picked_briefs[0]["item_id"], "ledger:r000003")
 
 
 if __name__ == "__main__":

@@ -300,12 +300,12 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
         "mcp(*)",
         "execute_url(*)",
         "download_url(*)",
-        "unsandboxed(*)",
     }
     assert set(_AGY_DENY_RULES) == expected_deny
-    assert len(_AGY_DENY_RULES) == 8
+    assert len(_AGY_DENY_RULES) == 7
+    assert "unsandboxed(*)" not in _AGY_DENY_RULES
 
-    # 1. Normal inline prompt: NO --dangerously-skip-permissions, YES --sandbox & exact 8 valid deny rules
+    # 1. Normal inline prompt: NO --dangerously-skip-permissions, YES --sandbox & exact 7 active deny rules
     cap_inline = tmp_path / "cap_inline"
     cap_inline.mkdir()
     spec_inline = AgentCallSpec(
@@ -330,12 +330,12 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     assert settings_inline["allowNonWorkspaceAccess"] is False
     assert settings_inline["permissions"]["allow"] == []
     assert set(settings_inline["permissions"]["deny"]) == expected_deny
-    assert len(settings_inline["permissions"]["deny"]) == 8
+    assert len(settings_inline["permissions"]["deny"]) == 7
     mode_inline = json.loads((cap_inline / "_agy_mode.json").read_text(encoding="utf-8"))
     assert not mode_inline.get("stream_json")
 
     # 2. Prompt exceeding threshold uses `--input-format stream-json --output-format stream-json`
-    # over stdin instead of `request_prompt.md`, records `"stream_json": True`, and keeps all 8 deny rules!
+    # over stdin instead of `request_prompt.md`, records `"stream_json": True`, and keeps all 7 deny rules!
     monkeypatch.setattr(agy_mod, "_PROMPT_FILE_THRESHOLD_BYTES", 32)
     cap_stream = tmp_path / "cap_stream"
     cap_stream.mkdir()
@@ -361,7 +361,7 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     )
     assert settings_stream["allowNonWorkspaceAccess"] is False
     assert set(settings_stream["permissions"]["deny"]) == expected_deny
-    assert len(settings_stream["permissions"]["deny"]) == 8
+    assert len(settings_stream["permissions"]["deny"]) == 7
 
     # 3. `parse_outcome` parses NDJSON `stream-json` result envelopes identically to `--output-format json`
     stream_stdout = "\n".join(
@@ -496,3 +496,161 @@ print(json.dumps({{
     assert res.seen_urls == {"https://arxiv.org/abs/2605.00001"}
     assert [t["name"] for t in res.tool_calls] == ["arxiv_search", "record_hypothesis"]
     assert res.tool_calls[-1]["args"] == {"title": "Gated Episodic VLA Memory"}
+
+
+def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_multi_tool_names(
+    tmp_path: Path,
+) -> None:
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "print('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    cfg.models.generation = "gemini-4-neon-high"
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_stream = tmp_path / "cap_stream_timeout"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # 1. Live-reproduced agy 1.5.25 stream-json print_timeout returns RC=0 + status=SUCCESS + empty response
+    timeout_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "",
+                    "finished_reason": "print_timeout",
+                },
+            }
+        )
+        + "\n"
+    )
+    timeout_stderr = 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n'
+    with pytest.raises(CliRetryableError, match="timed out"):
+        provider.parse_outcome(
+            stdout=timeout_stdout,
+            stderr=timeout_stderr,
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+
+    # 2. Non-empty payload.error must be rejected even when status=SUCCESS and RC=0
+    err_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "",
+                    "error": "upstream backend failure",
+                },
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(CliBackendError, match="upstream backend failure"):
+        provider.parse_outcome(
+            stdout=err_stdout,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+
+    # 3. Empty response with DEADLINE_EXCEEDED in stderr (even without finished_reason) must fail
+    empty_deadline_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": ""},
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(CliRetryableError, match="timed out"):
+        provider.parse_outcome(
+            stdout=empty_deadline_stdout,
+            stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED"}\n',
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+
+    # 4. Non-empty response with a benign DEADLINE_EXCEEDED stderr warning still succeeds
+    ok_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "VALID_ANSWER",
+                    "finished_reason": "stop",
+                },
+            }
+        )
+        + "\n"
+    )
+    ok_out = provider.parse_outcome(
+        stdout=ok_stdout,
+        stderr="transient warning: DEADLINE_EXCEEDED on attempt 1\n",
+        returncode=0,
+        capture_dir=cap_stream,
+    )
+    assert ok_out.text == "VALID_ANSWER"
+
+    # 5. multi_tool response_text fallback validates tool_name against mode_meta["tool_names"]
+    cap_mt = tmp_path / "cap_multi_tool"
+    cap_mt.mkdir()
+    (cap_mt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "multi_tool", "tool_names": ["arxiv_search"]}),
+        encoding="utf-8",
+    )
+    fallback_payload = {
+        "status": "SUCCESS",
+        "response": json.dumps(
+            {
+                "tool_calls": [
+                    {"tool_name": "hallucinated_shell", "hallucinated_shell": {"cmd": "rm -rf /"}},
+                    {"tool_name": "arxiv_search", "arxiv_search": {"query": "vla memory"}},
+                ],
+                "final_response": "",
+            }
+        ),
+    }
+    mt_out = provider.parse_outcome(
+        stdout=json.dumps(fallback_payload),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_mt,
+    )
+    assert mt_out.stop_reason == "tool_use"
+    assert mt_out.raw["tool_uses"] == [
+        {"name": "arxiv_search", "input": {"query": "vla memory"}}
+    ]
+
+    # Only undeclared tool in response_text fallback -> ignored, stop_reason remains end_turn
+    bad_only_payload = {
+        "status": "SUCCESS",
+        "response": json.dumps(
+            {
+                "tool_calls": [
+                    {"tool_name": "undeclared_tool", "undeclared_tool": {"x": 1}},
+                ],
+                "final_response": "Fallback prose.",
+            }
+        ),
+    }
+    mt_bad = provider.parse_outcome(
+        stdout=json.dumps(bad_only_payload),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_mt,
+    )
+    assert mt_bad.stop_reason == "end_turn"
+    assert mt_bad.raw["tool_uses"] == []
+    assert mt_bad.text == "Fallback prose."
+
