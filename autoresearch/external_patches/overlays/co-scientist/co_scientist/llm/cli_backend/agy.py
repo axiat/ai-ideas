@@ -43,22 +43,60 @@ _NO_EFFORT_MODEL_RE = re.compile(
     re.I,
 )
 _PROMPT_FILE_THRESHOLD_BYTES = 520_000 if sys.platform == "darwin" else 95_000
-_AGY_DENY_RULES_BASE: tuple[str, ...] = (
+_AGY_DENY_RULES: tuple[str, ...] = (
     "command(*)",
-    "write(*)",
-    "edit(*)",
     "run_command(*)",
+    "read(*)",
+    "read_file(*)",
+    "view_file(*)",
+    "list_dir(*)",
+    "find_by_name(*)",
+    "grep_search(*)",
+    "write(*)",
     "write_file(*)",
+    "write_to_file(*)",
+    "edit(*)",
     "edit_file(*)",
+    "replace_file_content(*)",
+    "multi_replace_file_content(*)",
+    "sed_file(*)",
+    "notebook_edit(*)",
+    "notebook_execution(*)",
+    "mcp(*)",
+    "call_mcp_tool(*)",
+    "read_resource(*)",
+    "list_resources(*)",
     "search_web(*)",
     "read_url_content(*)",
     "browser(*)",
+    "browser_subagent(*)",
+    "open_browser_url(*)",
+    "read_browser_page(*)",
+    "invoke_subagent(*)",
+    "define_subagent(*)",
+    "manage_subagents(*)",
+    "run_workflow(*)",
+    "schedule(*)",
+    "generate_image(*)",
+    "delete_knowledge(*)",
 )
-_AGY_DENY_RULES_NO_READ: tuple[str, ...] = (
-    *_AGY_DENY_RULES_BASE,
-    "read(*)",
-    "read_file(*)",
-)
+
+
+def _extract_agy_result_payload(stdout: str) -> dict[str, Any] | None:
+    """Parse either `--output-format json` or `--output-format stream-json` output."""
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("event") == "result":
+            res = obj.get("result")
+            if isinstance(res, dict):
+                return res
+    return _extract_json_object(stdout)
 
 
 def is_too_old(version_text: str | None) -> bool:
@@ -101,25 +139,14 @@ class AgyCliProvider(AgentCliProvider):
         )
 
         prompt = _render_agy_prompt(spec, mode_meta)
-        use_prompt_file = len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES
-        if use_prompt_file:
-            req_file = capture_dir / "request_prompt.md"
-            req_file.write_text(prompt, encoding="utf-8")
-            cli_prompt = (
-                f"Read {req_file.name} in the workspace and follow every instruction "
-                "in it. Do not modify files or run shell commands."
-            )
-        else:
-            cli_prompt = prompt
+        use_stream_stdin = len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES
 
         settings_path = capture_dir / "_agy_settings.json"
         settings_payload = {
             "allowNonWorkspaceAccess": False,
             "permissions": {
                 "allow": [],
-                "deny": list(
-                    _AGY_DENY_RULES_BASE if use_prompt_file else _AGY_DENY_RULES_NO_READ
-                ),
+                "deny": list(_AGY_DENY_RULES),
             },
         }
         settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
@@ -130,8 +157,12 @@ class AgyCliProvider(AgentCliProvider):
             "--disable-slash-commands",
             "--settings",
             str(settings_path),
-            "--output-format",
-            "json",
+        ]
+        if use_stream_stdin:
+            argv += ["--input-format", "stream-json", "--output-format", "stream-json"]
+        else:
+            argv += ["--output-format", "json"]
+        argv += [
             "--print-timeout",
             f"{timeout_sec}s",
             "--add-dir",
@@ -145,13 +176,25 @@ class AgyCliProvider(AgentCliProvider):
         if schema_path is not None:
             argv += ["--json-schema", str(schema_path)]
 
-        argv += ["-p", cli_prompt]
+        if use_stream_stdin:
+            stdin_payload = (
+                json.dumps(
+                    {
+                        "event": "user",
+                        "message": {"role": "user", "content": prompt},
+                    }
+                )
+                + "\n"
+            )
+            return CliInvocation(argv=argv, stdin=stdin_payload, cwd=str(capture_dir))
+
+        argv += ["-p", prompt]
         return CliInvocation(argv=argv, stdin="", cwd=str(capture_dir))
 
     def parse_outcome(
         self, *, stdout: str, stderr: str, returncode: int, capture_dir: Path
     ) -> CliOutcome:
-        payload = _extract_json_object(stdout)
+        payload = _extract_agy_result_payload(stdout)
         if payload is None:
             detail = (stderr or stdout or "no output").strip()[:800]
             raise classify_failure(

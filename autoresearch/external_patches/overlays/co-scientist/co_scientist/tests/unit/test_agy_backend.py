@@ -315,31 +315,79 @@ def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
     assert settings_inline["allowNonWorkspaceAccess"] is False
     assert settings_inline["permissions"]["allow"] == []
     deny_inline = set(settings_inline["permissions"]["deny"])
-    assert {"command(*)", "write(*)", "edit(*)", "read(*)", "read_file(*)", "browser(*)"}.issubset(
-        deny_inline
-    )
+    assert {
+        "command(*)",
+        "run_command(*)",
+        "write(*)",
+        "write_file(*)",
+        "edit(*)",
+        "edit_file(*)",
+        "read(*)",
+        "read_file(*)",
+        "view_file(*)",
+        "list_dir(*)",
+        "find_by_name(*)",
+        "grep_search(*)",
+        "call_mcp_tool(*)",
+        "invoke_subagent(*)",
+        "schedule(*)",
+        "browser(*)",
+    }.issubset(deny_inline)
 
-    # 2. Prompt exceeding threshold uses request_prompt.md inside capture_dir:
-    # shell/write/edit/web/browser remain denied and allowNonWorkspaceAccess stays False,
-    # while read(*) is omitted so capture_dir/request_prompt.md can still be read.
+    # 2. Prompt exceeding threshold uses `--input-format stream-json --output-format stream-json`
+    # over stdin instead of `request_prompt.md`, keeping `read(*)` / `read_file(*)` 100% denied!
     monkeypatch.setattr(agy_mod, "_PROMPT_FILE_THRESHOLD_BYTES", 32)
-    cap_file = tmp_path / "cap_file"
-    cap_file.mkdir()
-    inv_file = provider.build_invocation(
+    cap_stream = tmp_path / "cap_stream"
+    cap_stream.mkdir()
+    inv_stream = provider.build_invocation(
         spec_inline,
         CallContext(session_id="s", task_id=None, agent="generation", action="a"),
-        cap_file,
+        cap_stream,
     )
-    assert "--dangerously-skip-permissions" not in inv_file.argv
-    assert (cap_file / "request_prompt.md").is_file()
-    settings_file = json.loads(
-        Path(inv_file.argv[inv_file.argv.index("--settings") + 1]).read_text(encoding="utf-8")
+    assert "--dangerously-skip-permissions" not in inv_stream.argv
+    assert "--input-format" in inv_stream.argv
+    assert inv_stream.argv[inv_stream.argv.index("--input-format") + 1] == "stream-json"
+    assert inv_stream.argv[inv_stream.argv.index("--output-format") + 1] == "stream-json"
+    assert "-p" not in inv_stream.argv
+    assert not (cap_stream / "request_prompt.md").exists()
+    stdin_msg = json.loads(inv_stream.stdin.strip())
+    assert stdin_msg["event"] == "user"
+    assert stdin_msg["message"]["role"] == "user"
+    assert "propose idea" in stdin_msg["message"]["content"]
+    settings_stream = json.loads(
+        Path(inv_stream.argv[inv_stream.argv.index("--settings") + 1]).read_text(encoding="utf-8")
     )
-    assert settings_file["allowNonWorkspaceAccess"] is False
-    deny_file = set(settings_file["permissions"]["deny"])
-    assert {"command(*)", "write(*)", "edit(*)", "search_web(*)", "browser(*)"}.issubset(deny_file)
-    assert "read(*)" not in deny_file
-    assert "read_file(*)" not in deny_file
+    assert settings_stream["allowNonWorkspaceAccess"] is False
+    deny_stream = set(settings_stream["permissions"]["deny"])
+    assert {"command(*)", "write(*)", "edit(*)", "read(*)", "read_file(*)", "browser(*)"}.issubset(
+        deny_stream
+    )
+
+    # 3. `parse_outcome` parses NDJSON `stream-json` result envelopes identically to `--output-format json`
+    stream_stdout = "\n".join(
+        [
+            json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response"}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "STREAM_PARSED_OK",
+                        "num_turns": 1,
+                        "usage": {"input_tokens": 50, "output_tokens": 12, "cache_read_tokens": 3},
+                    },
+                }
+            ),
+        ]
+    ) + "\n"
+    out_stream = provider.parse_outcome(
+        stdout=stream_stdout, stderr="", returncode=0, capture_dir=cap_stream
+    )
+    assert out_stream.text == "STREAM_PARSED_OK"
+    assert out_stream.input_tokens == 50
+    assert out_stream.output_tokens == 12
+    assert out_stream.cache_read == 3
 
 
 @pytest.mark.asyncio

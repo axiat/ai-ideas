@@ -2083,6 +2083,16 @@ def get_harness(): return MiniLm()
         )
         self.assertEqual(
             _classify_sandbox_failure(
+                _StubRes(
+                    -1,
+                    "Colab transport/runner error (colab exec rc=1, missing runner metadata): RuntimeError: Connection was lost.",
+                    stdout="checking shape_violation and CANDIDATE_EXECUTION_TIMEOUT...",
+                )
+            ),
+            "infra",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
                 _StubRes(-1, "setup.sh timed out after 900s", timed_out=True)
             ),
             "infra",
@@ -2179,7 +2189,9 @@ def get_harness(): return MiniLm()
                     ('leg-infra', 'cosci:h_leg_inf', 'Leg Infra', 'co-scientist', 'ssh3:/r', 'feature-proxy',
                      NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1: RoboMME proxy dataset not found', '', '{}', '2026-12-04T00:00:00Z'),
                     ('leg-mixed', 'cosci:h_leg_mix', 'Leg Mixed', 'co-scientist', 'ssh3:/r', 'feature-proxy',
-                     NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1 LLM synthesis error: blip; Iteration 2 failed validation: SyntaxError', '', '{}', '2026-12-04T00:00:01Z');
+                     NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1 LLM synthesis error: blip; Iteration 2 failed validation: SyntaxError', '', '{}', '2026-12-04T00:00:01Z'),
+                    ('leg-mixed-rc1', 'cosci:h_leg_rc1', 'Leg Mixed RC1', 'co-scientist', 'ssh3:/r', 'feature-proxy',
+                     NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1 execution failed (rc=-1): SSH timed out; Iteration 2 execution failed on ssh3 (rc=1): RuntimeError: bad tensor', '', '{}', '2026-12-04T00:00:02Z');
                 """
             )
             lc.close()
@@ -2192,6 +2204,7 @@ def get_harness(): return MiniLm()
             lm.close()
             self.assertEqual(leg_decs["leg-infra"], "ERROR")
             self.assertEqual(leg_decs["leg-mixed"], "PIVOT")
+            self.assertEqual(leg_decs["leg-mixed-rc1"], "PIVOT")
 
             # 4. Bounded ERROR retry cap prevents perpetually erroring top-Elo hypothesis from starving cycles
             schema_sql = (
@@ -2480,6 +2493,49 @@ def get_harness(): return MiniLm()
             preserved_sf = cyc_fs_dir / "_round_1_colab_sessions.json"
             self.assertTrue(preserved_sf.is_file(), "Round state file must be preserved when colab stop fails")
             self.assertIn("failed to stop round-shared Colab session", err_buf.getvalue())
+
+            # 6b. Verify evaluate_brief_with_autoresearchclaw forwards sandbox._pending_stop_sessions
+            # into colab_session_tracker so failed-stop timed-out fallback sessions are never dropped
+            # before run_cycle unlinks the round state file.
+            tracker_probe: list[str] = []
+
+            class _StubPendingSb:
+                def __init__(self) -> None:
+                    self._provisioned_sessions = ["rc-ok-1"]
+                    self._pending_stop_sessions = ["rc-timedout-pending"]
+
+                def run_project(self, *_a: Any, **_kw: Any) -> Any:
+                    res = _StubRes(0, "", stdout="score: 0.99\n")
+                    res.elapsed_sec = 0.1
+                    res.metrics = {"score": 0.99}
+                    return res
+
+                def close(self) -> None:
+                    return None
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch(
+                    "researchclaw.experiment.factory.create_sandbox",
+                    return_value=_StubPendingSb(),
+                ),
+            ):
+                evaluate_brief_with_autoresearchclaw(
+                    {"item_id": "cosci:h_next", "title": "Pending Tracker", "statement": "S", "mechanism": "M"},
+                    harness=synth_plugin,
+                    backend="colab_cli",
+                    max_iterations=1,
+                    allow_synthetic_dataset=True,
+                    colab_session_tracker=tracker_probe,
+                    db_path=synth_mem,
+                    cosci_db=cosci_db,
+                    output_dir=root / "pending_tracker_out",
+                )
+            self.assertIn("rc-ok-1", tracker_probe)
+            self.assertIn("rc-timedout-pending", tracker_probe)
 
             # 7. `run_ideate` terminates spawned process group on KeyboardInterrupt
             killed_pgs: list[tuple[int, int]] = []

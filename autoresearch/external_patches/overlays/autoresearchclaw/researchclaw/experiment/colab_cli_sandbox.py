@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -167,6 +168,8 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
 
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
     if f"session '{sess_name.lower()}' not found" in diag_lower:
+        return True
+    if "/unassign/" in diag_lower and ": not found" in diag_lower:
         return True
     return any(tok in diag_lower for tok in _SESSION_ALREADY_GONE_TOKENS)
 
@@ -435,6 +438,8 @@ class ColabCliSandbox:
         self._invalidated_attached_sessions: set[str] = set()
         self._provisioned_sessions: list[str] = []
         self._pending_stop_sessions: list[str] = []
+        self._pending_stop_state_files: dict[str, Path | None] = {}
+        self._ephemeral_state_files_to_clean: set[Path] = set()
 
         ColabCliSandbox._live_instances = [
             r for r in ColabCliSandbox._live_instances if r() is not None
@@ -662,7 +667,7 @@ class ColabCliSandbox:
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "stop", "-s", session_name]
-        manual_cmd = " ".join(cmd)
+        manual_cmd = shlex.join(cmd)
         try:
             cp = subprocess.run(
                 cmd,
@@ -772,25 +777,65 @@ class ColabCliSandbox:
             env_overrides=env_overrides,
         )
 
-    def _format_manual_stop_cmd(self, sess: str) -> str:
+    def _format_manual_stop_cmd(
+        self, sess: str, *, state_file_override: object = _UNSET_STATE
+    ) -> str:
         colab_bin = self._colab_bin or self.config.colab_binary or "colab"
+        eff_state = (
+            self._state_file
+            if state_file_override is _UNSET_STATE
+            else state_file_override
+        )
         cmd = [
             *self._base_global_args(
                 colab_bin,
                 self.config,
-                state_file=self._state_file if isinstance(self._state_file, Path) else None,
+                state_file=eff_state if isinstance(eff_state, Path) else None,
             ),
             "stop",
             "-s",
             sess,
         ]
-        return " ".join(cmd)
+        return shlex.join(cmd)
 
-    def _stop_session_checked(self, sess: str, *, timeout_sec: float = 45.0) -> bool:
+    def _record_pending_stop(
+        self,
+        sess: str,
+        *,
+        state_file: object = _UNSET_STATE,
+        is_ephemeral: bool | None = None,
+    ) -> None:
+        eff_state = (
+            self._state_file if state_file is _UNSET_STATE else state_file
+        )
+        eff_ephem = (
+            self._ephemeral_state_file if is_ephemeral is None else bool(is_ephemeral)
+        )
+        if sess not in self._pending_stop_sessions:
+            self._pending_stop_sessions.append(sess)
+        self._pending_stop_state_files[sess] = (
+            eff_state if isinstance(eff_state, Path) else None
+        )
+        if eff_ephem and isinstance(eff_state, Path):
+            self._ephemeral_state_files_to_clean.add(eff_state)
+
+    def _stop_session_checked(
+        self,
+        sess: str,
+        *,
+        timeout_sec: float = 45.0,
+        state_file_override: object = _UNSET_STATE,
+    ) -> bool:
         """Stop `sess` and return True iff confirmed stopped or already absent."""
-        manual_cmd = self._format_manual_stop_cmd(sess)
+        manual_cmd = self._format_manual_stop_cmd(
+            sess, state_file_override=state_file_override
+        )
         try:
-            cp = self._run_colab(["stop", "-s", sess], timeout_sec=timeout_sec)
+            cp = self._run_colab(
+                ["stop", "-s", sess],
+                timeout_sec=timeout_sec,
+                state_file_override=state_file_override,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Failed to stop Colab session %s (%s); preserving state file for retry. "
@@ -829,33 +874,58 @@ class ColabCliSandbox:
         self._owns_session = False
         self._session_setup_done = False
 
-        to_stop: list[str] = list(self._pending_stop_sessions)
+        to_stop: list[str] = [
+            target
+            for target in self._pending_stop_sessions
+            if not (self.config.keep_alive and sess and target == sess)
+        ]
         if sess and owns and not self.config.keep_alive and sess not in to_stop:
             to_stop.append(sess)
 
         remaining_failed: list[str] = []
-        if to_stop and not self.config.keep_alive:
+        if to_stop:
             if not self._colab_bin:
                 remaining_failed.extend(to_stop)
             else:
                 for target in to_stop:
-                    if not self._stop_session_checked(target, timeout_sec=45.0):
+                    target_sf = self._pending_stop_state_files.get(
+                        target, self._state_file
+                    )
+                    if not self._stop_session_checked(
+                        target,
+                        timeout_sec=45.0,
+                        state_file_override=target_sf,
+                    ):
                         remaining_failed.append(target)
+                        if target not in self._pending_stop_state_files:
+                            self._pending_stop_state_files[target] = target_sf
+                    else:
+                        self._pending_stop_state_files.pop(target, None)
 
         self._pending_stop_sessions = remaining_failed
+        pending_sf_refs = {
+            self._pending_stop_state_files.get(t, self._state_file)
+            for t in remaining_failed
+        }
 
+        ephem_candidates: set[Path] = set(self._ephemeral_state_files_to_clean)
         if (
-            not self._pending_stop_sessions
-            and self._state_file is not None
+            self._state_file is not None
             and self._ephemeral_state_file
             and not self.config.keep_alive
         ):
-            for p in (self._state_file, Path(f"{self._state_file}.lock")):
+            ephem_candidates.add(self._state_file)
+
+        for sf_path in list(ephem_candidates):
+            if sf_path in pending_sf_refs:
+                continue
+            for p in (sf_path, Path(f"{sf_path}.lock")):
                 try:
                     if p.exists():
                         p.unlink()
                 except OSError:
                     pass
+            self._ephemeral_state_files_to_clean.discard(sf_path)
 
     def _ensure_ephemeral_state_file(self) -> None:
         """Switch to an isolated ephemeral session state file so user stores are never mutated."""
@@ -877,8 +947,7 @@ class ColabCliSandbox:
         if stale and self._colab_bin and was_owned:
             if not self.config.keep_alive:
                 if not self._stop_session_checked(stale, timeout_sec=30.0):
-                    if stale not in self._pending_stop_sessions:
-                        self._pending_stop_sessions.append(stale)
+                    self._record_pending_stop(stale)
             try:
                 self._run_colab(["sessions"], timeout_sec=20.0)
             except Exception:  # noqa: BLE001
@@ -962,17 +1031,20 @@ class ColabCliSandbox:
         pre_orphans: set[str] | None,
         *,
         requested_hw: str = "",
-    ) -> None:
+    ) -> bool:
         """Reconcile a timed-out `colab new` safely without killing unrelated `[?]` VMs.
 
         Only stops `sess_name` when it is provably recorded in this sandbox's own session
         store. Newly observed `[?]` endpoints are never auto-stopped because under isolated
         ephemeral state files (or concurrent browser/CLI sessions) ownership cannot be
         proven; instead, an actionable manual-cleanup warning is logged.
+
+        Returns False iff `sess_name` remained unstopped in our store (so callers must
+        rotate `sess_name` before retrying to avoid overwriting its stop handle).
         """
         post_entries = self._list_session_entries()
         if post_entries is None:
-            return
+            return True
 
         if any(name == sess_name for name, _ep, _hw in post_entries):
             logger.warning(
@@ -980,12 +1052,12 @@ class ColabCliSandbox:
                 sess_name,
             )
             if not self._stop_session_checked(sess_name, timeout_sec=30.0):
-                if sess_name not in self._pending_stop_sessions:
-                    self._pending_stop_sessions.append(sess_name)
-            return
+                self._record_pending_stop(sess_name)
+                return False
+            return True
 
         if pre_orphans is None:
-            return
+            return True
 
         new_orphans = [
             (ep, hw)
@@ -993,7 +1065,7 @@ class ColabCliSandbox:
             if name == "?" and ep not in pre_orphans
         ]
         if not new_orphans:
-            return
+            return True
 
         # Exclude endpoints already tracked as named sessions in the default store.
         if self._state_file is not None:
@@ -1008,12 +1080,12 @@ class ColabCliSandbox:
 
         if requested_hw:
             req_upper = requested_hw.upper()
-            matching = [(ep, hw) for ep, hw in new_orphans if hw.upper() == req_upper]
-            if matching:
-                new_orphans = matching
+            new_orphans = [
+                (ep, hw) for ep, hw in new_orphans if req_upper in hw.upper()
+            ]
 
         if not new_orphans:
-            return
+            return True
 
         ep_desc = ", ".join(f"{ep} (Hardware: {hw})" for ep, hw in sorted(new_orphans))
         stop_hints = "; ".join(f"colab stop -s {ep}" for ep, _hw in sorted(new_orphans))
@@ -1025,6 +1097,7 @@ class ColabCliSandbox:
             ep_desc,
             stop_hints,
         )
+        return True
 
     def _hardware_candidates(self) -> list[tuple[str, str]]:
         if self.config.tpu:
@@ -1165,11 +1238,13 @@ class ColabCliSandbox:
                 try:
                     cp_new = self._run_colab(new_args, timeout_sec=180)
                 except subprocess.TimeoutExpired:
-                    self._reconcile_timed_out_allocation(
+                    reusable = self._reconcile_timed_out_allocation(
                         sess_name,
                         pre_orphans,
                         requested_hw=hw_val or "CPU",
                     )
+                    if not reusable:
+                        sess_name = f"rc-{uuid.uuid4().hex[:8]}"
                     last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
                     shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                     errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
@@ -1195,11 +1270,13 @@ class ColabCliSandbox:
                 last_detail = f"{cp_new.stdout}\n{cp_new.stderr}".strip()
                 lower_attempt = last_detail.lower()
                 if "timed out" in lower_attempt or "timeout" in lower_attempt:
-                    self._reconcile_timed_out_allocation(
+                    reusable = self._reconcile_timed_out_allocation(
                         sess_name,
                         pre_orphans,
                         requested_hw=hw_val or "CPU",
                     )
+                    if not reusable:
+                        sess_name = f"rc-{uuid.uuid4().hex[:8]}"
                 shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                 errors.append(
                     f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail[-300:]}"
@@ -1630,7 +1707,7 @@ class ColabCliSandbox:
                     )
                     stderr_out = f"{prefix}: {diag_detail}" if diag_detail else prefix
 
-                metrics = parse_metrics(clean_stdout)
+                metrics = {} if meta is None else parse_metrics(clean_stdout)
                 return SandboxResult(
                     returncode=rc,
                     stdout=clean_stdout,

@@ -219,6 +219,8 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
                   )
               )
               AND lower(failure_diagnosis) NOT LIKE '%failed validation%'
+              AND lower(failure_diagnosis) NOT LIKE '%(rc=1)%'
+              AND lower(failure_diagnosis) NOT LIKE '%(rc=2)%'
               AND lower(failure_diagnosis) NOT LIKE '%candidate_execution_timeout%'
               AND lower(failure_diagnosis) NOT LIKE '%candidate execution timed out%'
               AND lower(failure_diagnosis) NOT LIKE '%causal_leakage%'

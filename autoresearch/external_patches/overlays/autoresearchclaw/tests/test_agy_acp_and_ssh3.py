@@ -1745,10 +1745,128 @@ sys.exit(2)
     assert sb2._pending_stop_sessions == []
     assert "Stopped Colab session" in caplog.text
 
-    # Verify stop_named_session returns True for already-absent session and False on 502 failure
+    # Verify stop_named_session returns True for already-absent session (including unassign 404 without numeric code) and False on 502 failure
     assert ColabCliSandbox.stop_named_session(cfg_p2, "already-gone") is True
     stop_fail_flag.write_text("1", encoding="utf-8")
     assert ColabCliSandbox.stop_named_session(cfg_p2, "still-live") is False
+
+    from researchclaw.experiment.colab_cli_sandbox import _is_session_already_gone
+
+    assert _is_session_already_gone(
+        "s1",
+        "colabrequesterror: failed to issue request get https://colab.research.google.com/tun/m/unassign/m-s-abc: not found",
+    )
+    assert not _is_session_already_gone("s1", "[colab] 502 bad gateway while unassigning runtime")
+
+    # Part 3: Timed-out `colab new` whose stop FAILS MUST rotate `sess_name` before GPU fallback
+    # so the unstopped handle in the state file is NEVER overwritten, AND `close()` MUST still
+    # retry `_pending_stop_sessions` even when `keep_alive=True`!
+    log_p3 = tmp_path / "p3_calls.jsonl"
+    store_p3 = tmp_path / "p3_store.json"
+    fail_stop_p3 = tmp_path / "p3_fail_stop_once.flag"
+    fail_stop_p3.write_text("1", encoding="utf-8")
+    vm_p3 = tmp_path / "vm_p3" / "content"
+    vm_p3.mkdir(parents=True)
+    fake_p3 = tmp_path / "fake_p3.py"
+    fake_p3.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+LOG = pathlib.Path({str(log_p3)!r})
+STORE = pathlib.Path({str(store_p3)!r})
+FAIL_STOP = pathlib.Path({str(fail_stop_p3)!r})
+VM = pathlib.Path({str(vm_p3)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+data = json.loads(STORE.read_text(encoding="utf-8")) if STORE.exists() else {{}}
+if sub == "sessions":
+    # Also include an unrelated concurrent T4 [?] VM; requesting H100 must NOT warn about T4
+    sys.stdout.write("[?] ep-unrelated-t4 | Hardware: T4 | Shape: Standard | Variant: GPU\\n")
+    for name, ep in data.items():
+        sys.stdout.write(f"[{{name}}] {{ep}} | Hardware: H100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    gpu = rest[rest.index("--gpu") + 1] if "--gpu" in rest else "CPU"
+    if gpu == "H100":
+        data[sess] = "ep-timed-out-h100"
+        STORE.write_text(json.dumps(data), encoding="utf-8")
+        sys.stderr.write("[colab] Allocation request for H100 timed out.\\n")
+        sys.exit(1)
+    assert sess not in data, f"FATAL: reused unstopped session name {{sess}}!"
+    data[sess] = f"ep-ok-{{gpu}}"
+    STORE.write_text(json.dumps(data), encoding="utf-8")
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    if FAIL_STOP.exists():
+        FAIL_STOP.unlink()
+        sys.stderr.write("[colab] 503 Service Unavailable\\n")
+        sys.exit(1)
+    data.pop(sess, None)
+    STORE.write_text(json.dumps(data), encoding="utf-8")
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_p3 = tmp_path / "colab_p3"
+    bin_p3.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_p3}" "$@"\n', encoding="utf-8"
+    )
+    bin_p3.chmod(0o755)
+    sb3 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_p3),
+            gpu="H100",
+            gpu_fallbacks=("A100",),
+            high_mem=False,
+            keep_alive=True,
+            state_file=str(tmp_path / "p3_cfg.json"),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_p3",
+    )
+    caplog.clear()
+    r3 = sb3.run_project(proj, entry_point="main.py", timeout_sec=20)
+    assert r3.returncode == 0, r3.stderr
+    assert "ep-unrelated-t4" not in caplog.text
+    # Timed-out H100 session failed its immediate stop -> queued in _pending_stop_sessions,
+    # while A100 fallback rotated to a DIFFERENT session name and succeeded!
+    assert len(sb3._pending_stop_sessions) == 1
+    timed_out_h100_sess = sb3._pending_stop_sessions[0]
+    active_a100_sess = sb3._active_session
+    assert active_a100_sess is not None and active_a100_sess != timed_out_h100_sess
+    # Even with keep_alive=True, close() MUST retry stopping timed_out_h100_sess while leaving active_a100_sess running!
+    sb3.close()
+    assert sb3._pending_stop_sessions == []
+    final_store = json.loads(store_p3.read_text(encoding="utf-8"))
+    assert timed_out_h100_sess not in final_store
+    assert active_a100_sess in final_store
 
 
 def test_colab_cli_meta_none_transport_errors_and_candidate_timeout_distinction(
@@ -1790,6 +1908,7 @@ if sub == "exec":
         sys.stdout.write("[colab] Session 'rc-dead' appears to be lost (404/401). Cleaning up.\\n")
         sys.exit(1)
     if m == "conn_lost":
+        sys.stdout.write("proxy_score: 0.999\\n")
         sys.stderr.write("Traceback:\\nRuntimeError: Connection was lost.\\n")
         sys.exit(1)
     if m == "kernel_dead":
@@ -1835,6 +1954,7 @@ sys.exit(2)
         mode_fp.write_text("conn_lost", encoding="utf-8")
         r_conn = sb.run_project(proj, entry_point="main.py", timeout_sec=10)
         assert r_conn.returncode == -1
+        assert r_conn.metrics == {}
         assert "Connection was lost." in r_conn.stderr
         assert "Colab transport/runner error" in r_conn.stderr
 
@@ -1854,15 +1974,38 @@ sys.exit(2)
 
 
 def test_acp_stdio_hardening_no_skip_permissions_and_same_id_server_request_collision(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    fake_home = tmp_path / "fake_home"
+    fake_app = fake_home / ".gemini" / "antigravity-cli"
+    fake_app.mkdir(parents=True)
+    real_token = fake_app / "antigravity-oauth-token"
+    real_token.write_text("secret-oauth-token-must-survive", encoding="utf-8")
+    # Simulate permissive global settings + GEMINI.md that MUST NOT be inherited by isolated --gemini-dir
+    (fake_app / "settings.json").write_text(
+        json.dumps({"allowNonWorkspaceAccess": True, "permissions": {"allow": ["command(cat)"]}}),
+        encoding="utf-8",
+    )
+    (fake_home / ".gemini" / "GEMINI.md").write_text("global instructions", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+
     argv_log = tmp_path / "agy_argv.json"
     perm_reply_log = tmp_path / "perm_reply.json"
+    iso_snapshot_log = tmp_path / "iso_snapshot.json"
     server_py = tmp_path / "collide_id_agy.py"
     server_py.write_text(
         f"""
 import json, pathlib, sys
 pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+if "--gemini-dir" in sys.argv:
+    gd = pathlib.Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+    snap = {{
+        "gemini_dir": str(gd),
+        "has_gemini_md": (gd / "GEMINI.md").exists(),
+        "has_token": (gd / "antigravity-cli" / "antigravity-oauth-token").exists(),
+        "settings": json.loads((gd / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")),
+    }}
+    pathlib.Path({str(iso_snapshot_log)!r}).write_text(json.dumps(snap), encoding="utf-8")
 for line in sys.stdin:
     msg = json.loads(line)
     mid = msg.get("id")
@@ -1904,10 +2047,12 @@ for line in sys.stdin:
     )
     wrapper.chmod(0o755)
 
+    acp_cwd = tmp_path / "acp_work"
+    acp_cwd.mkdir()
     client = ACPClient(
         ACPConfig(
             agent=str(wrapper),
-            cwd=str(tmp_path),
+            cwd=str(acp_cwd),
             transport="stdio",
             model="gemini-4-neon-high",
             timeout_sec=15,
@@ -1923,6 +2068,20 @@ for line in sys.stdin:
     assert "--dangerously-skip-permissions" not in spawned_argv
     assert "--sandbox" in spawned_argv
     assert "--include-default-customizations=false" in spawned_argv
+    assert "--gemini-dir" in spawned_argv
+    iso_snap = json.loads(iso_snapshot_log.read_text(encoding="utf-8"))
+    iso_path = Path(iso_snap["gemini_dir"])
+    assert not str(iso_path.resolve()).startswith(str(acp_cwd.resolve()))
+    assert iso_snap["has_token"] is True
+    assert iso_snap["has_gemini_md"] is False
+    assert iso_snap["settings"]["allowNonWorkspaceAccess"] is False
+    assert iso_snap["settings"]["permissions"]["allow"] == []
+    assert {"command(*)", "read_file(*)", "write_file(*)"}.issubset(
+        set(iso_snap["settings"]["permissions"]["deny"])
+    )
+    # Isolated dir is cleaned up on close() while the real symlinked auth token stays intact!
+    assert not iso_path.exists()
+    assert real_token.read_text(encoding="utf-8") == "secret-oauth-token-must-survive"
     perm_rep = json.loads(perm_reply_log.read_text(encoding="utf-8"))
     assert perm_rep["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
 

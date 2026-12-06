@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -95,24 +96,11 @@ COSCI_DIR = ROOT / "external" / "co-scientist"
 RC_DIR = ROOT / "external" / "autoresearchclaw"
 
 _CODEX_ISSUE_RE = re.compile(r"(?m)^\s*(?:[-*]\s*)?(CRITICAL_ISSUE|ISSUE)\b", re.I)
-_CANDIDATE_INVARIANT_TOKENS = (
-    "param_budget_violation",
-    "data_dependent_control_flow_violation",
-    "device_placement_violation",
-    "shape_violation",
-    "non_finite_output",
-    "causal_leakage_detected",
-    "streaming_prefix_mismatch",
-    "latency_budget_exceeded",
-    "non_finite_val_loss",
-    "must define class",
+_CANDIDATE_TIMEOUT_TOKENS = (
     "candidate_execution_timeout",
     "candidate execution timed out",
 )
-_INFRA_SANDBOX_TOKENS = (
-    "proxy dataset not found",
-    "missing dataset split dir",
-    "no episodes in ",
+_HARD_INFRA_STDERR_TOKENS = (
     "vram_guard_blocked",
     "render_guard_blocked",
     "tamper_detected",
@@ -125,12 +113,6 @@ _INFRA_SANDBOX_TOKENS = (
     "colab setup_script failed",
     "colab transport/runner error",
     "missing runner metadata",
-    "connection was lost",
-    "kernel dead",
-    "kernel restarting",
-    "appears to be lost",
-    "timeout waiting for output",
-    "timeout waiting for reply",
     "setup.sh failed",
     "setup.sh timed out",
     "setup.sh error",
@@ -145,6 +127,30 @@ _INFRA_SANDBOX_TOKENS = (
     "no local google drive mount found",
     "failed to create remote directory",
     "failed to upload code to ",
+)
+_CANDIDATE_INVARIANT_TOKENS = (
+    "param_budget_violation",
+    "data_dependent_control_flow_violation",
+    "device_placement_violation",
+    "shape_violation",
+    "non_finite_output",
+    "causal_leakage_detected",
+    "streaming_prefix_mismatch",
+    "latency_budget_exceeded",
+    "non_finite_val_loss",
+    "must define class",
+)
+_INFRA_SANDBOX_TOKENS = (
+    "proxy dataset not found",
+    "missing dataset split dir",
+    "no episodes in ",
+    *_HARD_INFRA_STDERR_TOKENS,
+    "connection was lost",
+    "kernel dead",
+    "kernel restarting",
+    "appears to be lost",
+    "timeout waiting for output",
+    "timeout waiting for reply",
     "ssh connection",
     "connection refused",
     "connection timed out",
@@ -159,11 +165,20 @@ _INFRA_SANDBOX_TOKENS = (
 
 def _classify_sandbox_failure(sb_res: Any) -> str:
     """Return `'candidate'` for model/code/invariant failures, or `'infra'` for environment/timeout errors."""
-    combined = f"{getattr(sb_res, 'stdout', '')}\n{getattr(sb_res, 'stderr', '')}".lower()
-    if any(tok in combined for tok in _CANDIDATE_INVARIANT_TOKENS):
+    stderr_lower = str(getattr(sb_res, "stderr", "") or "").lower()
+    combined = f"{getattr(sb_res, 'stdout', '')}\n{stderr_lower}".lower()
+    # Unambiguous sandbox-wrapper/transport infra errors in stderr take precedence
+    # over any candidate stdout text that may mention invariant names.
+    if any(tok in stderr_lower for tok in _HARD_INFRA_STDERR_TOKENS):
+        return "infra"
+    # Runner-internal candidate execution timeout is classified as 'candidate' even
+    # though `timed_out=True` and `rc=-1`.
+    if any(tok in stderr_lower for tok in _CANDIDATE_TIMEOUT_TOKENS):
         return "candidate"
     if bool(getattr(sb_res, "timed_out", False)):
         return "infra"
+    if any(tok in combined for tok in _CANDIDATE_INVARIANT_TOKENS):
+        return "candidate"
     if any(tok in combined for tok in _INFRA_SANDBOX_TOKENS):
         return "infra"
     rc = int(getattr(sb_res, "returncode", 0))
@@ -1048,13 +1063,19 @@ def evaluate_brief_with_autoresearchclaw(
     finally:
         acp.close()
         if sandbox is not None:
-            if colab_session_tracker is not None:
-                for prov_sess in getattr(sandbox, "_provisioned_sessions", ()) or ():
-                    if prov_sess and prov_sess not in colab_session_tracker:
-                        colab_session_tracker.append(str(prov_sess))
-            close_fn = getattr(sandbox, "close", None)
-            if callable(close_fn):
-                close_fn()
+            try:
+                close_fn = getattr(sandbox, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            finally:
+                if colab_session_tracker is not None:
+                    tracked_names = (
+                        *(getattr(sandbox, "_provisioned_sessions", ()) or ()),
+                        *(getattr(sandbox, "_pending_stop_sessions", ()) or ()),
+                    )
+                    for prov_sess in tracked_names:
+                        if prov_sess and prov_sess not in colab_session_tracker:
+                            colab_session_tracker.append(str(prov_sess))
 
     title_str = str(brief.get("title", f"Untitled {plugin.name} Hypothesis"))
     eff_theme = str(brief.get("theme") or plugin.default_theme)
@@ -1495,13 +1516,14 @@ def run_cycle(
                     ):
                         failed_stops.append(sess_to_stop)
                 if failed_stops:
-                    sf_hint = (
-                        f" --config {round_shared_state_file}"
-                        if round_shared_state_file is not None
-                        else ""
+                    cc_cleanup = cleanup_cfg.experiment.colab_cli
+                    base_cmd = ColabCliSandbox._base_global_args(
+                        cc_cleanup.colab_binary or "colab",
+                        cc_cleanup,
+                        state_file=round_shared_state_file,
                     )
                     retry_cmds = "; ".join(
-                        f"colab{sf_hint} stop -s {s}" for s in failed_stops
+                        shlex.join([*base_cmd, "stop", "-s", s]) for s in failed_stops
                     )
                     print(
                         f"[loop_controller] WARNING: failed to stop round-shared Colab session(s) "
