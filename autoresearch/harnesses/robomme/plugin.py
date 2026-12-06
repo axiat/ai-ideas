@@ -373,6 +373,7 @@ def build_remote_entry_script(
         synth_helper = (
             "def _build_synthetic_dataset(root: pathlib.Path, train_n: int, val_n: int) -> pathlib.Path:\n"
             "    import numpy as np\n"
+            "    print('[robomme] WARNING: using synthetic dataset fallback (smoke-test only)', flush=True)\n"
             "    tasks = ('VideoUnmask', 'ButtonUnmaskSwap', 'PickXtimes', 'PatternLock')\n"
             "    rng = np.random.default_rng(20261205)\n"
             "    proj = rng.standard_normal((2048, 8)).astype('float32') * 0.04\n"

@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..c925c18 100644
+index eec6ad7..1eb3e91 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -231,11 +231,25 @@ index eec6ad7..c925c18 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -57,37 +69,95 @@ while True:
+@@ -57,37 +69,109 @@ while True:
      for task_dir in sorted(PENDING.iterdir()):
          if not task_dir.is_dir():
              continue
 +        if not (task_dir / "_READY").is_file():
++            continue
++
++        # Verify task spec and entry point have finished Drive sync before claiming
++        spec_peek_file = task_dir / "_rc_task_spec.json"
++        if not spec_peek_file.is_file():
++            continue
++        try:
++            spec_peek = json.loads(spec_peek_file.read_text(encoding="utf-8"))
++        except Exception:
++            continue
++        ep_peek = str(spec_peek.get("entry_point") or "main.py")
++        if not (task_dir / ep_peek).is_file():
++            continue
++        if spec_peek.get("has_setup_script") and not (task_dir / "setup.sh").is_file():
 +            continue
  
          task_id = task_dir.name
@@ -336,7 +350,7 @@ index eec6ad7..c925c18 100644
                  )
                  result = {
                      "returncode": cp.returncode,
-@@ -95,10 +165,11 @@ while True:
+@@ -95,11 +179,13 @@ while True:
                      "stderr": cp.stderr,
                  }
              except subprocess.TimeoutExpired as e:
@@ -346,25 +360,27 @@ index eec6ad7..c925c18 100644
 -                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace"),
 -                    "stderr": "Timed out after 1800s",
 +                    "stdout": out_txt,
-+                    "stderr": f"Timed out after {exec_timeout}s",
++                    "stderr": f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after {exec_timeout}s",
                      "timed_out": True,
++                    "timeout_kind": "candidate",
                  }
              except Exception:
-@@ -108,29 +179,162 @@ while True:
+                 result = {
+@@ -108,29 +194,162 @@ while True:
                      "stderr": traceback.format_exc(),
                  }
  
 -        # Write result and move to done
 -        (run_dir / "result.json").write_text(json.dumps(result))
-+        # Write result atomically + _DONE_READY sentinel before atomic rename to done
++        # Write result atomically, move to done/, and emit _DONE_READY after rename
 +        tmp_res = run_dir / "result.json.tmp"
 +        tmp_res.write_text(json.dumps(result), encoding="utf-8")
 +        os.replace(tmp_res, run_dir / "result.json")
-+        (run_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
 +        if done_dir.exists():
 +            import shutil as _sh2
 +            _sh2.rmtree(done_dir, ignore_errors=True)
          run_dir.rename(done_dir)
++        (done_dir / "_DONE_READY").write_text("1\\n", encoding="utf-8")
          print(f"[{task_id}] Done (exit {result['returncode']})")
  
 -    time.sleep(10)
@@ -518,7 +534,7 @@ index eec6ad7..c925c18 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +353,7 @@ class ColabDriveSandbox:
+@@ -149,6 +368,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -526,7 +542,7 @@ index eec6ad7..c925c18 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +410,19 @@ class ColabDriveSandbox:
+@@ -205,8 +425,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -546,7 +562,7 @@ index eec6ad7..c925c18 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +430,82 @@ class ColabDriveSandbox:
+@@ -214,26 +445,82 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -637,10 +653,18 @@ index eec6ad7..c925c18 100644
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -252,6 +524,28 @@ class ColabDriveSandbox:
+@@ -252,6 +539,40 @@ class ColabDriveSandbox:
                  encoding="utf-8",
              )
  
++    _DEFAULT_SETUP_TIMEOUT_SEC: int = 900
++
++    def _effective_setup_timeout_sec(self) -> int:
++        if not self.config.setup_script:
++            return 0
++        raw = getattr(self.config, "setup_timeout_sec", self._DEFAULT_SETUP_TIMEOUT_SEC)
++        return max(600, int(raw or self._DEFAULT_SETUP_TIMEOUT_SEC))
++
 +    def _write_task_spec(
 +        self,
 +        staging: Path,
@@ -653,12 +677,16 @@ index eec6ad7..c925c18 100644
 +        merged_env = dict(getattr(self.config, "env_vars", ()) or ())
 +        if env_overrides:
 +            merged_env.update({str(k): str(v) for k, v in env_overrides.items()})
-+        spec = {
++        has_setup = bool(self.config.setup_script)
++        spec: dict[str, object] = {
 +            "entry_point": entry_point,
 +            "timeout_sec": max(1, int(timeout_sec or self.config.timeout_sec)),
++            "has_setup_script": has_setup,
 +            "args": [str(a) for a in (args or [])],
 +            "env_vars": merged_env,
 +        }
++        if has_setup:
++            spec["setup_timeout_sec"] = self._effective_setup_timeout_sec()
 +        (staging / "_rc_task_spec.json").write_text(
 +            json.dumps(spec, indent=2) + "\n", encoding="utf-8"
 +        )
@@ -666,12 +694,28 @@ index eec6ad7..c925c18 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -271,15 +565,20 @@ class ColabDriveSandbox:
+@@ -262,29 +583,47 @@ class ColabDriveSandbox:
+         """Submit an experiment task and wait for the Colab worker to complete it.
+ 
+         Protocol:
+-          1. Copy experiment files to ``pending/<task_id>/`` in the shared Drive
+-          2. The Colab worker notebook polls ``pending/``, moves task to
+-             ``running/``, executes it, writes ``result.json``, moves to ``done/``
++          1. Copy experiment files to ``_staging/<task_id>/``, rename into
++             ``pending/<task_id>/``, then write ``_READY`` so Google Drive sync
++             never exposes ``_READY`` ahead of the task files
++          2. The Colab worker notebook polls ``pending/``, validates spec/entry
++             readiness, moves task to ``running/``, executes it, writes
++             ``result.json``, moves to ``done/``, and writes ``_DONE_READY``
+           3. This method polls ``done/<task_id>/`` until result appears or timeout
+ 
+         Google Drive sync latency (typically 5-30s) is handled by the
          configurable poll_interval_sec. If the worker never picks up the task,
-         the pending directory is cleaned up on timeout.
+-        the pending directory is cleaned up on timeout.
++        the pending/stale directories are cleaned up on timeout.
          """
 -        # Ensure directories exist
-+        # Ensure directories exist and stage atomically on Drive before setting _READY
++        # Ensure directories exist and stage on Drive before publishing _READY
 +        staging_root = self.drive_root / "_staging"
 +        staging_root.mkdir(parents=True, exist_ok=True)
          self.pending_dir.mkdir(parents=True, exist_ok=True)
@@ -683,25 +727,52 @@ index eec6ad7..c925c18 100644
 -        if task_pending.exists():
 -            shutil.rmtree(task_pending)
 -        shutil.copytree(staging, task_pending)
-+        for d in (task_stage_drive, task_pending):
++        task_done = self.done_dir / task_id
++        for d in (task_stage_drive, task_pending, task_done):
 +            if d.exists():
 +                shutil.rmtree(d, ignore_errors=True)
-+        shutil.copytree(staging, task_stage_drive)
-+        (task_stage_drive / "_READY").write_text("1\n", encoding="utf-8")
-+        task_stage_drive.rename(task_pending)
++        try:
++            shutil.copytree(staging, task_stage_drive)
++            task_stage_drive.rename(task_pending)
++            (task_pending / "_READY").write_text("1\n", encoding="utf-8")
++        except Exception:
++            for d in (task_stage_drive, task_pending):
++                if d.exists():
++                    shutil.rmtree(d, ignore_errors=True)
++            raise
          logger.info("Task %s submitted to %s", task_id, self.pending_dir)
  
-         # Poll done/ for result
-@@ -296,7 +595,7 @@ class ColabDriveSandbox:
-         # Timeout — clean up pending task if still there
+-        # Poll done/ for result
+-        task_done = self.done_dir / task_id
+-        effective_timeout = max(timeout_sec, self.config.timeout_sec)
++        # Align local wait timeout with worker setup_timeout_sec + execution timeout_sec
++        setup_budget = self._effective_setup_timeout_sec()
++        base_exec_timeout = max(timeout_sec, self.config.timeout_sec)
++        effective_timeout = (
++            base_exec_timeout + setup_budget + 60 if setup_budget > 0 else base_exec_timeout
++        )
+         poll_interval = self.config.poll_interval_sec
+ 
+         start = time.monotonic()
+@@ -293,10 +632,14 @@ class ColabDriveSandbox:
+                 return self._collect_result(task_done, time.monotonic() - start)
+             time.sleep(poll_interval)
+ 
+-        # Timeout — clean up pending task if still there
++        # Final check in case result arrived right at the deadline; otherwise clean up
++        if task_done.exists():
++            return self._collect_result(task_done, time.monotonic() - start)
++
          elapsed = time.monotonic() - start
-         if task_pending.exists():
+-        if task_pending.exists():
 -            shutil.rmtree(task_pending)
-+            shutil.rmtree(task_pending, ignore_errors=True)
++        for d in (task_stage_drive, task_pending, task_done):
++            if d.exists():
++                shutil.rmtree(d, ignore_errors=True)
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +612,79 @@ class ColabDriveSandbox:
+@@ -313,46 +656,79 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -922,7 +993,7 @@ index 768ad22..0218363 100644
  
      def _build_docker_exec_cmd(
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..2075ca7 100644
+index 20f0336..679bae5 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,9 +10,13 @@ Key advantage: a single persistent session maintains context across all
@@ -1176,7 +1247,7 @@ index 20f0336..2075ca7 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +362,367 @@ class ACPClient:
+@@ -205,6 +362,371 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -1304,7 +1375,9 @@ index 20f0336..2075ca7 100644
 +                continue
 +            # Respond immediately to any server-to-client JSON-RPC request so the
 +            # ACP server never blocks waiting on client tool/permission callbacks.
-+            if "method" in msg and "id" in msg and msg.get("id") != req_id:
++            # Per JSON-RPC 2.0, requests always carry `"method"` + `"id"` whereas
++            # responses never carry `"method"`, so check this before matching `req_id`.
++            if "method" in msg and "id" in msg:
 +                srv_id = msg["id"]
 +                srv_method = str(msg.get("method") or "")
 +                if srv_method == "session/request_permission":
@@ -1316,7 +1389,9 @@ index 20f0336..2075ca7 100644
 +                            if isinstance(o, dict)
 +                            and (
 +                                "reject" in str(o.get("kind", "")).lower()
++                                or "deny" in str(o.get("kind", "")).lower()
 +                                or "reject" in str(o.get("optionId", "")).lower()
++                                or "deny" in str(o.get("optionId", "")).lower()
 +                            )
 +                        ),
 +                        None,
@@ -1370,7 +1445,7 @@ index 20f0336..2075ca7 100644
 +            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
 +
 +        default_args = (
-+            ("acp", "--stdio", "--dangerously-skip-permissions", "--include-default-customizations=false")
++            ("acp", "--stdio", "--sandbox", "--include-default-customizations=false")
 +            if os.path.basename(agent_bin) == "agy" and not self.config.args
 +            else (self.config.args or ("acp", "--stdio"))
 +        )

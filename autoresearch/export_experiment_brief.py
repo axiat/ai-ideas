@@ -15,6 +15,7 @@ from autoresearch.memory_index import DEFAULT_COMPACT_DB, open_db, search_memory
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_COSCI_DB = ROOT / "tmp" / "coscientist_data" / "co_scientist.db"
 LEGACY_COSCI_DB = ROOT / "tmp" / "coscientist_vla_data" / "co_scientist.db"
+DEFAULT_MAX_ERROR_RETRIES = 3
 
 
 def resolve_default_cosci_db() -> pathlib.Path:
@@ -116,6 +117,7 @@ def export_from_coscientist(
     expected_goal: str | None = None,
     limit: int = 5,
     only_untested: bool = False,
+    max_error_retries: int | None = DEFAULT_MAX_ERROR_RETRIES,
     compact_db: pathlib.Path = DEFAULT_COMPACT_DB,
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
@@ -130,6 +132,11 @@ def export_from_coscientist(
         return []
 
     h_fields = _brief_harness_fields(plugin, backend)
+    eff_err_cap = (
+        int(max_error_retries)
+        if (max_error_retries is not None and int(max_error_retries) > 0)
+        else 0
+    )
     tested_hyp_ids: list[str] = []
     if only_untested and pathlib.Path(compact_db).is_file():
         mconn = open_db(compact_db)
@@ -139,13 +146,15 @@ def export_from_coscientist(
                     str(r["item_id"]).removeprefix("cosci:")
                     for r in mconn.execute(
                         """
-                        SELECT DISTINCT item_id
+                        SELECT item_id
                         FROM empirical_runs
                         WHERE item_id LIKE 'cosci:%'
-                          AND UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
                           AND domain = ?
+                        GROUP BY item_id
+                        HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
+                            OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
                         """,
-                        (plugin.name,),
+                        (plugin.name, eff_err_cap, eff_err_cap),
                     )
                     if r["item_id"]
                 }
@@ -283,6 +292,7 @@ def list_untested_awr_candidates(
     harness: HarnessPlugin | str = "robomme",
     backend: str = "ssh3",
     theme_keywords: tuple[str, ...] | None = None,
+    max_error_retries: int | None = DEFAULT_MAX_ERROR_RETRIES,
 ) -> list[dict[str, Any]]:
     """List untested `awr_ready=1` candidates matching optional domain `theme_keywords`."""
     if not pathlib.Path(db_path).is_file():
@@ -293,6 +303,11 @@ def list_untested_awr_candidates(
         plugin.awr_theme_keywords
         if theme_keywords is None
         else tuple(k for k in theme_keywords if k)
+    )
+    eff_err_cap = (
+        int(max_error_retries)
+        if (max_error_retries is not None and int(max_error_retries) > 0)
+        else 0
     )
 
     conn = open_db(db_path)
@@ -319,11 +334,21 @@ def list_untested_awr_candidates(
                     AND UPPER(COALESCE(e.stage15_decision, '')) != 'ERROR'
                     AND e.domain = ?
               )
+              AND (
+                  ? <= 0
+                  OR (
+                      SELECT COUNT(*)
+                      FROM empirical_runs e2
+                      WHERE e2.item_id = m.item_id
+                        AND UPPER(COALESCE(e2.stage15_decision, '')) = 'ERROR'
+                        AND e2.domain = ?
+                  ) < ?
+              )
               {kw_clause}
             ORDER BY m.row_number DESC
             LIMIT ?
             """,
-            [plugin.name, *params, max(1, int(limit))],
+            [plugin.name, eff_err_cap, plugin.name, eff_err_cap, *params, max(1, int(limit))],
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:

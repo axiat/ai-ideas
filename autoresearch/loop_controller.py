@@ -106,6 +106,8 @@ _CANDIDATE_INVARIANT_TOKENS = (
     "latency_budget_exceeded",
     "non_finite_val_loss",
     "must define class",
+    "candidate_execution_timeout",
+    "candidate execution timed out",
 )
 _INFRA_SANDBOX_TOKENS = (
     "proxy dataset not found",
@@ -121,6 +123,14 @@ _INFRA_SANDBOX_TOKENS = (
     "colab bootstrap upload",
     "colab package install failed",
     "colab setup_script failed",
+    "colab transport/runner error",
+    "missing runner metadata",
+    "connection was lost",
+    "kernel dead",
+    "kernel restarting",
+    "appears to be lost",
+    "timeout waiting for output",
+    "timeout waiting for reply",
     "setup.sh failed",
     "setup.sh timed out",
     "setup.sh error",
@@ -670,6 +680,31 @@ def _list_cosci_sessions(cosci_db: pathlib.Path) -> list[str]:
         conn.close()
 
 
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _positive_int_arg(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1, got {val}")
+    return val
+
+
 def _cosci_db_for_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
     return cosci_db_from_config(cosci_cfg_path)
 
@@ -730,17 +765,14 @@ def run_ideate(
     try:
         returncode = proc.wait(timeout=effective_wall_sec + 420)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:  # noqa: BLE001
-                pass
+        _terminate_process_group(proc)
         raise RuntimeError(
             f"co-scientist run timed out after {effective_wall_sec + 420}s"
         ) from exc
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_process_group(proc)
+        raise
     if returncode != 0:
         raise RuntimeError(f"co-scientist run exited with code {returncode}")
 
@@ -795,6 +827,9 @@ def evaluate_brief_with_autoresearchclaw(
     output_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Synthesize candidate code via Mac `agy acp`, execute on `backend`, refine, and write back outcomes."""
+    if int(max_iterations) < 1:
+        raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
+    max_iterations = int(max_iterations)
     plugin = load_harness(harness)
     norm_backend = normalize_backend(backend)
 
@@ -1033,36 +1068,54 @@ def evaluate_brief_with_autoresearchclaw(
     if not best_metrics:
         decision = "ERROR" if (had_infra_error and last_failure_kind == "infra") else "PIVOT"
         diagnosis = "; ".join(history_notes[-2:]) or "No valid candidate completed evaluation"
-        rec = record_empirical_outcome(
-            run_id=run_id,
-            item_id=brief.get("item_id"),
-            theme=eff_theme,
-            domain=plugin.name,
-            backend=norm_backend,
-            primary_metric_key=plugin.primary_metric,
-            hypothesis_title=title_str,
-            hypothesis_summary=str(brief.get("statement", "")),
-            revised_markdown=str(brief.get("mechanism", "")),
-            source_framework=str(brief.get("source", "autoresearchclaw")),
-            target_repo=target_repo,
-            eval_mode=plugin.eval_mode,
-            stage15_decision=decision,
-            failure_diagnosis=diagnosis,
-            artifact_dir=str(local_work),
-            db_path=db_path,
-        )
-        cosci_wb = update_coscientist_hypothesis_outcome(
-            cosci_db=eff_cosci_db,
-            item_id=brief.get("item_id"),
-            run_id=run_id,
-            hypothesis_title=title_str,
-            domain=plugin.name,
-            eval_mode=plugin.eval_mode,
-            decision=decision,
-            diagnosis=diagnosis,
-            primary_metric_key=plugin.primary_metric,
-            artifact_dir=str(local_work),
-        )
+        if allow_synthetic_dataset:
+            print(
+                f"[loop_controller] {run_id}: skipping compact_memory and Co-Scientist writeback "
+                "because --allow-synthetic-dataset is enabled.",
+                file=sys.stderr,
+                flush=True,
+            )
+            rec: dict[str, Any] = {
+                "ok": False,
+                "skipped": True,
+                "reason": "synthetic_dataset_smoke_run",
+            }
+            cosci_wb: dict[str, Any] = {
+                "updated": False,
+                "skipped": True,
+                "reason": "synthetic_dataset_smoke_run",
+            }
+        else:
+            rec = record_empirical_outcome(
+                run_id=run_id,
+                item_id=brief.get("item_id"),
+                theme=eff_theme,
+                domain=plugin.name,
+                backend=norm_backend,
+                primary_metric_key=plugin.primary_metric,
+                hypothesis_title=title_str,
+                hypothesis_summary=str(brief.get("statement", "")),
+                revised_markdown=str(brief.get("mechanism", "")),
+                source_framework=str(brief.get("source", "autoresearchclaw")),
+                target_repo=target_repo,
+                eval_mode=plugin.eval_mode,
+                stage15_decision=decision,
+                failure_diagnosis=diagnosis,
+                artifact_dir=str(local_work),
+                db_path=db_path,
+            )
+            cosci_wb = update_coscientist_hypothesis_outcome(
+                cosci_db=eff_cosci_db,
+                item_id=brief.get("item_id"),
+                run_id=run_id,
+                hypothesis_title=title_str,
+                domain=plugin.name,
+                eval_mode=plugin.eval_mode,
+                decision=decision,
+                diagnosis=diagnosis,
+                primary_metric_key=plugin.primary_metric,
+                artifact_dir=str(local_work),
+            )
         fail_summary = {
             "run_id": run_id,
             "domain": plugin.name,
@@ -1071,6 +1124,7 @@ def evaluate_brief_with_autoresearchclaw(
             "item_id": brief.get("item_id"),
             "decision": decision,
             "diagnosis": diagnosis,
+            "synthetic_dataset_allowed": bool(allow_synthetic_dataset),
             "artifact_dir": str(local_work),
             "codex_audit": codex_notes,
             "memory_writeback": rec,
@@ -1085,45 +1139,63 @@ def evaluate_brief_with_autoresearchclaw(
     best_file = local_work / f"best_{plugin.editable_filename}"
     best_file.write_text(best_code, encoding="utf-8")
 
-    rec = record_empirical_outcome(
-        run_id=run_id,
-        item_id=brief.get("item_id"),
-        theme=eff_theme,
-        domain=plugin.name,
-        backend=norm_backend,
-        primary_metric_key=plugin.primary_metric,
-        primary_metric_value=outcome.primary_score,
-        hypothesis_title=title_str,
-        hypothesis_summary=str(brief.get("statement", "")),
-        revised_markdown=str(brief.get("mechanism", "")),
-        source_framework=str(brief.get("source", "autoresearchclaw")),
-        target_repo=target_repo,
-        eval_mode=plugin.eval_mode,
-        proxy_score=outcome.primary_score if plugin.primary_metric == "proxy_score" else None,
-        memory_gain_pct=outcome.gain_pct,
-        val_action_mse=outcome.val_loss,
-        infer_ms=outcome.infer_ms,
-        peak_vram_mb=outcome.peak_vram_mb,
-        stage15_decision=outcome.decision,
-        failure_diagnosis=outcome.diagnosis,
-        artifact_dir=str(local_work),
-        metrics=best_metrics,
-        db_path=db_path,
-    )
-    cosci_wb = update_coscientist_hypothesis_outcome(
-        cosci_db=eff_cosci_db,
-        item_id=brief.get("item_id"),
-        run_id=run_id,
-        hypothesis_title=title_str,
-        domain=plugin.name,
-        eval_mode=plugin.eval_mode,
-        decision=outcome.decision,
-        diagnosis=outcome.diagnosis,
-        primary_metric_key=plugin.primary_metric,
-        primary_score=outcome.primary_score,
-        memory_gain_pct=outcome.gain_pct,
-        artifact_dir=str(local_work),
-    )
+    if allow_synthetic_dataset:
+        print(
+            f"[loop_controller] {run_id}: skipping compact_memory and Co-Scientist writeback "
+            "because --allow-synthetic-dataset is enabled.",
+            file=sys.stderr,
+            flush=True,
+        )
+        rec = {
+            "ok": False,
+            "skipped": True,
+            "reason": "synthetic_dataset_smoke_run",
+        }
+        cosci_wb = {
+            "updated": False,
+            "skipped": True,
+            "reason": "synthetic_dataset_smoke_run",
+        }
+    else:
+        rec = record_empirical_outcome(
+            run_id=run_id,
+            item_id=brief.get("item_id"),
+            theme=eff_theme,
+            domain=plugin.name,
+            backend=norm_backend,
+            primary_metric_key=plugin.primary_metric,
+            primary_metric_value=outcome.primary_score,
+            hypothesis_title=title_str,
+            hypothesis_summary=str(brief.get("statement", "")),
+            revised_markdown=str(brief.get("mechanism", "")),
+            source_framework=str(brief.get("source", "autoresearchclaw")),
+            target_repo=target_repo,
+            eval_mode=plugin.eval_mode,
+            proxy_score=outcome.primary_score if plugin.primary_metric == "proxy_score" else None,
+            memory_gain_pct=outcome.gain_pct,
+            val_action_mse=outcome.val_loss,
+            infer_ms=outcome.infer_ms,
+            peak_vram_mb=outcome.peak_vram_mb,
+            stage15_decision=outcome.decision,
+            failure_diagnosis=outcome.diagnosis,
+            artifact_dir=str(local_work),
+            metrics=best_metrics,
+            db_path=db_path,
+        )
+        cosci_wb = update_coscientist_hypothesis_outcome(
+            cosci_db=eff_cosci_db,
+            item_id=brief.get("item_id"),
+            run_id=run_id,
+            hypothesis_title=title_str,
+            domain=plugin.name,
+            eval_mode=plugin.eval_mode,
+            decision=outcome.decision,
+            diagnosis=outcome.diagnosis,
+            primary_metric_key=plugin.primary_metric,
+            primary_score=outcome.primary_score,
+            memory_gain_pct=outcome.gain_pct,
+            artifact_dir=str(local_work),
+        )
     summary: dict[str, Any] = {
         "run_id": run_id,
         "domain": plugin.name,
@@ -1132,6 +1204,7 @@ def evaluate_brief_with_autoresearchclaw(
         "item_id": brief.get("item_id"),
         "decision": outcome.decision,
         "diagnosis": outcome.diagnosis,
+        "synthetic_dataset_allowed": bool(allow_synthetic_dataset),
         "primary_metric_key": plugin.primary_metric,
         "primary_score": outcome.primary_score,
         **outcome.extra_summary,
@@ -1209,6 +1282,9 @@ def run_cycle(
     eval_fn: Callable[..., dict[str, Any]] = evaluate_brief_with_autoresearchclaw,
 ) -> dict[str, Any]:
     """Run closed-loop outer rounds of Co-Scientist ideation -> untested selection -> evaluation -> writeback."""
+    if int(max_iterations) < 1:
+        raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
+    max_iterations = int(max_iterations)
     plugin = load_harness(harness)
     norm_backend = normalize_backend(backend)
     eff_goal = (goal or plugin.default_goal).strip()
@@ -1410,13 +1486,31 @@ def run_cycle(
                     colab_proxy_url=colab_proxy_url,
                     project_root=work_dir if cycle_output_dir is not None else ROOT,
                 )
+                failed_stops: list[str] = []
                 for sess_to_stop in dict.fromkeys(
                     [round_shared_colab_session, *round_provisioned_sessions]
                 ):
-                    ColabCliSandbox.stop_named_session(
+                    if not ColabCliSandbox.stop_named_session(
                         cleanup_cfg.experiment.colab_cli, sess_to_stop
+                    ):
+                        failed_stops.append(sess_to_stop)
+                if failed_stops:
+                    sf_hint = (
+                        f" --config {round_shared_state_file}"
+                        if round_shared_state_file is not None
+                        else ""
                     )
-                if round_shared_state_file is not None:
+                    retry_cmds = "; ".join(
+                        f"colab{sf_hint} stop -s {s}" for s in failed_stops
+                    )
+                    print(
+                        f"[loop_controller] WARNING: failed to stop round-shared Colab session(s) "
+                        f"{failed_stops}; preserving state file {round_shared_state_file} for retry. "
+                        f"Manual cleanup: {retry_cmds}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                elif round_shared_state_file is not None:
                     for sf_tmp in (
                         round_shared_state_file,
                         pathlib.Path(f"{round_shared_state_file}.lock"),
@@ -1489,7 +1583,7 @@ def _add_execution_args(p: argparse.ArgumentParser, *, default_iters: int) -> No
         default="ssh3",
         help="Execution backend: `ssh3` | `colab` (`colab_cli`) | `colab_drive` | `local`.",
     )
-    p.add_argument("--max-iterations", type=int, default=default_iters)
+    p.add_argument("--max-iterations", type=_positive_int_arg, default=default_iters)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--train-eps", type=int, default=20)
     p.add_argument("--val-eps", type=int, default=10)

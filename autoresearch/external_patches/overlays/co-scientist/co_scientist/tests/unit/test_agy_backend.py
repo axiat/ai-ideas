@@ -277,6 +277,71 @@ def test_agy_omits_conflicting_effort_flag_when_model_id_has_tier_suffix(tmp_pat
     assert "--effort" in inv_base.argv
 
 
+def test_agy_build_invocation_hardens_sandbox_and_settings_deny_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import co_scientist.llm.cli_backend.agy as agy_mod
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    cfg.models.generation = "gemini-4-neon-high"
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    # 1. Normal inline prompt: NO --dangerously-skip-permissions, YES --sandbox & strict deny rules (incl. read)
+    cap_inline = tmp_path / "cap_inline"
+    cap_inline.mkdir()
+    spec_inline = AgentCallSpec(
+        route=route(cfg, "generation", "literature"),
+        system_blocks=[CachedBlock("sys")],
+        user_blocks=[CachedBlock("propose idea")],
+        tools=[],
+        max_output_tokens=256,
+    )
+    inv_inline = provider.build_invocation(
+        spec_inline,
+        CallContext(session_id="s", task_id=None, agent="generation", action="a"),
+        cap_inline,
+    )
+    assert "--dangerously-skip-permissions" not in inv_inline.argv
+    assert "--sandbox" in inv_inline.argv
+    assert "--disable-slash-commands" in inv_inline.argv
+    assert "--settings" in inv_inline.argv
+    settings_path = Path(inv_inline.argv[inv_inline.argv.index("--settings") + 1])
+    assert settings_path.is_file()
+    settings_inline = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert settings_inline["allowNonWorkspaceAccess"] is False
+    assert settings_inline["permissions"]["allow"] == []
+    deny_inline = set(settings_inline["permissions"]["deny"])
+    assert {"command(*)", "write(*)", "edit(*)", "read(*)", "read_file(*)", "browser(*)"}.issubset(
+        deny_inline
+    )
+
+    # 2. Prompt exceeding threshold uses request_prompt.md inside capture_dir:
+    # shell/write/edit/web/browser remain denied and allowNonWorkspaceAccess stays False,
+    # while read(*) is omitted so capture_dir/request_prompt.md can still be read.
+    monkeypatch.setattr(agy_mod, "_PROMPT_FILE_THRESHOLD_BYTES", 32)
+    cap_file = tmp_path / "cap_file"
+    cap_file.mkdir()
+    inv_file = provider.build_invocation(
+        spec_inline,
+        CallContext(session_id="s", task_id=None, agent="generation", action="a"),
+        cap_file,
+    )
+    assert "--dangerously-skip-permissions" not in inv_file.argv
+    assert (cap_file / "request_prompt.md").is_file()
+    settings_file = json.loads(
+        Path(inv_file.argv[inv_file.argv.index("--settings") + 1]).read_text(encoding="utf-8")
+    )
+    assert settings_file["allowNonWorkspaceAccess"] is False
+    deny_file = set(settings_file["permissions"]["deny"])
+    assert {"command(*)", "write(*)", "edit(*)", "search_web(*)", "browser(*)"}.issubset(deny_file)
+    assert "read(*)" not in deny_file
+    assert "read_file(*)" not in deny_file
+
+
 @pytest.mark.asyncio
 async def test_agy_driven_multi_turn_tool_loop_and_env_scrubbing(
     tmp_cfg: Config, conn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

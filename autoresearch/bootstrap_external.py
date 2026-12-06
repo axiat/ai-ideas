@@ -81,55 +81,70 @@ def export_external_patches(
     patch_root: pathlib.Path = PATCH_ROOT,
 ) -> dict[str, Any]:
     """Export unified diffs, untracked overlays, and SHA-256 manifest from `external/`."""
-    patch_root.mkdir(parents=True, exist_ok=True)
-    overlays_base = patch_root / "overlays"
-    if overlays_base.exists():
-        shutil.rmtree(overlays_base)
-    overlays_base.mkdir(parents=True, exist_ok=True)
-
-    repos_manifest: dict[str, Any] = {}
-    for name, spec in EXTERNAL_SPECS.items():
+    # Validate all source repositories exist before touching tracked patches or overlays.
+    for _name, spec in EXTERNAL_SPECS.items():
         repo_dir = source_root / spec["rel_path"]
         if not (repo_dir / ".git").exists():
             raise FileNotFoundError(f"Missing git repository: {repo_dir}")
 
-        base_commit = _run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
-        diff_proc = _run_git(repo_dir, ["diff", "--binary", base_commit, "--"])
-        patch_text = diff_proc.stdout
-        patch_filename = f"{name}.patch"
-        patch_file = patch_root / patch_filename
-        patch_file.write_text(patch_text, encoding="utf-8")
+    patch_root.mkdir(parents=True, exist_ok=True)
+    overlays_base = patch_root / "overlays"
+    overlays_stage = patch_root / ".overlays_staging"
+    if overlays_stage.exists():
+        shutil.rmtree(overlays_stage)
+    overlays_stage.mkdir(parents=True, exist_ok=True)
 
-        mod_names = [
-            line.strip()
-            for line in _run_git(repo_dir, ["diff", "--name-only", base_commit, "--"]).stdout.splitlines()
-            if line.strip()
-        ]
-        patched_files = {
-            rel: _sha256_file(repo_dir / rel)
-            for rel in sorted(mod_names)
-        }
+    staged_patches: dict[str, str] = {}
+    repos_manifest: dict[str, Any] = {}
+    try:
+        for name, spec in EXTERNAL_SPECS.items():
+            repo_dir = source_root / spec["rel_path"]
+            base_commit = _run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
+            diff_proc = _run_git(repo_dir, ["diff", "--binary", base_commit, "--"])
+            patch_text = diff_proc.stdout
+            patch_filename = f"{name}.patch"
+            staged_patches[patch_filename] = patch_text
 
-        prefixes: tuple[str, ...] = spec["overlay_allow_prefixes"]
-        overlay_files: dict[str, str] = {}
-        repo_overlay_dir = overlays_base / name
-        for rel in _discover_untracked_overlays(repo_dir, prefixes):
-            src_fp = repo_dir / rel
-            dst_fp = repo_overlay_dir / rel
-            dst_fp.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_fp, dst_fp)
-            overlay_files[rel] = _sha256_file(src_fp)
+            mod_names = [
+                line.strip()
+                for line in _run_git(repo_dir, ["diff", "--name-only", base_commit, "--"]).stdout.splitlines()
+                if line.strip()
+            ]
+            patched_files = {
+                rel: _sha256_file(repo_dir / rel)
+                for rel in sorted(mod_names)
+            }
 
-        repos_manifest[name] = {
-            "rel_path": spec["rel_path"],
-            "upstream_url": spec["upstream_url"],
-            "base_commit": base_commit,
-            "patch_file": patch_filename,
-            "patch_sha256": _sha256_file(patch_file),
-            "overlay_dir": f"overlays/{name}",
-            "patched_files": patched_files,
-            "overlay_files": overlay_files,
-        }
+            prefixes: tuple[str, ...] = spec["overlay_allow_prefixes"]
+            overlay_files: dict[str, str] = {}
+            repo_overlay_dir = overlays_stage / name
+            for rel in _discover_untracked_overlays(repo_dir, prefixes):
+                src_fp = repo_dir / rel
+                dst_fp = repo_overlay_dir / rel
+                dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_fp, dst_fp)
+                overlay_files[rel] = _sha256_file(src_fp)
+
+            repos_manifest[name] = {
+                "rel_path": spec["rel_path"],
+                "upstream_url": spec["upstream_url"],
+                "base_commit": base_commit,
+                "patch_file": patch_filename,
+                "patch_sha256": _sha256_bytes(patch_text.encode("utf-8")),
+                "overlay_dir": f"overlays/{name}",
+                "patched_files": patched_files,
+                "overlay_files": overlay_files,
+            }
+
+        for patch_filename, patch_text in staged_patches.items():
+            (patch_root / patch_filename).write_text(patch_text, encoding="utf-8")
+        if overlays_base.exists():
+            shutil.rmtree(overlays_base)
+        overlays_stage.rename(overlays_base)
+    except Exception:
+        if overlays_stage.exists():
+            shutil.rmtree(overlays_stage, ignore_errors=True)
+        raise
 
     manifest = {
         "schema_version": "autoresearch-external-v1",

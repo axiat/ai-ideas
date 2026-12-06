@@ -112,6 +112,7 @@ _EMPIRICAL_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("primary_metric_key", "TEXT NOT NULL DEFAULT 'proxy_score'"),
     ("primary_metric_value", "REAL"),
 )
+SCHEMA_USER_VERSION = 2
 
 
 def _utc_now() -> str:
@@ -166,6 +167,11 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
     for col_name, col_def in _EMPIRICAL_MIGRATION_COLUMNS:
         if col_name not in existing:
             conn.execute(f"ALTER TABLE empirical_runs ADD COLUMN {col_name} {col_def}")
+
+    user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if user_version >= SCHEMA_USER_VERSION:
+        return
+
     with conn:
         conn.execute(
             """
@@ -202,12 +208,26 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
               AND stage15_decision = 'PIVOT'
               AND (
                   failure_diagnosis LIKE '%execution failed (rc=-1)%'
-                  OR failure_diagnosis LIKE '%timed out%'
+                  OR failure_diagnosis LIKE '%execution failed on %(rc=-1)%'
                   OR failure_diagnosis LIKE '%proxy dataset not found%'
-                  OR failure_diagnosis LIKE '%LLM synthesis error%'
+                  OR failure_diagnosis LIKE '%SSH timed out%'
+                  OR failure_diagnosis LIKE '%Colab execution exceeded outer timeout%'
+                  OR failure_diagnosis LIKE '%Colab worker did not complete task%'
+                  OR (
+                      failure_diagnosis LIKE '%LLM synthesis error%'
+                      AND failure_diagnosis NOT LIKE '%; Iteration %'
+                  )
               )
+              AND lower(failure_diagnosis) NOT LIKE '%failed validation%'
+              AND lower(failure_diagnosis) NOT LIKE '%candidate_execution_timeout%'
+              AND lower(failure_diagnosis) NOT LIKE '%candidate execution timed out%'
+              AND lower(failure_diagnosis) NOT LIKE '%causal_leakage%'
+              AND lower(failure_diagnosis) NOT LIKE '%shape_violation%'
+              AND lower(failure_diagnosis) NOT LIKE '%param_budget_violation%'
+              AND lower(failure_diagnosis) NOT LIKE '%device_placement_violation%'
             """
         )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
 
 
 def open_db(db_path: pathlib.Path = DEFAULT_COMPACT_DB) -> sqlite3.Connection:

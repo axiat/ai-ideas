@@ -767,10 +767,12 @@ sys.exit(2)
 
 
 def test_colab_cli_h100_high_mem_retry_a100_fallback_transient_upload_and_staged_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    import logging
     import researchclaw.experiment.colab_cli_sandbox as ccs_mod
 
+    caplog.set_level(logging.WARNING, logger="researchclaw.experiment.colab_cli_sandbox")
     monkeypatch.setattr(ccs_mod, "_UPLOAD_RETRY_BACKOFF_SEC", (0.01, 0.02))
 
     vm_dir = tmp_path / "h100_vm" / "content"
@@ -960,10 +962,14 @@ sys.exit(2)
     assert "H100" in new_calls[0] and "--high-mem" in new_calls[0]
     assert "H100" in new_calls[1] and "--high-mem" not in new_calls[1]
     assert "A100" in new_calls[2]
-    # Verify newly leaked [?] orphan stopped, pre-existing [?] NOT stopped!
+    # Verify unowned [?] endpoints (both pre-existing and newly observed after timeout) are
+    # NEVER auto-stopped (preventing killing concurrent/manual user VMs), while an actionable
+    # manual cleanup warning IS logged for the newly observed endpoint!
     stop_calls = [c for c in calls if "stop" in c]
-    assert any("ep-leaked-timeout" in c for c in stop_calls)
+    assert not any("ep-leaked-timeout" in c for c in stop_calls)
     assert not any("ep-preexisting" in c for c in stop_calls)
+    assert "ep-leaked-timeout" in caplog.text
+    assert "colab stop -s ep-leaked-timeout" in caplog.text
     # Verify proxy_tar was uploaded ONLY once (first transient 502 retry + 1 succeeded upload = 2 CLI invocations, 0 on sb2!)
     proxy_uploads = [c for c in calls if "upload" in c and str(proxy_tar) in c]
     assert len(proxy_uploads) == 2
@@ -1555,3 +1561,429 @@ time.sleep(120)
     assert frozen_client._stdio_proc is None
     assert frozen_client._stdio_queue is None
     assert held_queue.empty()
+
+
+def test_colab_cli_timeout_reconcile_only_stops_owned_session_and_preserves_state_on_stop_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="researchclaw.experiment.colab_cli_sandbox")
+
+    # Part 1: Under default ephemeral state file, when `colab new` times out AFTER writing
+    # our named session to our store while a concurrent unrelated `[?]` VM ALSO appears,
+    # ONLY our provably owned named session is stopped; the `[?]` VM is untouched.
+    log_p1 = tmp_path / "p1_calls.jsonl"
+    owned_saved = tmp_path / "owned_saved.txt"
+    fake_p1 = tmp_path / "fake_p1.py"
+    fake_p1.write_text(
+        f"""
+import json, pathlib, sys
+LOG = pathlib.Path({str(log_p1)!r})
+OWNED = pathlib.Path({str(owned_saved)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.stdout.write("[?] ep-user-concurrent-h100 | Hardware: H100 | Shape: High-RAM | Variant: GPU\\n")
+    if OWNED.exists():
+        saved = OWNED.read_text(encoding="utf-8").strip()
+        if saved:
+            sys.stdout.write(f"[{{saved}}] ep-owned-saved | Hardware: H100 | Shape: High-RAM | Variant: GPU\\n")
+    sys.exit(0)
+if sub == "new":
+    OWNED.write_text(sess, encoding="utf-8")
+    sys.stderr.write("[colab] Allocation request for H100 timed out.\\n")
+    sys.exit(1)
+if sub == "stop":
+    if OWNED.exists() and OWNED.read_text(encoding="utf-8").strip() == sess:
+        OWNED.unlink()
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_p1 = tmp_path / "colab_p1"
+    bin_p1.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_p1}" "$@"\n', encoding="utf-8"
+    )
+    bin_p1.chmod(0o755)
+
+    sb1 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_p1),
+            gpu="H100",
+            gpu_fallbacks=(),
+            high_mem=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_p1",
+    )
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.91')\n", encoding="utf-8")
+    try:
+        r_fail = sb1.run_project(proj, entry_point="main.py", timeout_sec=15)
+        assert r_fail.returncode == -1
+    finally:
+        sb1.close()
+    calls_p1 = [json.loads(ln) for ln in log_p1.read_text(encoding="utf-8").splitlines()]
+    stop_targets_p1 = [c[c.index("-s") + 1] for c in calls_p1 if "stop" in c and "-s" in c]
+    assert len(stop_targets_p1) == 1 and stop_targets_p1[0].startswith("rc-")
+    assert "ep-user-concurrent-h100" not in stop_targets_p1
+
+    # Part 2: Failed `colab stop` in `close()` MUST log warning (not "Stopped Colab session"),
+    # preserve ephemeral state file, and retry on the next `close()` call!
+    vm_p2 = tmp_path / "vm_p2" / "content"
+    vm_p2.mkdir(parents=True)
+    stop_fail_flag = tmp_path / "fail_stop_once.flag"
+    stop_fail_flag.write_text("1", encoding="utf-8")
+    log_p2 = tmp_path / "p2_calls.jsonl"
+    fake_p2 = tmp_path / "fake_p2.py"
+    fake_p2.write_text(
+        f"""
+import json, pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_p2)!r})
+FAIL_STOP = pathlib.Path({str(stop_fail_flag)!r})
+LOG = pathlib.Path({str(log_p2)!r})
+args = sys.argv[1:]
+with LOG.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+cfg_arg = ""
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--config", "-c"):
+        cfg_arg = args[idx + 1]
+        idx += 2
+    elif args[idx] in ("--auth", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+sess = rest[rest.index("-s") + 1] if "-s" in rest else ""
+if sub == "sessions":
+    sys.stdout.write("[colab] No active sessions found on server.\\n")
+    sys.exit(0)
+if sub == "new":
+    if cfg_arg:
+        pathlib.Path(cfg_arg).write_text(json.dumps({{sess: {{"endpoint": "ep-p2"}}}}), encoding="utf-8")
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+if sub == "stop":
+    if sess == "already-gone":
+        sys.stderr.write("[colab] Session 'already-gone' not found.\\n")
+        sys.exit(1)
+    if FAIL_STOP.exists():
+        FAIL_STOP.unlink()
+        sys.stderr.write("[colab] 502 Bad Gateway while unassigning runtime\\n")
+        sys.exit(1)
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    bin_p2 = tmp_path / "colab_p2"
+    bin_p2.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_p2}" "$@"\n', encoding="utf-8"
+    )
+    bin_p2.chmod(0o755)
+
+    cfg_p2 = ColabCliConfig(
+        colab_binary=str(bin_p2),
+        gpu="L4",
+        gpu_fallbacks=(),
+        high_mem=False,
+        keep_alive=False,
+        auto_proxy=False,
+    )
+    sb2 = ColabCliSandbox(cfg_p2, tmp_path / "w_p2")
+    res2 = sb2.run_project(proj, entry_point="main.py", timeout_sec=20)
+    assert res2.returncode == 0
+    ephem_sf = sb2._state_file
+    assert ephem_sf is not None and ephem_sf.is_file()
+    caplog.clear()
+
+    # First close fails with 502 -> state file preserved, warning emitted, NOT logged as Stopped
+    sb2.close()
+    assert ephem_sf.is_file()
+    assert len(sb2._pending_stop_sessions) == 1
+    assert "Failed to stop Colab session" in caplog.text
+    assert "Stopped Colab session" not in caplog.text
+
+    # Second close retries -> succeeds and removes ephemeral state file
+    caplog.clear()
+    sb2.close()
+    assert not ephem_sf.exists()
+    assert sb2._pending_stop_sessions == []
+    assert "Stopped Colab session" in caplog.text
+
+    # Verify stop_named_session returns True for already-absent session and False on 502 failure
+    assert ColabCliSandbox.stop_named_session(cfg_p2, "already-gone") is True
+    stop_fail_flag.write_text("1", encoding="utf-8")
+    assert ColabCliSandbox.stop_named_session(cfg_p2, "still-live") is False
+
+
+def test_colab_cli_meta_none_transport_errors_and_candidate_timeout_distinction(
+    tmp_path: Path,
+) -> None:
+    vm_dir = tmp_path / "vm_m3" / "content"
+    vm_dir.mkdir(parents=True)
+    mode_fp = tmp_path / "exec_mode.txt"
+    fake_py = tmp_path / "fake_m3.py"
+    fake_py.write_text(
+        f"""
+import pathlib, shutil, subprocess, sys
+VM = pathlib.Path({str(vm_dir)!r})
+MODE = pathlib.Path({str(mode_fp)!r})
+args = sys.argv[1:]
+idx = 0
+while idx < len(args):
+    if args[idx] in ("--auth", "--config", "-c", "--client-oauth-config"):
+        idx += 2
+    elif args[idx] in ("--public-api", "--no-public-api"):
+        idx += 1
+    else:
+        break
+sub = args[idx] if idx < len(args) else ""
+rest = args[idx + 1:]
+if sub in ("sessions", "new", "stop", "restart-kernel"):
+    sys.exit(0)
+if sub == "upload":
+    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
+    dst = VM / pos[1].lstrip("/").removeprefix("content/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(pos[0], dst)
+    sys.exit(0)
+if sub == "exec":
+    m = MODE.read_text(encoding="utf-8").strip()
+    if m == "lost_stdout":
+        # colab_cli writes 404/401 session-lost notice to stdout and exits 1 with empty stderr
+        sys.stdout.write("[colab] A new version of Colab CLI is available: 9.9.9\\n")
+        sys.stdout.write("[colab] Session 'rc-dead' appears to be lost (404/401). Cleaning up.\\n")
+        sys.exit(1)
+    if m == "conn_lost":
+        sys.stderr.write("Traceback:\\nRuntimeError: Connection was lost.\\n")
+        sys.exit(1)
+    if m == "kernel_dead":
+        sys.stderr.write("RuntimeError: Kernel dead before the code finished.\\n")
+        sys.exit(1)
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    rf = VM.parent / "_run.py"
+    rf.write_text(code, encoding="utf-8")
+    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
+    sys.stdout.write(cp.stdout)
+    sys.stderr.write(cp.stderr)
+    sys.exit(cp.returncode)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    colab_bin = tmp_path / "colab_m3"
+    colab_bin.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8"
+    )
+    colab_bin.chmod(0o755)
+
+    cfg = ColabCliConfig(
+        colab_binary=str(colab_bin),
+        gpu="L4",
+        gpu_fallbacks=(),
+        high_mem=False,
+        auto_proxy=False,
+    )
+    proj = tmp_path / "proj_m3"
+    proj.mkdir()
+    (proj / "main.py").write_text("import time; time.sleep(5)\n", encoding="utf-8")
+
+    sb = ColabCliSandbox(cfg, tmp_path / "w_m3")
+    try:
+        mode_fp.write_text("lost_stdout", encoding="utf-8")
+        r_lost = sb.run_project(proj, entry_point="main.py", timeout_sec=10)
+        assert r_lost.returncode == -1
+        assert "appears to be lost" in r_lost.stderr
+        assert "missing runner metadata" in r_lost.stderr
+
+        mode_fp.write_text("conn_lost", encoding="utf-8")
+        r_conn = sb.run_project(proj, entry_point="main.py", timeout_sec=10)
+        assert r_conn.returncode == -1
+        assert "Connection was lost." in r_conn.stderr
+        assert "Colab transport/runner error" in r_conn.stderr
+
+        mode_fp.write_text("kernel_dead", encoding="utf-8")
+        r_kd = sb.run_project(proj, entry_point="main.py", timeout_sec=10)
+        assert r_kd.returncode == -1
+        assert "Kernel dead before the code finished." in r_kd.stderr
+
+        # Runner-internal candidate timeout emits CANDIDATE_EXECUTION_TIMEOUT (distinguishable from infra)
+        mode_fp.write_text("normal", encoding="utf-8")
+        r_to = sb.run_project(proj, entry_point="main.py", timeout_sec=1)
+        assert r_to.returncode == -1
+        assert r_to.timed_out is True
+        assert "CANDIDATE_EXECUTION_TIMEOUT" in r_to.stderr
+    finally:
+        sb.close()
+
+
+def test_acp_stdio_hardening_no_skip_permissions_and_same_id_server_request_collision(
+    tmp_path: Path,
+) -> None:
+    argv_log = tmp_path / "agy_argv.json"
+    perm_reply_log = tmp_path / "perm_reply.json"
+    server_py = tmp_path / "collide_id_agy.py"
+    server_py.write_text(
+        f"""
+import json, pathlib, sys
+pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}) + "\\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s-col", "models": {{"currentModelId": "gemini-4-neon-high"}}}}}}) + "\\n")
+    elif method == "session/prompt":
+        # Send server-to-client permission request with the EXACT SAME id (`mid`) as the client prompt!
+        srv_req = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": "s-col",
+                "options": [
+                    {{"optionId": "allow", "kind": "allow_once"}},
+                    {{"optionId": "deny", "kind": "deny"}},
+                ],
+            }},
+        }}
+        sys.stdout.write(json.dumps(srv_req) + "\\n")
+        sys.stdout.flush()
+        rep = json.loads(sys.stdin.readline())
+        pathlib.Path({str(perm_reply_log)!r}).write_text(json.dumps(rep), encoding="utf-8")
+        upd = {{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s-col", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "COLLISION_SAFE_OK"}}}}}}}}
+        sys.stdout.write(json.dumps(upd) + "\\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}) + "\\n")
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "agy"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{server_py}" "$@"\n', encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+
+    client = ACPClient(
+        ACPConfig(
+            agent=str(wrapper),
+            cwd=str(tmp_path),
+            transport="stdio",
+            model="gemini-4-neon-high",
+            timeout_sec=15,
+        )
+    )
+    try:
+        resp = client.chat([{"role": "user", "content": "Test ID collision"}])
+        assert resp.content == "COLLISION_SAFE_OK"
+    finally:
+        client.close()
+
+    spawned_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--dangerously-skip-permissions" not in spawned_argv
+    assert "--sandbox" in spawned_argv
+    assert "--include-default-customizations=false" in spawned_argv
+    perm_rep = json.loads(perm_reply_log.read_text(encoding="utf-8"))
+    assert perm_rep["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+
+
+def test_colab_drive_ready_ordering_timeout_alignment_and_stale_done_cleanup(
+    tmp_path: Path,
+) -> None:
+    from researchclaw.experiment.colab_sandbox import COLAB_WORKER_TEMPLATE
+
+    # Worker template verifies spec + entry point + setup.sh before claiming and writes _DONE_READY after rename
+    assert "if not (task_dir / ep_peek).is_file():" in COLAB_WORKER_TEMPLATE
+    assert "CANDIDATE_EXECUTION_TIMEOUT" in COLAB_WORKER_TEMPLATE
+    assert (
+        COLAB_WORKER_TEMPLATE.index("run_dir.rename(done_dir)")
+        < COLAB_WORKER_TEMPLATE.index('(done_dir / "_DONE_READY").write_text')
+    )
+
+    drive_root = tmp_path / "DriveAlign"
+    drive_root.mkdir()
+    sb_setup = ColabDriveSandbox(
+        ColabDriveConfig(
+            drive_root=str(drive_root),
+            poll_interval_sec=1,
+            timeout_sec=120,
+            setup_script="echo setup",
+        ),
+        tmp_path / "w_setup",
+    )
+    staging = tmp_path / "st_setup"
+    staging.mkdir()
+    sb_setup._write_task_spec(
+        staging, entry_point="main.py", timeout_sec=120, args=None, env_overrides=None
+    )
+    spec = json.loads((staging / "_rc_task_spec.json").read_text(encoding="utf-8"))
+    assert spec["has_setup_script"] is True
+    assert spec["setup_timeout_sec"] == 900
+    assert sb_setup._effective_setup_timeout_sec() == 900
+
+    # Verify stale done/<task_id> is removed cleanly before submission and on timeout
+    sb_no_setup = ColabDriveSandbox(
+        ColabDriveConfig(
+            drive_root=str(drive_root),
+            poll_interval_sec=0.05,  # type: ignore[arg-type]
+            timeout_sec=0,
+            setup_script="",
+        ),
+        tmp_path / "w_nosetup",
+    )
+    assert sb_no_setup._effective_setup_timeout_sec() == 0
+    stale_done = sb_no_setup.done_dir / "rc-stale-id"
+    stale_done.mkdir(parents=True)
+    (stale_done / "result.json").write_text("stale", encoding="utf-8")
+    st2 = tmp_path / "st_nosetup"
+    st2.mkdir()
+    (st2 / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    sb_no_setup._write_task_spec(
+        st2, entry_point="main.py", timeout_sec=0, args=None, env_overrides=None
+    )
+    to_res = sb_no_setup._submit_and_wait(st2, "rc-stale-id", timeout_sec=0)
+    assert to_res.returncode == -1
+    assert to_res.timed_out is True
+    assert not stale_done.exists()
+    assert not (sb_no_setup.pending_dir / "rc-stale-id").exists()
+    assert not (drive_root / "_staging" / "rc-stale-id").exists()

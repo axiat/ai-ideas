@@ -3,9 +3,10 @@
 Runs in driven tool-loop mode (`runs_own_loop = False`):
 - Co-Scientist's in-process `ToolRegistry` dispatches literature/prior-idea tools
   and records `seen_urls` directly for citation verification.
-- Each LLM turn invokes `agy --dangerously-skip-permissions --disable-slash-commands
+- Each LLM turn invokes `agy --sandbox --disable-slash-commands --settings <deny-file>
   --output-format json --model <model> [--effort <effort>]` in an isolated temporary
-  directory with metered API keys stripped from the environment.
+  directory with metered API keys stripped from the environment and built-in shell,
+  file-write, and web/browser tools denied via session `--settings`.
 - Structured tool calls and final `record_*` schemas are enforced natively via
   `--json-schema <file>` with Gemini function-declaration schema normalization.
 """
@@ -42,6 +43,22 @@ _NO_EFFORT_MODEL_RE = re.compile(
     re.I,
 )
 _PROMPT_FILE_THRESHOLD_BYTES = 520_000 if sys.platform == "darwin" else 95_000
+_AGY_DENY_RULES_BASE: tuple[str, ...] = (
+    "command(*)",
+    "write(*)",
+    "edit(*)",
+    "run_command(*)",
+    "write_file(*)",
+    "edit_file(*)",
+    "search_web(*)",
+    "read_url_content(*)",
+    "browser(*)",
+)
+_AGY_DENY_RULES_NO_READ: tuple[str, ...] = (
+    *_AGY_DENY_RULES_BASE,
+    "read(*)",
+    "read_file(*)",
+)
 
 
 def is_too_old(version_text: str | None) -> bool:
@@ -60,10 +77,59 @@ class AgyCliProvider(AgentCliProvider):
         self, spec: AgentCallSpec, ctx: CallContext, capture_dir: Path
     ) -> CliInvocation:
         timeout_sec = max(60, int(getattr(self._resolve_backend_cfg(self._cfg), "timeout_seconds", 600)))
+        forced_tool = _forced_single_tool(spec)
+        mode_meta: dict[str, Any] = {"mode": "text"}
+        schema_path: Path | None = None
+
+        if forced_tool is not None:
+            tool_def = next(t for t in spec.tools if t["name"] == forced_tool)
+            schema = sanitize_gemini_schema(tool_def.get("input_schema", {"type": "object"}))
+            schema_path = capture_dir / "response-schema.json"
+            schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            mode_meta = {"mode": "forced_tool", "tool_name": forced_tool}
+        elif spec.tools:
+            schema = _build_multi_tool_schema(spec.tools)
+            schema_path = capture_dir / "response-schema.json"
+            schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            mode_meta = {
+                "mode": "multi_tool",
+                "tool_names": [str(t["name"]) for t in spec.tools],
+            }
+
+        (capture_dir / "_agy_mode.json").write_text(
+            json.dumps(mode_meta), encoding="utf-8"
+        )
+
+        prompt = _render_agy_prompt(spec, mode_meta)
+        use_prompt_file = len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES
+        if use_prompt_file:
+            req_file = capture_dir / "request_prompt.md"
+            req_file.write_text(prompt, encoding="utf-8")
+            cli_prompt = (
+                f"Read {req_file.name} in the workspace and follow every instruction "
+                "in it. Do not modify files or run shell commands."
+            )
+        else:
+            cli_prompt = prompt
+
+        settings_path = capture_dir / "_agy_settings.json"
+        settings_payload = {
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "allow": [],
+                "deny": list(
+                    _AGY_DENY_RULES_BASE if use_prompt_file else _AGY_DENY_RULES_NO_READ
+                ),
+            },
+        }
+        settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
+
         argv = [
             self._binary,
-            "--dangerously-skip-permissions",
+            "--sandbox",
             "--disable-slash-commands",
+            "--settings",
+            str(settings_path),
             "--output-format",
             "json",
             "--print-timeout",
@@ -76,41 +142,8 @@ class AgyCliProvider(AgentCliProvider):
         if spec.route.thinking_tokens > 0 and not _NO_EFFORT_MODEL_RE.search(spec.route.model):
             effort = effort_for_thinking_tokens(spec.route.thinking_tokens, top="max")
             argv += ["--effort", effort]
-
-        forced_tool = _forced_single_tool(spec)
-        mode_meta: dict[str, Any] = {"mode": "text"}
-
-        if forced_tool is not None:
-            tool_def = next(t for t in spec.tools if t["name"] == forced_tool)
-            schema = sanitize_gemini_schema(tool_def.get("input_schema", {"type": "object"}))
-            schema_path = capture_dir / "response-schema.json"
-            schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        if schema_path is not None:
             argv += ["--json-schema", str(schema_path)]
-            mode_meta = {"mode": "forced_tool", "tool_name": forced_tool}
-        elif spec.tools:
-            schema = _build_multi_tool_schema(spec.tools)
-            schema_path = capture_dir / "response-schema.json"
-            schema_path.write_text(json.dumps(schema), encoding="utf-8")
-            argv += ["--json-schema", str(schema_path)]
-            mode_meta = {
-                "mode": "multi_tool",
-                "tool_names": [str(t["name"]) for t in spec.tools],
-            }
-
-        (capture_dir / "_agy_mode.json").write_text(
-            json.dumps(mode_meta), encoding="utf-8"
-        )
-
-        prompt = _render_agy_prompt(spec, mode_meta)
-        if len(prompt.encode("utf-8")) > _PROMPT_FILE_THRESHOLD_BYTES:
-            req_file = capture_dir / "request_prompt.md"
-            req_file.write_text(prompt, encoding="utf-8")
-            cli_prompt = (
-                f"Read {req_file.name} in the workspace and follow every instruction "
-                "in it. Do not modify files or run shell commands."
-            )
-        else:
-            cli_prompt = prompt
 
         argv += ["-p", cli_prompt]
         return CliInvocation(argv=argv, stdin="", cwd=str(capture_dir))

@@ -2022,6 +2022,508 @@ def get_harness(): return MiniLm()
                     rep_local_usc_ok["local_proxy_dataset_tar"], str(usc_tar.resolve())
                 )
 
+    def test_failure_classification_error_retry_cap_migration_version_synthetic_isolation_and_guards(
+        self,
+    ) -> None:
+        import io
+        from unittest import mock
+
+        from autoresearch.bootstrap_external import export_external_patches
+        from autoresearch.loop_controller import (
+            _classify_sandbox_failure,
+            evaluate_brief_with_autoresearchclaw,
+            main as loop_main,
+            run_ideate,
+        )
+        from autoresearch.memory_index import SCHEMA_USER_VERSION
+
+        # 1. Failure classification: Colab transport/kernel death -> 'infra'; candidate timeout -> 'candidate'
+        class _StubRes:
+            def __init__(
+                self, rc: int, stderr: str, stdout: str = "", timed_out: bool = False
+            ) -> None:
+                self.returncode = rc
+                self.stdout = stdout
+                self.stderr = stderr
+                self.timed_out = timed_out
+
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(-1, "Colab transport/runner error (colab exec rc=1, missing runner metadata): RuntimeError: Connection was lost.")
+            ),
+            "infra",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(1, "RuntimeError: Kernel dead before the code finished.")
+            ),
+            "infra",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(1, "", stdout="[colab] Session 'rc-1' appears to be lost (404/401). Cleaning up.")
+            ),
+            "infra",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(
+                    -1,
+                    "CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after 300s",
+                    timed_out=True,
+                )
+            ),
+            "candidate",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(-1, "Colab execution exceeded outer timeout (390s)", timed_out=True)
+            ),
+            "infra",
+        )
+        self.assertEqual(
+            _classify_sandbox_failure(
+                _StubRes(-1, "setup.sh timed out after 900s", timed_out=True)
+            ),
+            "infra",
+        )
+
+        # 2. `--max-iterations >= 1` validation (CLI and programmatic)
+        with self.assertRaises(ValueError):
+            evaluate_brief_with_autoresearchclaw({"title": "t"}, max_iterations=0)
+        with self.assertRaises(ValueError):
+            run_cycle(max_iterations=0)
+        for bad_cmd in (
+            ["evaluate", "--max-iterations", "0"],
+            ["cycle", "--max-iterations", "-2"],
+        ):
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    loop_main(bad_cmd)
+                self.assertEqual(cm.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 3. PRAGMA user_version gates legacy backfill so multi-iteration PIVOT rows are NEVER rewritten to ERROR
+            db = root / "mig_guard.sqlite3"
+            c0 = open_db(db)
+            ver = int(c0.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(ver, SCHEMA_USER_VERSION)
+            c0.close()
+
+            record_empirical_outcome(
+                run_id="r-multi-pivot",
+                item_id="cosci:h_multi_piv",
+                domain="robomme",
+                backend="colab_cli",
+                primary_metric_key="proxy_score",
+                primary_metric_value=None,
+                hypothesis_title="Multi-Iter Genuine Pivot",
+                source_framework="co-scientist",
+                target_repo="colab_cli:robomme",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="Iteration 1 LLM synthesis error: blip; Iteration 2 failed validation: SyntaxError",
+                db_path=db,
+            )
+            record_empirical_outcome(
+                run_id="r-cand-timeout-pivot",
+                item_id="cosci:h_slow_piv",
+                domain="robomme",
+                backend="colab_cli",
+                primary_metric_key="proxy_score",
+                primary_metric_value=None,
+                hypothesis_title="Slow Candidate Timeout Pivot",
+                source_framework="co-scientist",
+                target_repo="colab_cli:robomme",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="Iteration 1 execution failed on colab_cli (rc=-1): CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after 300s",
+                db_path=db,
+            )
+            # Re-opening DB MUST keep both genuine PIVOT rows as PIVOT!
+            c1 = open_db(db)
+            decs = {
+                str(r["run_id"]): str(r["stage15_decision"])
+                for r in c1.execute("SELECT run_id, stage15_decision FROM empirical_runs")
+            }
+            c1.close()
+            self.assertEqual(decs["r-multi-pivot"], "PIVOT")
+            self.assertEqual(decs["r-cand-timeout-pivot"], "PIVOT")
+
+            # Also verify on a user_version=0 legacy DB: pure infra PIVOT migrates to ERROR while multi-iter candidate PIVOT stays PIVOT
+            legacy_db = root / "legacy_v0.sqlite3"
+            lc = sqlite3.connect(str(legacy_db))
+            lc.executescript(
+                """
+                CREATE TABLE empirical_runs (
+                    run_id TEXT PRIMARY KEY,
+                    item_id TEXT,
+                    hypothesis_title TEXT NOT NULL,
+                    source_framework TEXT NOT NULL,
+                    target_repo TEXT NOT NULL,
+                    eval_mode TEXT NOT NULL,
+                    proxy_score REAL,
+                    memory_gain_pct REAL,
+                    val_action_mse REAL,
+                    infer_ms REAL,
+                    peak_vram_mb REAL,
+                    stage15_decision TEXT NOT NULL DEFAULT '',
+                    failure_diagnosis TEXT NOT NULL DEFAULT '',
+                    artifact_dir TEXT NOT NULL DEFAULT '',
+                    metrics_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO empirical_runs VALUES
+                    ('leg-infra', 'cosci:h_leg_inf', 'Leg Infra', 'co-scientist', 'ssh3:/r', 'feature-proxy',
+                     NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1: RoboMME proxy dataset not found', '', '{}', '2026-12-04T00:00:00Z'),
+                    ('leg-mixed', 'cosci:h_leg_mix', 'Leg Mixed', 'co-scientist', 'ssh3:/r', 'feature-proxy',
+                     NULL, NULL, NULL, NULL, NULL, 'PIVOT', 'Iteration 1 LLM synthesis error: blip; Iteration 2 failed validation: SyntaxError', '', '{}', '2026-12-04T00:00:01Z');
+                """
+            )
+            lc.close()
+            lm = open_db(legacy_db)
+            leg_decs = {
+                str(r["run_id"]): str(r["stage15_decision"])
+                for r in lm.execute("SELECT run_id, stage15_decision FROM empirical_runs")
+            }
+            self.assertEqual(int(lm.execute("PRAGMA user_version").fetchone()[0]), SCHEMA_USER_VERSION)
+            lm.close()
+            self.assertEqual(leg_decs["leg-infra"], "ERROR")
+            self.assertEqual(leg_decs["leg-mixed"], "PIVOT")
+
+            # 4. Bounded ERROR retry cap prevents perpetually erroring top-Elo hypothesis from starving cycles
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cosci_db = root / "cosci_cap.db"
+            cc = sqlite3.connect(str(cosci_db))
+            cc.executescript(schema_sql)
+            with cc:
+                cc.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_cap', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'RoboMME VLA memory', '{}', '{}', 1000, 1.0)"
+                )
+                cc.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES ('h_flaky', 's_cap', '2026-12-05T00:00:10Z', 'generation', 'literature', '[]', 'Flaky Top VLA', 'Summary', 'Body', '', 1400.0, 4, 'in_tournament'), "
+                    "('h_next', 's_cap', '2026-12-05T00:00:20Z', 'generation', 'literature', '[]', 'Next VLA', 'Summary', 'Body', '', 1300.0, 3, 'in_tournament')"
+                )
+            cc.close()
+            cap_db = root / "cap_mem.sqlite3"
+            for i in range(1, 3):
+                record_empirical_outcome(
+                    run_id=f"r-flaky-err-{i}",
+                    item_id="cosci:h_flaky",
+                    domain="robomme",
+                    backend="ssh3",
+                    hypothesis_title="Flaky Top VLA",
+                    source_framework="co-scientist",
+                    target_repo="ssh3:/r",
+                    eval_mode="feature-proxy",
+                    stage15_decision="ERROR",
+                    failure_diagnosis="SSH timed out",
+                    db_path=cap_db,
+                )
+            # 2 ERRORs (< default cap 3) -> still retryable
+            before_cap = export_from_coscientist(
+                cosci_db, limit=5, only_untested=True, compact_db=cap_db, harness="robomme"
+            )
+            self.assertEqual([b["item_id"] for b in before_cap], ["cosci:h_flaky", "cosci:h_next"])
+            # 3rd ERROR hits default cap 3 -> excluded so h_next runs!
+            record_empirical_outcome(
+                run_id="r-flaky-err-3",
+                item_id="cosci:h_flaky",
+                domain="robomme",
+                backend="ssh3",
+                hypothesis_title="Flaky Top VLA",
+                source_framework="co-scientist",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="ERROR",
+                failure_diagnosis="SSH timed out",
+                db_path=cap_db,
+            )
+            after_cap = export_from_coscientist(
+                cosci_db, limit=5, only_untested=True, compact_db=cap_db, harness="robomme"
+            )
+            self.assertEqual([b["item_id"] for b in after_cap], ["cosci:h_next"])
+
+            # Same ERROR retry cap applies to AwR candidates
+            ledger_awr = root / "awr_cap.tsv"
+            ledger_awr.write_text(
+                "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory\n"
+                "2026-12-01\thunt\tVLA - Architecture\tFlaky AwR VLA idea\taccept-w-rev\tR\tlow\tcat\n",
+                encoding="utf-8",
+            )
+            awr_dir = root / "awr_cap_dir"
+            awr_dir.mkdir()
+            (awr_dir / "r000002.md").write_text(
+                "Status: ready\nOriginal Idea: Flaky AwR VLA idea\n\n## Revised Idea\nBody\n",
+                encoding="utf-8",
+            )
+            build_compact_index(db_path=cap_db, ledger_path=ledger_awr, awr_dir=awr_dir)
+            for i in range(1, 4):
+                record_empirical_outcome(
+                    run_id=f"r-awr-err-{i}",
+                    item_id="ledger:r000002",
+                    domain="robomme",
+                    backend="ssh3",
+                    hypothesis_title="Flaky AwR VLA idea",
+                    source_framework="ai-ideas-awr",
+                    target_repo="ssh3:/r",
+                    eval_mode="feature-proxy",
+                    stage15_decision="ERROR",
+                    failure_diagnosis="SSH timed out",
+                    db_path=cap_db,
+                )
+            self.assertEqual(
+                list_untested_awr_candidates(db_path=cap_db, limit=5, harness="robomme"), []
+            )
+
+            # 5. `--allow-synthetic-dataset` MUST skip production compact_memory and Co-Scientist writebacks
+            pdir = root / "synth_dom"
+            pdir.mkdir()
+            (pdir / "cand.py").write_text("VAL = 1.0\n", encoding="utf-8")
+            (pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{root.as_posix()}"\n', encoding="utf-8"
+            )
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: synth\n  mode: full-auto\n"
+                "research:\n  topic: synth\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: sandbox\n",
+                encoding="utf-8",
+            )
+            (pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class SynthDom(HarnessPlugin):\n"
+                "    name = 'synth_dom'\n"
+                "    default_theme = 'Systems'\n"
+                "    default_goal = 'Synth test'\n"
+                "    default_query = 'synth'\n"
+                "    awr_theme_keywords = ('Systems',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'score'\n"
+                "    metric_direction = 'maximize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='local'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='local'): return 'synth_dom'\n"
+                "    def target_repo_label(self, backend='local'): return 'synth_dom'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return 'synth'\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw):\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        (d / 'main.py').write_text(\"print('score: 0.99')\\n\", encoding='utf-8')\n"
+                "        return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a > b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['score'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['score'])\n"
+                "def get_harness(): return SynthDom()\n",
+                encoding="utf-8",
+            )
+            synth_plugin = load_harness(str(pdir))
+            fake_bin = root / "fake_synth_bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+                "    elif meth == 'session/new':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1', 'models': {'currentModelId': 'gemini-4-neon-high'}}}) + '\\n')\n"
+                "    elif meth == 'session/prompt':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '```python\\nVAL = 2.0\\n```'}}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+                "    elif meth == 'session/close':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+
+            synth_mem = root / "synth_prod_mem.sqlite3"
+            open_db(synth_mem).close()
+            synth_out = root / "synth_out"
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ):
+                res_synth = evaluate_brief_with_autoresearchclaw(
+                    {"item_id": "cosci:h_next", "title": "Next VLA", "statement": "S", "mechanism": "M"},
+                    harness=synth_plugin,
+                    backend="local",
+                    max_iterations=1,
+                    allow_synthetic_dataset=True,
+                    db_path=synth_mem,
+                    cosci_db=cosci_db,
+                    output_dir=synth_out,
+                )
+            self.assertEqual(res_synth["decision"], "PROCEED")
+            self.assertTrue(res_synth["synthetic_dataset_allowed"])
+            self.assertTrue(res_synth["memory_writeback"]["skipped"])
+            self.assertTrue(res_synth["coscientist_writeback"]["skipped"])
+            self.assertTrue((synth_out / "closed_loop_summary.json").is_file())
+            sm = open_db(synth_mem)
+            self.assertEqual(sm.execute("SELECT COUNT(*) FROM empirical_runs").fetchone()[0], 0)
+            self.assertEqual(sm.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0], 0)
+            sm.close()
+            cc_chk = sqlite3.connect(str(cosci_db))
+            self.assertEqual(
+                cc_chk.execute("SELECT state FROM hypotheses WHERE id = 'h_next'").fetchone()[0],
+                "in_tournament",
+            )
+            self.assertEqual(
+                cc_chk.execute("SELECT COUNT(*) FROM system_feedback").fetchone()[0], 0
+            )
+            cc_chk.close()
+
+            # 6. Round-shared Colab `stop_named_session` failure preserves round state file and prints warning
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: synth\n  mode: full-auto\n"
+                "research:\n  topic: synth\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    colab_binary: colab\n    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            vm_c = root / "round_fail_vm" / "content"
+            vm_c.mkdir(parents=True)
+            fake_colab_failstop = fake_bin / "colab"
+            fake_colab_failstop.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, shutil, subprocess, sys\n"
+                f"VM = pathlib.Path({str(vm_c)!r})\n"
+                "args = sys.argv[1:]\n"
+                "cfg_arg = ''\n"
+                "idx = 0\n"
+                "while idx < len(args):\n"
+                "    if args[idx] in ('--config', '-c'): cfg_arg = args[idx + 1]; idx += 2\n"
+                "    elif args[idx] in ('--auth', '--client-oauth-config'): idx += 2\n"
+                "    elif args[idx] in ('--public-api', '--no-public-api'): idx += 1\n"
+                "    else: break\n"
+                "sub = args[idx] if idx < len(args) else ''\n"
+                "rest = args[idx + 1:]\n"
+                "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+                "if sub == 'sessions': sys.exit(0)\n"
+                "if sub == 'new':\n"
+                "    if cfg_arg: pathlib.Path(cfg_arg).write_text(json.dumps({sess: 'alive'}), encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "if sub == 'upload':\n"
+                "    pos = [rest[i] for i in range(len(rest)) if rest[i] not in ('-s', '--session') and (i == 0 or rest[i - 1] not in ('-s', '--session'))]\n"
+                "    dst = VM / pos[1].lstrip('/').removeprefix('content/')\n"
+                "    dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(pos[0], dst); sys.exit(0)\n"
+                "if sub == 'exec':\n"
+                "    f_idx = rest.index('-f') + 1\n"
+                "    code = pathlib.Path(rest[f_idx]).read_text(encoding='utf-8').replace('/content', str(VM))\n"
+                "    rf = VM.parent / '_r.py'; rf.write_text(code, encoding='utf-8')\n"
+                "    cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)\n"
+                "    sys.stdout.write(cp.stdout); sys.stderr.write(cp.stderr); sys.exit(cp.returncode)\n"
+                "if sub == 'stop':\n"
+                "    sys.stderr.write('[colab] 503 Service Unavailable during unassign\\n')\n"
+                "    sys.exit(1)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_colab_failstop.chmod(0o755)
+            cc_fs = sqlite3.connect(str(cosci_db))
+            with cc_fs:
+                cc_fs.execute(
+                    "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                    "VALUES ('s_syn', '2026-12-05T00:00:00Z', '2026-12-05T00:01:00Z', 'done', 'Synth test', '{}', '{}', 1000, 1.0)"
+                )
+                for idx in (1, 2):
+                    cc_fs.execute(
+                        "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                        "VALUES (?, 's_syn', '2026-12-05T00:00:30Z', 'generation', 'literature', '[]', ?, 'Summary', 'Body', '', ?, 2, 'in_tournament')",
+                        (f"h_fs_{idx}", f"FailStop {idx}", 1350.0 - idx),
+                    )
+            cc_fs.close()
+            cyc_fs_dir = root / "cyc_failstop"
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+                ),
+                mock.patch("sys.stderr", new=err_buf),
+            ):
+                run_cycle(
+                    harness=synth_plugin,
+                    backend="colab_cli",
+                    rounds=1,
+                    evals_per_round=2,
+                    max_iterations=1,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=synth_mem,
+                    cosci_db=cosci_db,
+                    cycle_output_dir=cyc_fs_dir,
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=evaluate_brief_with_autoresearchclaw,
+                )
+            preserved_sf = cyc_fs_dir / "_round_1_colab_sessions.json"
+            self.assertTrue(preserved_sf.is_file(), "Round state file must be preserved when colab stop fails")
+            self.assertIn("failed to stop round-shared Colab session", err_buf.getvalue())
+
+            # 7. `run_ideate` terminates spawned process group on KeyboardInterrupt
+            killed_pgs: list[tuple[int, int]] = []
+
+            class _FakeProc:
+                pid = 424242
+
+                def wait(self, timeout: float | None = None) -> int:
+                    if not killed_pgs:
+                        raise KeyboardInterrupt()
+                    return -15
+
+                def poll(self) -> int | None:
+                    return None if not killed_pgs else -15
+
+            with (
+                mock.patch("subprocess.Popen", return_value=_FakeProc()),
+                mock.patch(
+                    "os.killpg",
+                    side_effect=lambda pgid, sig: killed_pgs.append((pgid, int(sig))),
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_ideate(
+                        "Test Ctrl-C cleanup",
+                        harness=synth_plugin,
+                        cosci_db=cosci_db,
+                        compact_db=synth_mem,
+                    )
+            self.assertTrue(any(pgid == 424242 for pgid, _ in killed_pgs), killed_pgs)
+
+            # 8. `export_external_patches` checks all repos exist BEFORE deleting tracked overlays
+            fake_patch_root = root / "tracked_patches"
+            existing_ov = fake_patch_root / "overlays" / "co-scientist" / "keep_me.py"
+            existing_ov.parent.mkdir(parents=True)
+            existing_ov.write_text("# must survive missing source repo\n", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                export_external_patches(
+                    source_root=root / "empty_source_root",
+                    patch_root=fake_patch_root,
+                )
+            self.assertTrue(existing_ov.is_file())
+            self.assertFalse((fake_patch_root / ".overlays_staging").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
