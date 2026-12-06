@@ -2508,6 +2508,9 @@ def test_colab_drive_manifest_sync_guard_fuse_oserror_and_project_setup_sh_detec
         return orig_iterdir(self_p)
 
     def _step_sleep(_sec: float) -> None:
+        if _sec < 5:
+            orig_sleep(_sec)
+            return
         poll_state["ticks"] += 1
         if poll_state["ticks"] == 1:
             # After tick 1 (FUSE error recovered), task is still in pending
@@ -2963,6 +2966,7 @@ def test_colab_drive_split_brain_rename_spec_hardening_junk_filter_and_post_clai
     (st / "~$draft.py").write_text("office", encoding="utf-8")
     (st / "scratch.tmp").write_text("tmp", encoding="utf-8")
     (st / "Thumbs.db").write_bytes(b"thumbs")
+    (st / "Icon\r").write_bytes(b"icon")
     (st / "pkg" / "util.py").write_text("X = 1\n", encoding="utf-8")
     sb._write_task_spec(st, entry_point="main.py", timeout_sec=60, args=None, env_overrides=None)
     spec_junk = json.loads((st / "_rc_task_spec.json").read_text(encoding="utf-8"))
@@ -3189,6 +3193,125 @@ def test_colab_drive_split_brain_rename_spec_hardening_junk_filter_and_post_clai
     assert "proxy_score: 0.991" in fb_res["stdout"]
     assert not (dr / "running" / "rc-06-rename-fallback").exists()
 
+    # 3. Additional Drive FUSE & spec edge-case regressions:
+    # (g) Split-brain rename with STALE FUSE `run_dir.exists() == True` MUST NOT call `shutil.rmtree(done_dir)`!
+    # (h) Fallback publish MUST write `_DONE_READY` BEFORE `shutil.rmtree(run_dir)`!
+    # (i) Missing entry point logs periodic wait; malformed `timeout_sec: "bad"` does NOT crash worker loop!
+    import shutil
+
+    dr3 = tmp_path / "DriveEdge"
+    for sub in ("pending", "running", "done"):
+        (dr3 / sub).mkdir(parents=True, exist_ok=True)
+    t_stale = dr3 / "pending" / "rc-01-stale-exists"
+    t_stale.mkdir()
+    (t_stale / "main.py").write_text("print('STALE_SPLIT_OK')\n", encoding="utf-8")
+    (t_stale / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_stale / "_READY").write_text("1\n", encoding="utf-8")
+
+    t_order = dr3 / "pending" / "rc-02-fb-order"
+    t_order.mkdir()
+    (t_order / "main.py").write_text("print('FB_ORDER_OK')\n", encoding="utf-8")
+    (t_order / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_order / "_READY").write_text("1\n", encoding="utf-8")
+
+    t_bad_to = dr3 / "pending" / "rc-03-bad-timeout"
+    t_bad_to.mkdir()
+    (t_bad_to / "main.py").write_text("print('BAD_TO_SURVIVED')\n", encoding="utf-8")
+    (t_bad_to / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py", "timeout_sec": "bad", "setup_timeout_sec": "nope"}),
+        encoding="utf-8",
+    )
+    (t_bad_to / "_READY").write_text("1\n", encoding="utf-8")
+
+    t_miss_main = dr3 / "pending" / "rc-04-miss-main"
+    t_miss_main.mkdir()
+    (t_miss_main / "_rc_task_spec.json").write_text(
+        json.dumps({"entry_point": "main.py"}), encoding="utf-8"
+    )
+    (t_miss_main / "_READY").write_text("1\n", encoding="utf-8")
+
+    w3_src = ColabDriveSandbox._render_worker_source(str(dr3))
+    orig_exists3 = Path.exists
+    orig_rename3 = Path.rename
+    orig_rmtree3 = shutil.rmtree
+    orig_write3 = Path.write_text
+    orig_sleep3 = time.sleep
+    stale_deleted: list[str] = []
+    fb_events: list[str] = []
+    edge_state = {"stale_fired": False, "ticks": 0}
+
+    def _edge_rename(self_p: Path, target: Path) -> Path:
+        if target == (dr3 / "done" / "rc-01-stale-exists") and not edge_state["stale_fired"]:
+            edge_state["stale_fired"] = True
+            orig_rename3(self_p, target)
+            raise OSError("Simulated FUSE split-brain rename with stale dentry")
+        if target == (dr3 / "done" / "rc-02-fb-order"):
+            raise OSError("Simulated persistent rename EXDEV")
+        return orig_rename3(self_p, target)
+
+    def _edge_exists(self_p: Path) -> bool:
+        if self_p == (dr3 / "running" / "rc-01-stale-exists") and edge_state["stale_fired"]:
+            return True  # Stale positive FUSE dentry cache!
+        return orig_exists3(self_p)
+
+    def _edge_rmtree(p: object, *a: object, **kw: object) -> None:
+        pp = Path(str(p))
+        if pp == (dr3 / "done" / "rc-01-stale-exists"):
+            stale_deleted.append(str(pp))
+        if pp == (dr3 / "running" / "rc-02-fb-order"):
+            fb_events.append("rmtree_running")
+        orig_rmtree3(p, *a, **kw)  # type: ignore[arg-type]
+
+    def _edge_write(self_p: Path, data: str, *a: object, **kw: object) -> int:
+        if self_p == (dr3 / "done" / "rc-02-fb-order" / "_DONE_READY"):
+            fb_events.append("write_DONE_READY")
+        return orig_write3(self_p, data, *a, **kw)  # type: ignore[arg-type]
+
+    def _edge_sleep(sec: float) -> None:
+        if sec >= 5:
+            edge_state["ticks"] += 1
+            if edge_state["ticks"] >= 1:
+                raise _StopW()
+
+    sys.modules["google"] = fake_google_mod
+    sys.modules["google.colab"] = fake_colab_mod
+    try:
+        Path.rename = _edge_rename  # type: ignore[method-assign]
+        Path.exists = _edge_exists  # type: ignore[method-assign]
+        shutil.rmtree = _edge_rmtree  # type: ignore[assignment]
+        Path.write_text = _edge_write  # type: ignore[method-assign]
+        time.sleep = _edge_sleep  # type: ignore[assignment]
+        try:
+            exec(compile(w3_src, "<colab_worker_edge>", "exec"), {})
+        except _StopW:
+            pass
+    finally:
+        Path.rename = orig_rename3  # type: ignore[method-assign]
+        Path.exists = orig_exists3  # type: ignore[method-assign]
+        shutil.rmtree = orig_rmtree3
+        Path.write_text = orig_write3  # type: ignore[method-assign]
+        time.sleep = orig_sleep3  # type: ignore[assignment]
+        if old_g is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = old_g
+        if old_gc is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = old_gc
+
+    edge_out = capsys.readouterr().out
+    assert stale_deleted == [], f"Stale FUSE cache caused deletion of done_dir: {stale_deleted}"
+    assert json.loads((dr3 / "done" / "rc-01-stale-exists" / "result.json").read_text())["stdout"].strip() == "STALE_SPLIT_OK"
+    assert (dr3 / "done" / "rc-01-stale-exists" / "_DONE_READY").is_file()
+    assert fb_events == ["write_DONE_READY", "rmtree_running"], f"Wrong fallback order: {fb_events}"
+    assert json.loads((dr3 / "done" / "rc-03-bad-timeout" / "result.json").read_text())["stdout"].strip() == "BAD_TO_SURVIVED"
+    assert "[rc-04-miss-main] Waiting for Drive sync of manifest files: main.py(missing)" in edge_out
+
 
 def test_colab_cli_attempt2_upload_invalidation_bootstrap_loss_retry_adc_auth_and_ep_collision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3378,11 +3501,29 @@ sys.exit(0)
         res_adc = sb_adc.run_project(proj, entry_point="main.py", timeout_sec=15)
         assert res_adc.returncode == -1
         assert "not yet authenticated" in res_adc.stderr
+        # query_usage, query_whoami, and stop_named_session also reject RC=0 auth prompts!
+        fake_adc_rc0 = tmp_path / "fake_adc_rc0.py"
+        fake_adc_rc0.write_text(
+            'import sys\nsys.stderr.write("No valid default credentials found.\\n")\nsys.exit(0)\n',
+            encoding="utf-8",
+        )
+        bin_adc_rc0 = tmp_path / "colab_adc_rc0"
+        bin_adc_rc0.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{fake_adc_rc0}" "$@"\n', encoding="utf-8"
+        )
+        bin_adc_rc0.chmod(0o755)
+        cfg_adc_rc0 = ColabCliConfig(
+            colab_binary=str(bin_adc_rc0), auth="adc", auto_proxy=False
+        )
+        assert ColabCliSandbox.query_usage(cfg_adc_rc0)["ok"] is False
+        assert ColabCliSandbox.query_whoami(cfg_adc_rc0)["ok"] is False
+        assert ColabCliSandbox.stop_named_session(cfg_adc_rc0, "rc-any") is False
     finally:
         sb_adc.close()
 
     # 4. Item 9b: `sess_name in (name, ep)` guards pre-existing endpoint IDs in both
-    # `_reconcile_timed_out_allocation` (L1105) and `_ensure_session` (L1363)!
+    # `_reconcile_timed_out_allocation` (L1105) and `_ensure_session` (L1363), AND MUST NEVER
+    # auto-stop an untracked `[?]` endpoint when `post_entries` has `("?", sess_name, ...)`!
     sb_ep = ColabCliSandbox(
         ColabCliConfig(
             colab_binary=str(bin_boot),
@@ -3404,6 +3545,61 @@ sys.exit(0)
         )
         assert reusable_ep is False
         assert "m-s-existing99" not in sb_ep._pending_stop_sessions
+
+        # Critical regression: on ephemeral store with pre_entries=None or [], if post_entries
+        # shows `[?] m-s-existing99`, NEVER auto-stop it (return False to rotate)!
+        sb_ep_eph = ColabCliSandbox(
+            ColabCliConfig(
+                colab_binary=str(bin_boot),
+                session_name="m-s-existing99",
+                gpu="L4",
+                gpu_fallbacks=(),
+                keep_alive=False,
+                auto_proxy=False,
+            ),
+            tmp_path / "w_ep_eph",
+        )
+        stopped_untracked: list[str] = []
+        try:
+            monkeypatch.setattr(
+                sb_ep_eph,
+                "_list_session_entries",
+                lambda **_kw: [("?", "m-s-existing99", "A100")],
+            )
+            monkeypatch.setattr(
+                sb_ep_eph,
+                "_stop_session_checked",
+                lambda s, **_kw: (stopped_untracked.append(s) or True),
+            )
+            assert sb_ep_eph._reconcile_timed_out_allocation("m-s-existing99", pre_entries=None) is False
+            assert sb_ep_eph._reconcile_timed_out_allocation("m-s-existing99", pre_entries=[]) is False
+            assert stopped_untracked == []
+            assert "m-s-existing99" not in sb_ep_eph._pending_stop_sessions
+
+            # Ephemeral-store attach probe MUST preserve remote endpoints so transient
+            # `_list_session_entries() is None` still rotates before `colab new`!
+            eph_new_args: list[list[str]] = []
+            monkeypatch.setattr(
+                sb_ep_eph,
+                "_probe_existing_sessions_stdout",
+                lambda **_kw: "[?] m-s-existing99 | Hardware: A100 | Shape: Standard | Variant: GPU\n",
+            )
+            monkeypatch.setattr(sb_ep_eph, "_list_session_entries", lambda **_kw: None)
+            monkeypatch.setattr(sb_ep_eph, "_run_session_bootstrap_once", lambda _s: None)
+            monkeypatch.setattr(
+                sb_ep_eph,
+                "_run_colab",
+                lambda sub_args, **_kw: (
+                    eph_new_args.append(list(sub_args))
+                    or subprocess.CompletedProcess(args=["colab", *sub_args], returncode=0, stdout="", stderr="")
+                ),
+            )
+            prov_eph = sb_ep_eph._ensure_session()
+            assert prov_eph != "m-s-existing99" and prov_eph.startswith("rc-")
+            assert eph_new_args and eph_new_args[0][:3] == ["new", "-s", prov_eph]
+        finally:
+            sb_ep_eph._pending_stop_sessions.clear()
+            sb_ep_eph.close()
 
         # In `_ensure_session`, colliding with an existing endpoint ID rotates to a fresh `rc-<hex>`!
         seen_new_args: list[list[str]] = []

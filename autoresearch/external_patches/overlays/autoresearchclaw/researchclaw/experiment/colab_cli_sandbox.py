@@ -565,6 +565,13 @@ class ColabCliSandbox:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
         clean_out, _ = _clean_colab_stdout(cp.stdout)
+        combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
+        if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
+            return {
+                "ok": False,
+                "returncode": cp.returncode,
+                "error": f"not yet authenticated: {(cp.stderr or clean_out).strip()[-300:]}",
+            }
         if cp.returncode != 0:
             return {
                 "ok": False,
@@ -633,6 +640,16 @@ class ColabCliSandbox:
             _WHOAMI_CACHE[cache_key] = res_err
             return dict(res_err)
         clean_out, _ = _clean_colab_stdout(cp.stdout)
+        combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
+        if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
+            res_auth: dict[str, object] = {
+                "ok": False,
+                "email": "",
+                "returncode": cp.returncode,
+                "error": f"not yet authenticated: {(cp.stderr or clean_out).strip()[-300:]}",
+            }
+            _WHOAMI_CACHE[cache_key] = res_auth
+            return dict(res_auth)
         if cp.returncode != 0:
             res_fail: dict[str, object] = {
                 "ok": False,
@@ -690,10 +707,19 @@ class ColabCliSandbox:
                 manual_cmd,
             )
             return False
+        diag = f"{cp.stdout}\n{cp.stderr}".strip()
+        if any(tok in diag.lower() for tok in _AUTH_PROMPT_TOKENS):
+            logger.warning(
+                "Failed to stop Colab session %s (not authenticated, rc=%d: %s). Manual cleanup: %s",
+                session_name,
+                cp.returncode,
+                diag[-240:],
+                manual_cmd,
+            )
+            return False
         if cp.returncode == 0:
             logger.info("Stopped Colab session %s", session_name)
             return True
-        diag = f"{cp.stdout}\n{cp.stderr}".strip()
         if _is_session_already_gone(session_name, diag.lower()):
             logger.info("Colab session %s already absent during stop (%s)", session_name, diag[-160:])
             return True
@@ -847,10 +873,20 @@ class ColabCliSandbox:
                 manual_cmd,
             )
             return False
+        diag = f"{cp.stdout}\n{cp.stderr}".strip()
+        if any(tok in diag.lower() for tok in _AUTH_PROMPT_TOKENS):
+            logger.warning(
+                "Failed to stop Colab session %s (not authenticated, rc=%d: %s); preserving state file for retry. "
+                "Manual cleanup: %s",
+                sess,
+                cp.returncode,
+                diag[-240:],
+                manual_cmd,
+            )
+            return False
         if cp.returncode == 0:
             logger.info("Stopped Colab session %s", sess)
             return True
-        diag = f"{cp.stdout}\n{cp.stderr}".strip()
         if _is_session_already_gone(sess, diag.lower()):
             logger.info(
                 "Colab session %s already absent during stop (%s)",
@@ -1144,18 +1180,23 @@ class ColabCliSandbox:
             self._record_pending_stop(sess_name)
             return False
 
-        matching_post = [
+        owned_post = [
             (name, ep, hw)
             for name, ep, hw in post_entries
-            if sess_name in (name, ep)
+            if name == sess_name
         ]
-        if matching_post:
+        ep_collisions = [
+            (name, ep, hw)
+            for name, ep, hw in post_entries
+            if ep == sess_name and name != sess_name
+        ]
+        if owned_post:
             if pre_entries is not None:
                 pre_pairs = {(name, ep) for name, ep, _hw in pre_entries}
                 pre_eps = {ep for _name, ep, _hw in pre_entries}
                 newly_created = [
                     (name, ep, hw)
-                    for name, ep, hw in matching_post
+                    for name, ep, hw in owned_post
                     if (name, ep) not in pre_pairs and ep not in pre_eps
                 ]
                 if not newly_created:
@@ -1163,7 +1204,7 @@ class ColabCliSandbox:
                         "Timed-out `colab new -s %s` found only pre-existing endpoint(s) %s; "
                         "refusing to stop pre-existing session and rotating session name.",
                         sess_name,
-                        [ep for _n, ep, _h in matching_post],
+                        [ep for _n, ep, _h in owned_post],
                     )
                     return False
             elif sess_name == self.config.session_name and not self._ephemeral_state_file:
@@ -1182,6 +1223,15 @@ class ColabCliSandbox:
                 self._record_pending_stop(sess_name)
                 return False
             return True
+
+        if ep_collisions:
+            logger.warning(
+                "Timed-out `colab new -s %s` collided with untracked/other endpoint ID %s; "
+                "refusing to auto-stop it and rotating session name.",
+                sess_name,
+                [(n, e) for n, e, _h in ep_collisions],
+            )
+            return False
 
         if pre_entries is None:
             return True
@@ -1297,8 +1347,11 @@ class ColabCliSandbox:
                 clean_def = self._probe_existing_sessions_stdout(
                     state_file_override=None
                 )
+                parsed_def = _parse_session_entries(clean_def)
                 if self._state_file is None and self._use_default_store:
-                    attach_probe_entries = _parse_session_entries(clean_def)
+                    attach_probe_entries = parsed_def
+                elif self._ephemeral_state_file:
+                    attach_probe_entries = [("?", ep, hw) for _n, ep, hw in parsed_def]
                 if _session_line_matches(clean_def, self.config.session_name):
                     if (
                         not self._pending_stop_sessions

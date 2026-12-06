@@ -3473,6 +3473,71 @@ def get_harness(): return MiniLm()
             self.assertIn("rc-extra-vm-a", stop_attempts)
             self.assertIn("rc-extra-vm-b", stop_attempts)
 
+            # 2b. When `_load_and_customize_rc_config` fails inside `run_cycle`'s `finally:`,
+            # the fallback MUST still load base YAML `RCConfig` to preserve custom `auth="adc"`,
+            # `colab_binary`, and `public_api=False` settings before dropping to bare defaults!
+            adc_yaml = root / "custom_adc_rc.yaml"
+            adc_yaml.write_text(
+                "project:\n  name: adc_test\n  mode: full-auto\n"
+                "research:\n  topic: adc_test\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n"
+                "    colab_binary: /custom/bin/colab\n"
+                "    auth: adc\n"
+                "    public_api: false\n"
+                "    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            seen_stop_cfgs: list[Any] = []
+            with (
+                mock.patch.object(
+                    plugin,
+                    "researchclaw_config_path",
+                    return_value=adc_yaml,
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "_load_and_customize_rc_config",
+                    side_effect=RuntimeError("simulated customize failure"),
+                ),
+                mock.patch.object(
+                    ColabCliSandbox,
+                    "stop_named_session",
+                    side_effect=lambda cfg, s: (seen_stop_cfgs.append((cfg, s)) or True),
+                ),
+                mock.patch.object(
+                    lc_mod,
+                    "evaluate_brief_with_autoresearchclaw",
+                    side_effect=_eval_registers_two_sessions_then_raises,
+                ),
+            ):
+                with self.assertRaises(_BoomEvalError):
+                    run_cycle(
+                        goal="goal",
+                        harness=plugin,
+                        backend="colab_cli",
+                        rounds=1,
+                        evals_per_round=2,
+                        reuse_untested=True,
+                        fallback_awr=False,
+                        db_path=compact_db,
+                        cosci_db=cosci_db,
+                        cycle_output_dir=root / "fin_adc_out",
+                        ideate_fn=lambda *_a, **_kw: [],
+                        eval_fn=lc_mod.evaluate_brief_with_autoresearchclaw,
+                    )
+            self.assertEqual(len(seen_stop_cfgs), 3)
+            for cfg_used, _sess in seen_stop_cfgs:
+                self.assertEqual(cfg_used.auth, "adc")
+                self.assertEqual(cfg_used.colab_binary, "/custom/bin/colab")
+                self.assertIs(cfg_used.public_api, False)
+                self.assertIs(cfg_used.auto_proxy, False)
+                self.assertTrue(str(cfg_used.state_file).endswith("_colab_sessions.json"))
+
             # 3. Item 7b: Reusing `cycle_output_dir` across consecutive `run_cycle` calls scopes
             # second cycle's child eval dirs under `{cycle_id}_round_{round_idx}_eval_{eval_idx}`
             # without overwriting first cycle's `round_1_eval_1` evidence!

@@ -200,7 +200,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..7913a63 100644
+index eec6ad7..27ab0cf 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -20,6 +20,7 @@ from __future__ import annotations
@@ -238,7 +238,7 @@ index eec6ad7..7913a63 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -50,87 +62,425 @@ DONE = DRIVE_ROOT / "done"
+@@ -50,87 +62,442 @@ DONE = DRIVE_ROOT / "done"
  for d in [PENDING, RUNNING, DONE]:
      d.mkdir(parents=True, exist_ok=True)
  
@@ -323,48 +323,44 @@ index eec6ad7..7913a63 100644
 +                continue
 +            if not isinstance(spec_peek, dict):
 +                continue
-+            ep_peek = str(spec_peek.get("entry_point") or "main.py")
++            ep_peek = str(spec_peek.get("entry_point") or "main.py").strip()
 +            ep_peek_path = Path(ep_peek)
 +            if not ep_peek or ep_peek_path.is_absolute() or ".." in ep_peek_path.parts:
 +                continue
++            _missing_files = []
 +            if not (task_dir / ep_peek).is_file():
-+                continue
++                _missing_files.append(f"{ep_peek}(missing)")
 +            if spec_peek.get("has_setup_script") and not (task_dir / "setup.sh").is_file():
-+                continue
++                _missing_files.append("setup.sh(missing)")
 +            expected_files = spec_peek.get("expected_files")
-+            if isinstance(expected_files, dict):
-+                manifest_ready = True
-+                _missing_files = []
++            if not _missing_files and isinstance(expected_files, dict):
 +                for rel_p, exp_size in expected_files.items():
 +                    rel_s = str(rel_p)
 +                    rel_path = Path(rel_s)
 +                    if not rel_s or rel_path.is_absolute() or ".." in rel_path.parts:
-+                        manifest_ready = False
 +                        _missing_files.append(f"{rel_s!r}(invalid_path)")
 +                        break
 +                    cand_fp = task_dir / rel_path
 +                    try:
 +                        if not cand_fp.is_file() or cand_fp.stat().st_size != int(exp_size):
-+                            manifest_ready = False
 +                            _act_sz = cand_fp.stat().st_size if cand_fp.is_file() else "missing"
 +                            _missing_files.append(f"{rel_s}({_act_sz}/{exp_size})")
 +                            if len(_missing_files) >= 3:
 +                                break
 +                    except (OSError, ValueError, TypeError):
-+                        manifest_ready = False
 +                        _missing_files.append(f"{rel_s}(unreadable)")
 +                        if len(_missing_files) >= 3:
 +                            break
-+                if not manifest_ready:
-+                    _now_m = time.monotonic()
-+                    _last_log = _MANIFEST_WAIT_LOG.get(task_dir.name)
-+                    if _last_log is None or (_now_m - _last_log) >= 30.0:
-+                        _MANIFEST_WAIT_LOG[task_dir.name] = _now_m
-+                        print(
-+                            f"[{task_dir.name}] Waiting for Drive sync of manifest files: "
-+                            + ", ".join(_missing_files)
-+                        )
-+                    continue
++            if _missing_files:
++                _now_m = time.monotonic()
++                _last_log = _MANIFEST_WAIT_LOG.get(task_dir.name)
++                if _last_log is None or (_now_m - _last_log) >= 30.0:
++                    _MANIFEST_WAIT_LOG[task_dir.name] = _now_m
++                    print(
++                        f"[{task_dir.name}] Waiting for Drive sync of manifest files: "
++                        + ", ".join(_missing_files)
++                    )
++                continue
 +            _MANIFEST_WAIT_LOG.pop(task_dir.name, None)
 +
 +            task_id = task_dir.name
@@ -404,7 +400,10 @@ index eec6ad7..7913a63 100644
 +                    child_env[str(k)] = str(v)
 +
 +            result = {"returncode": -1, "stdout": "", "stderr": "entry point not found"}
-+            setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
++            try:
++                setup_timeout = max(600, int(spec.get("setup_timeout_sec") or 900))
++            except (TypeError, ValueError):
++                setup_timeout = 900
 +            setup_failed = False
 +
 +            # Run setup.sh inside try/except so slow Drive FUSE untars never crash the worker loop
@@ -468,7 +467,10 @@ index eec6ad7..7913a63 100644
 +
 +            _raw_args = spec.get("args")
 +            extra_args = [str(a) for a in _raw_args] if isinstance(_raw_args, list) else []
-+            exec_timeout = int(spec.get("timeout_sec") or 1800)
++            try:
++                exec_timeout = max(1, int(spec.get("timeout_sec") or 1800))
++            except (TypeError, ValueError):
++                exec_timeout = 1800
 +
 +            if not setup_failed and entry:
 +                try:
@@ -502,10 +504,24 @@ index eec6ad7..7913a63 100644
 +
 +            # Write result atomically with bounded FUSE retry recovery, move to done/, and emit _DONE_READY after rename
 +            _res_json = json.dumps(result)
++            _done_res_fp = done_dir / "result.json"
++
++            def _done_already_has_result(allow_stale_run_dir=False):
++                try:
++                    if not _done_res_fp.is_file():
++                        return False
++                    if not run_dir.exists():
++                        return True
++                    if allow_stale_run_dir:
++                        return _done_res_fp.read_text(encoding="utf-8") == _res_json
++                    return False
++                except OSError:
++                    return False
++
 +            _wrote_in_running = False
 +            for _wr_try in range(5):
 +                try:
-+                    if not run_dir.exists() and (done_dir / "result.json").is_file():
++                    if _done_already_has_result():
 +                        _wrote_in_running = True
 +                        break
 +                    tmp_res = run_dir / "result.json.tmp"
@@ -520,31 +536,30 @@ index eec6ad7..7913a63 100644
 +                        print(f"[{task_id}] FUSE write retry exhausted in running/: {_wr_err}")
 +
 +            _moved_to_done = False
++            _attempted_rename = False
 +            if _wrote_in_running:
 +                for _rn_try in range(5):
 +                    try:
-+                        if not run_dir.exists() and (done_dir / "result.json").is_file():
++                        if _done_already_has_result(allow_stale_run_dir=_attempted_rename):
 +                            _moved_to_done = True
 +                            break
 +                        if done_dir.exists():
 +                            shutil.rmtree(done_dir, ignore_errors=True)
++                        _attempted_rename = True
 +                        run_dir.rename(done_dir)
 +                        _moved_to_done = True
 +                        break
 +                    except OSError:
-+                        try:
-+                            if not run_dir.exists() and (done_dir / "result.json").is_file():
-+                                _moved_to_done = True
-+                                break
-+                        except OSError:
-+                            pass
++                        if _done_already_has_result(allow_stale_run_dir=True):
++                            _moved_to_done = True
++                            break
 +                        if _rn_try < 4:
 +                            time.sleep(1)
 +
 +            if not _moved_to_done:
 +                for _fb_try in range(5):
 +                    try:
-+                        if not run_dir.exists() and (done_dir / "result.json").is_file():
++                        if _done_already_has_result(allow_stale_run_dir=_attempted_rename):
 +                            break
 +                        done_dir.mkdir(parents=True, exist_ok=True)
 +                        _fb_tmp = done_dir / "result.json.tmp"
@@ -555,7 +570,6 @@ index eec6ad7..7913a63 100644
 +                        if _fb_try == 4:
 +                            raise
 +                        time.sleep(1)
-+                shutil.rmtree(run_dir, ignore_errors=True)
 +
 +            for _dr_try in range(5):
 +                try:
@@ -565,6 +579,9 @@ index eec6ad7..7913a63 100644
 +                    if _dr_try == 4:
 +                        raise
 +                    time.sleep(1)
++
++            if not _moved_to_done:
++                shutil.rmtree(run_dir, ignore_errors=True)
 +            print(f"[{task_id}] Done (exit {result['returncode']})")
 +        except OSError as _task_fuse_err:
 +            print(f"[worker] Transient Drive FUSE error on {task_dir.name}: {_task_fuse_err}")
@@ -721,7 +738,7 @@ index eec6ad7..7913a63 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +499,7 @@ class ColabDriveSandbox:
+@@ -149,6 +516,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -729,7 +746,7 @@ index eec6ad7..7913a63 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +556,19 @@ class ColabDriveSandbox:
+@@ -205,8 +573,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -749,7 +766,7 @@ index eec6ad7..7913a63 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,26 +576,88 @@ class ColabDriveSandbox:
+@@ -214,26 +593,88 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -846,7 +863,7 @@ index eec6ad7..7913a63 100644
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
          harness_src = Path(__file__).parent / "harness_template.py"
-@@ -245,13 +669,76 @@ class ColabDriveSandbox:
+@@ -245,13 +686,81 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -875,10 +892,15 @@ index eec6ad7..7913a63 100644
 +
 +    @staticmethod
 +    def _is_drive_ignored_junk_file(fp: Path) -> bool:
++        if any(
++            part in (".Trashes", ".Spotlight-V100", ".fseventsd")
++            for part in fp.parts
++        ):
++            return True
 +        name = fp.name
 +        lower = name.lower()
 +        return (
-+            lower in (".ds_store", "thumbs.db", "desktop.ini")
++            lower in (".ds_store", "thumbs.db", "desktop.ini", "icon\r")
 +            or name.startswith("~$")
 +            or name.startswith("._")
 +            or lower.endswith(".tmp")
@@ -924,7 +946,7 @@ index eec6ad7..7913a63 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +749,80 @@ class ColabDriveSandbox:
+@@ -262,41 +771,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -1021,7 +1043,7 @@ index eec6ad7..7913a63 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +839,100 @@ class ColabDriveSandbox:
+@@ -313,46 +861,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:

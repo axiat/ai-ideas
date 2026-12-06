@@ -223,18 +223,26 @@ class AgyCliProvider(AgentCliProvider):
             or has_payload_error
             or stderr_deadline
         ):
-            detail = str(
-                raw_error
-                or payload.get("response")
-                or stderr
-                or finished_reason
-                or "unknown agy error"
-            )[:800]
+            stderr_clean = (stderr or "").strip()
             if is_timeout_reason or stderr_deadline:
+                detail = str(
+                    raw_error
+                    or stderr_clean
+                    or payload.get("response")
+                    or finished_reason
+                    or "unknown agy timeout"
+                )[:800]
                 reason_tag = finished_reason or "deadline_exceeded"
                 raise classify_failure(
                     f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
                 )
+            detail = str(
+                raw_error
+                or payload.get("response")
+                or stderr_clean
+                or finished_reason
+                or "unknown agy error"
+            )[:800]
             raise classify_failure(
                 f"agy failed (status={status}, exit={returncode}): {detail}"
             )

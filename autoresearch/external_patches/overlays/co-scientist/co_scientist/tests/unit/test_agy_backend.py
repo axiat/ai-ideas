@@ -540,6 +540,29 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
             capture_dir=cap_stream,
         )
 
+    # 1b. print_timeout with partial non-empty response MUST still reject as CliRetryableError
+    # and preserve AGY_ERROR / DEADLINE_EXCEEDED stderr diagnostics!
+    partial_timeout_stdout = (
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "Truncated partial answer...",
+                    "finished_reason": "print_timeout",
+                },
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(CliRetryableError, match="DEADLINE_EXCEEDED"):
+        provider.parse_outcome(
+            stdout=partial_timeout_stdout,
+            stderr=timeout_stderr,
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+
     # 2. Non-empty payload.error must be rejected even when status=SUCCESS and RC=0
     err_stdout = (
         json.dumps(
