@@ -1349,3 +1349,69 @@ def test_round2_p1_6_and_p1_12_agy_parse_outcome_and_empty_home_cleanup(
             capture_dir=cap,
         )
     assert not isinstance(err_stdout_pt.value, CliRetryableError)
+
+    # (7) stderr AGY_ERROR lacking retryable/reason merges missing fields from stdout AGY_ERROR
+    with pytest.raises(CliBackendError) as err_cross_stream:
+        provider.parse_outcome(
+            stdout=(
+                '{"status": "ERROR", "error": {"code": 503}}\n'
+                'AGY_ERROR: {"retryable": false, "reason": "auth_failed"}\n'
+            ),
+            stderr='AGY_ERROR: {"code": 503, "message": "upstream"}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_cross_stream.value, CliRetryableError)
+
+    # (8) Plain-text or truncated JSON AGY_ERROR: print_timeout on stdout with deadline_exceeded
+    #     raises terminal CliBackendError, while response prose mentioning print_timeout stays retryable
+    for stdout_pt_case in (
+        '{"status": "ERROR", "finished_reason": "deadline_exceeded", "response": ""}\n'
+        "AGY_ERROR: print_timeout: request timed out after 120s\n",
+        '{"status": "ERROR", "finished_reason": "deadline_exceeded", "response": ""}\n'
+        'AGY_ERROR: {"message": "print_timeout: request timed out',
+    ):
+        with pytest.raises(CliBackendError) as err_stdout_agy_pt:
+            provider.parse_outcome(
+                stdout=stdout_pt_case,
+                stderr="",
+                returncode=1,
+                capture_dir=cap,
+            )
+        assert not isinstance(err_stdout_agy_pt.value, CliRetryableError)
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "finished_reason": "deadline_exceeded",
+                    "response": "Discussing print_timeout behavior in prose",
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # (9) stream_json=True with payload is None ignores assistant prose mentioning print_timeout
+    cap_stream = tmp_path / "cap_r3_stream_pt"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"event": "assistant", "message": "explain print_timeout handling"}\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    with pytest.raises(CliBackendError) as err_stream_err_ev:
+        provider.parse_outcome(
+            stdout='{"event": "error", "message": "print_timeout: exceeded"}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_stream_err_ev.value, CliRetryableError)

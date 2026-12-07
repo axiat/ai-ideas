@@ -5511,8 +5511,17 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
         "Basic 2-layer transformer\n"
         "Basic val_loss=0.12\n"
         "Basic ResNet50 epoch=3\n"
+        "Basic ResNet50+Dropout accuracy=0.81\n"
+        "Basic Conv2d/BatchNorm loss=0.33\n"
+        "Basic ResNet18/CIFAR10 acc=0.92\n"
+        "Basic MobileNetV2/FP16 latency=3.2ms\n"
+        "Basic GPT2/WikiText103 ppl=18.4\n"
+        "Basic LayerNorm1D/GELU\n"
+        "Basic SwinV2+RoPE+FP16\n"
         "Basic BaselineModel score=0.91\n"
         "Basic Feature= None\n"
+        "Basic Seed123= None\n"
+        "Basic Epoch01= None\n"
     )
     red_ml = _redact_colab_secrets(ml_stdout)
     assert red_ml == ml_stdout, f"ML stdout corrupted by redaction: {red_ml!r}"
@@ -5613,8 +5622,26 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
         mp_p.setattr(colab_mod, "_detect_local_proxy_if_needed", _forbid_probe)
         env_built = build_colab_cli_env(ColabCliConfig(auto_proxy=True))
         assert probe_called is False, "auto_proxy hijacked explicit ALL_PROXY!"
-        assert env_built.get("HTTPS_PROXY") == "   "
+        assert "HTTPS_PROXY" not in env_built, "whitespace-only HTTPS_PROXY must be scrubbed so requests uses ALL_PROXY!"
         assert env_built.get("ALL_PROXY") == "socks5h://u:p,a)ss@proxy.local:1080"
+        import urllib.request as _ur
+
+        with monkeypatch.context() as mp_req:
+            for k in (
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+            ):
+                if k in env_built:
+                    mp_req.setenv(k, env_built[k])
+                else:
+                    mp_req.delenv(k, raising=False)
+            eff_proxies = _ur.getproxies_environment()
+            assert "https" not in eff_proxies
+            assert eff_proxies.get("all") == "socks5h://u:p,a)ss@proxy.local:1080"
 
         ok_p, msg_p = ColabCliSandbox.check_colab_available(
             ColabCliConfig(colab_binary=str(fake_bin_r3), auto_proxy=True)
@@ -5627,10 +5654,30 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
     proxy_and_auth_sample = (
         "http://user:p,a)s(s;!$&=+'@proxy:8080 "
         "http://tokenonly@proxy:8080 "
+        "http://user:p@ss@proxy:8080 "
         "'http://127.0.0.1:7897','alice@example.com' "
         "Proxy-Authorization: Negotiate YIIFsecretNeg== "
         "Authorization: Token ghp_secretTok123 "
-        '{"Authorization": "ApiKey sk-secret99", "Proxy-Authorization": "NTLM TlRMTVNTUA=="} '
+        "Authorization: Token mykey=abc=secret999 "
+        "Authorization: Token api_key=abc;secret=leaked_val "
+        'Authorization: Custom "my quoted secret token" '
+        '{"Authorization": "ApiKey sk-secret99 extra_secret_part", "Proxy-Authorization": "NTLM TlRMTVNTUA=="} '
+        + json.dumps(
+            {
+                "Proxy-Authorization": 'Digest username="admin", realm="corp", response="deadbeefsecret99"'
+            }
+        )
+        + " "
+        + json.dumps(
+            json.dumps(
+                {
+                    "Proxy-Authorization": 'Digest username="admin", response="doubleesc99"'
+                }
+            )
+        )
+        + " "
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
+        "SignedHeaders=host;range;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024; "
         'Authorization: Digest username="u", response="deadbeef1234"; '
         "Authorization: rawsecretvalue;"
     )
@@ -5640,18 +5687,27 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
     for leaked in (
         "p,a)s(s",
         "tokenonly",
+        "p@ss",
         "YIIFsecretNeg==",
         "ghp_secretTok123",
+        "secret999",
+        "leaked_val",
+        "my quoted secret token",
         "sk-secret99",
+        "extra_secret_part",
         "TlRMTVNTUA==",
+        "deadbeefsecret99",
+        "doubleesc99",
+        "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",
         "deadbeef1234",
         "rawsecretvalue",
     ):
         assert leaked not in pa1, f"Leaked {leaked!r} in: {pa1!r}"
-    assert pa1.count("http://[REDACTED]@proxy:8080") == 2
+    assert pa1.count("http://[REDACTED]@proxy:8080") == 3
     assert "'http://127.0.0.1:7897','alice@example.com'" in pa1
     assert "Proxy-Authorization: Negotiate [REDACTED]" in pa1
     assert "Authorization: Token [REDACTED]" in pa1
+    assert "Authorization: AWS4-HMAC-SHA256 [REDACTED];" in pa1
 
     # ------------------------------------------------------------------
     # R3-P1-3: `_reconcile_timed_out_allocation` honors `raw_pre_list_ep`
@@ -5883,12 +5939,16 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
     assert not c_dying._session_ready
     c_dying.close()
 
-    # close() in stdio mode NEVER invokes acpx even when _stdio_proc is None & _session_ready=True
-    for agent_name in ("agy", str(dying_agent)):
+    # close() in stdio mode (and for agent="agy" regardless of transport) NEVER invokes acpx
+    for agent_name, transport_mode in (
+        ("agy", "stdio"),
+        ("agy", "acpx"),
+        (str(dying_agent), "stdio"),
+    ):
         c_stdio_none = ACPClient(
             ACPConfig(
                 agent=agent_name,
-                transport="stdio",
+                transport=transport_mode,
                 cwd=str(tmp_path),
                 session_name="s-never-acpx",
             )
@@ -5900,7 +5960,7 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
         def _forbid_acpx(*_a: object, **_kw: object) -> object:
             nonlocal acpx_invoked
             acpx_invoked = True
-            raise AssertionError("close() in stdio mode MUST NEVER invoke acpx!")
+            raise AssertionError("close() in stdio/agy mode MUST NEVER invoke acpx!")
 
         with monkeypatch.context() as mp_no_acpx:
             mp_no_acpx.setattr(c_stdio_none, "_resolve_acpx", _forbid_acpx)

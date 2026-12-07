@@ -251,18 +251,40 @@ def _defer_sigterm_exit() -> Iterator[None]:
 
 
 _PROXY_CRED_RE = re.compile(
-    r"((?<=')[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#'\"<>{}\[\]]+@"
-    r"|((?<![A-Za-z0-9+.'-])[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#\"<>{}\[\]]+@"
+    r"((?<=')[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#'\"<>{}\[\]]+(?:@[^/\s,?#'\"<>{}\[\]]+)*@"
+    r"|((?<![A-Za-z0-9+.'-])[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#\"<>{}\[\]]+(?:@[^/\s,?#\"<>{}\[\]]+)*@"
 )
+_AUTH_SCHEME_OPT = (
+    r"(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+))"
+)
+_AUTH_PARAM_VAL = (
+    r"(?:"
+    r'\\"(?:[^"\\\r\n]|\\.)*\\"'
+    r'|"(?:[^"\\\r\n]|\\.)*"'
+    r"|'(?:[^'\\\r\n]|\\.)*'"
+    r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
+    r")"
+)
+_AUTH_PARAM = rf"[A-Za-z_][A-Za-z0-9_.-]*={_AUTH_PARAM_VAL}"
 _AUTH_HEADER_RE = re.compile(
-    r"((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*[\"']?"
-    r"(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+)))"
+    rf'((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization"?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
+    r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
+    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization'?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
+    r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
+    rf'|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
+    r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
+    r"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*"
+    r'(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+)(?!["\']|\\")))'
     r"(?!\[REDACTED\])"
     r"(?:"
-    r"[A-Za-z_][A-Za-z0-9_.-]*=(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^&\s\"'<>)}\],;=]+)"
-    r"(?:,[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^&\s\"'<>)}\],;=]+))*"
-    r"|[^&\s\"'<>)}\],;]+"
-    r")",
+    + _AUTH_PARAM
+    + r"(?:,[ \t]*"
+    + _AUTH_PARAM
+    + r")*"
+    + r'|"(?:[^"\\\r\n]|\\.)*"'
+    + r"|'(?:[^'\\\r\n]|\\.)*'"
+    + r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
+    + r")",
     re.IGNORECASE,
 )
 _COLAB_SECRET_RE = re.compile(
@@ -325,18 +347,17 @@ def _is_likely_basic_credential_token(tok: str) -> bool:
     # 1. Standard RFC 7617 HTTP Basic auth (`user:pass`).
     if b":" in decoded and _is_printable_credential_bytes(decoded, ascii_only=tok.islower()):
         return True
-    # 2. Strict non-prose opaque Base64 secret (avoids ML identifiers like Basic ResNet50 / MLP).
+    # 2. Strict non-prose opaque Base64 secret (avoids ML identifiers like Basic ResNet50+Dropout / Conv2d/BatchNorm).
     has_upper = any("A" <= c <= "Z" for c in tok)
     has_lower = any("a" <= c <= "z" for c in tok)
     has_digit = any("0" <= c <= "9" for c in tok)
     if valid_padded and has_upper and has_lower and has_digit:
         if tok.endswith("="):
-            return True
-        if len(tok) >= 16 and (
-            "+" in tok
-            or "/" in tok
-            or _is_printable_credential_bytes(decoded, ascii_only=True)
-        ):
+            if _is_printable_credential_bytes(decoded, ascii_only=True):
+                return True
+            if len(tok) >= 12 and (tok.endswith("==") or "+" in tok or "/" in tok):
+                return True
+        elif len(tok) >= 16 and _is_printable_credential_bytes(decoded, ascii_only=True):
             return True
     return False
 
@@ -344,6 +365,11 @@ def _is_likely_basic_credential_token(tok: str) -> bool:
 def _replace_proxy_cred(match: re.Match[str]) -> str:
     prefix = match.group(1) or match.group(2) or ""
     return f"{prefix}[REDACTED]@"
+
+
+def _replace_auth_header(match: re.Match[str]) -> str:
+    prefix = match.group(1) or match.group(2) or match.group(3) or match.group(4) or ""
+    return f"{prefix}[REDACTED]"
 
 
 def _replace_standalone_basic_token(match: re.Match[str]) -> str:
@@ -357,7 +383,7 @@ def _redact_colab_secrets(text: str | None) -> str:
     if not text:
         return ""
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, str(text))
-    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
     redacted = _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
     return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
 
@@ -591,6 +617,13 @@ def _detect_local_proxy_if_needed() -> str:
 def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     """Construct child environment for `colab` CLI calls with proxy support."""
     env = os.environ.copy()
+    for key in _PROXY_ENV_PRECEDENCE:
+        if key in env:
+            cleaned = env[key].strip()
+            if cleaned:
+                env[key] = cleaned
+            else:
+                env.pop(key, None)
     explicit_proxy = (config.proxy_url or env.get("COLAB_PROXY_URL", "")).strip()
     if explicit_proxy:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):

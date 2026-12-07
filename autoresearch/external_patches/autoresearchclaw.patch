@@ -1904,7 +1904,7 @@ index 768ad22..16b917d 100644
          parts.append(shlex.quote(cfg.docker_image))
          parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..4137717 100644
+index 20f0336..012291e 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,23 @@ Key advantage: a single persistent session maintains context across all
@@ -2519,7 +2519,7 @@ index 20f0336..4137717 100644
 +            self._cleanup_stdio_gemini_dir()
 +            return
 +        self._cleanup_stdio_gemini_dir()
-+        if self._is_stdio_mode() or not self._session_ready:
++        if self._is_stdio_mode() or self._is_agy_agent() or not self._session_ready:
 +            self._session_ready = False
              return
          acpx = self._resolve_acpx()
