@@ -6997,3 +6997,113 @@ def test_r5_p1_colab_proxy_injection_redaction_sigterm_windows_and_rebound_stop(
         red2 = _redact_colab_secrets(red1)
         assert red1 == exp_s, f"Unexpected redaction: {raw_s!r} -> {red1!r} (expected {exp_s!r})"
         assert red2 == red1, f"Not idempotent: {red1!r} -> {red2!r}"
+
+
+def test_r6_p1_colab_unassign_404_proxy_url_and_quoted_scoped_secret_redaction() -> None:
+    """Round 7 regressions for `R6-P1-9`, `R6-P1-10`, and `R6-P1-11` in `colab_cli_sandbox.py`."""
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        _redact_proxy_url,
+    )
+
+    # R6-P1-9: Proxy tunnel 404 and non-404 errors containing bare 404 on `/unassign/` MUST return False
+    for not_gone_msg in (
+        "Max retries exceeded with url: /tun/m/unassign/m-owned "
+        "(Caused by ProxyError('Unable to connect to proxy', OSError('Tunnel connection failed: 404 Not Found')))",
+        "503 Service Unavailable for url: https://colab.research.google.com/tun/m/unassign/m-owned (elapsed 404 ms)",
+        "500 Internal Server Error for url: https://colab.research.google.com/tun/m/unassign/m-owned (body 404 bytes)",
+        "HTTPSConnectionPool: Read timed out. (read timeout=404) url: /tun/m/unassign/m-owned",
+        "500 Internal Server Error for url: https://colab.research.google.com/tun/m/unassign/m-owned, content-length: 404",
+    ):
+        assert _is_session_already_gone("m-owned", not_gone_msg.lower()) is False, not_gone_msg
+        assert _is_session_already_gone("m-owned", not_gone_msg) is False, not_gone_msg
+
+    # Genuine `/unassign/` 404 / `: not found` messages still return True
+    for gone_msg in (
+        "404 Client Error: Not Found for url: https://colab.research.google.com/tun/m/unassign/m-owned",
+        "ColabRequestError: failed to issue request GET https://colab.research.google.com/tun/m/unassign/m-owned: Not Found",
+        "HTTP 404 for url: https://colab.research.google.com/tun/m/unassign/m-owned",
+        "https://colab.research.google.com/tun/m/unassign/m-owned: 404",
+    ):
+        assert _is_session_already_gone("rc-1", gone_msg.lower()) is True, gone_msg
+
+    # R6-P1-10: Scheme-less and protocol-relative proxy URLs redact credentials completely
+    for raw_proxy, exp_proxy in (
+        ("analyst:EXAMPLE_SECRET@proxy.example:3128", "[REDACTED]@proxy.example:3128"),
+        ("//analyst:EXAMPLE_SECRET@proxy.example:3128", "//[REDACTED]@proxy.example:3128"),
+        ("analyst:EX]AM[PLE_SECRET@proxy.example:3128", "[REDACTED]@proxy.example:3128"),
+        (
+            "analyst:EXAMPLE_SECRET@proxy.example:3128?next=http://foo",
+            "[REDACTED]@proxy.example:3128?next=http://foo",
+        ),
+        ("://analyst:EXAMPLE_SECRET@proxy.example:3128", "://[REDACTED]@proxy.example:3128"),
+    ):
+        red_p = _redact_proxy_url(raw_proxy)
+        assert red_p == exp_proxy, f"{raw_proxy!r} -> {red_p!r}"
+        assert _redact_proxy_url(red_p) == red_p
+
+    # R6-P1-11: Quoted `\/` / `&` / `;` / `,` secrets, double/triple-encoded JSON, and
+    # `runtimeProxyInfo.token` / `connectionInfo.token` without touching ML metrics
+    secret_cases = [
+        (r'{"refresh_token":"1\/\/EXAMPLE_REFRESH"}', '{"refresh_token":"[REDACTED]"}'),
+        ('{"client_secret":"left&EXAMPLE_SUFFIX"}', '{"client_secret":"[REDACTED]"}'),
+        (
+            "{'X-Colab-Runtime-Proxy-Token': 'RP_SECRET_123&part2'}",
+            "{'X-Colab-Runtime-Proxy-Token': '[REDACTED]'}",
+        ),
+        (
+            '{"runtimeProxyInfo":{"url":"https://x.colab.dev","token":"EXAMPLE_RUNTIME","tokenExpiresInSeconds":3600}}',
+            '{"runtimeProxyInfo":{"url":"https://x.colab.dev","token":"[REDACTED]","tokenExpiresInSeconds":3600}}',
+        ),
+        (
+            '{"runtimes":[{"connectionInfo":{"expireTime":"2026-01-01","url":"https://x","token":"PUB_CONN_SECRET"}}]}',
+            '{"runtimes":[{"connectionInfo":{"expireTime":"2026-01-01","url":"https://x","token":"[REDACTED]"}}]}',
+        ),
+        (
+            '{"runtimeProxyInfo":{"token":"FIRST_TOK","url":"https://x"}}',
+            '{"runtimeProxyInfo":{"token":"[REDACTED]","url":"https://x"}}',
+        ),
+        (
+            '{"runtimeProxyInfo":{"meta":{"a":1},"token":"NESTED_TOK","url":"https://x"}}',
+            '{"runtimeProxyInfo":{"meta":{"a":1},"token":"[REDACTED]","url":"https://x"}}',
+        ),
+        (
+            r'\"refresh_token\":\"1\\\/\\\/EXAMPLE_REFRESH\"',
+            r'\"refresh_token\":\"[REDACTED]\"',
+        ),
+        (
+            json.dumps(r'{"refresh_token":"1\/\/EXAMPLE_REFRESH"}'),
+            json.dumps('{"refresh_token":"[REDACTED]"}'),
+        ),
+        (
+            json.dumps(
+                json.dumps({"runtimeProxyInfo": {"url": "https://x", "token": "DBL_RT_TOK"}})
+            ),
+            json.dumps(
+                json.dumps({"runtimeProxyInfo": {"url": "https://x", "token": "[REDACTED]"}})
+            ),
+        ),
+        (
+            json.dumps(json.dumps(json.dumps({"refresh_token": "1\\/a&b", "other": "keep"}))),
+            json.dumps(
+                json.dumps(json.dumps({"refresh_token": "[REDACTED]", "other": "keep"}))
+            ),
+        ),
+        # Unrelated ML metrics with `"token"` remain intact
+        (
+            '{"runtimeProxyInfo":{"token":"SEC_1"},"metrics":{"token":42,"tokens":500,"token_loss":0.12}}',
+            '{"runtimeProxyInfo":{"token":"[REDACTED]"},"metrics":{"token":42,"tokens":500,"token_loss":0.12}}',
+        ),
+    ]
+    for raw_s, exp_s in secret_cases:
+        r1 = _redact_colab_secrets(raw_s)
+        r2 = _redact_colab_secrets(r1)
+        assert r1 == exp_s, f"Unexpected redaction: {raw_s!r} -> {r1!r} (expected {exp_s!r})"
+        assert r2 == r1, f"Not idempotent: {r1!r} -> {r2!r}"
+
+    dbl_raw = json.dumps(r'{"refresh_token":"1\/\/EXAMPLE_REFRESH","client_secret":"left&right"}')
+    assert json.loads(json.loads(_redact_colab_secrets(dbl_raw))) == {
+        "refresh_token": "[REDACTED]",
+        "client_secret": "[REDACTED]",
+    }

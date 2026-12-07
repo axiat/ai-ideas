@@ -154,7 +154,29 @@ _SESSION_ALREADY_GONE_TOKENS = (
     "no active sessions",
     "appears to be lost",
 )
-_HTTP_404_STATUS_RE = re.compile(r"(?<![\w.,-])404(?![\w-])")
+_UNASSIGN_TRANSPORT_ERR_TOKENS: tuple[str, ...] = (
+    "proxyerror",
+    "tunnel connection failed",
+    "unable to connect to proxy",
+    "max retries exceeded",
+    "connectionerror",
+    "newconnectionerror",
+    "connecttimeouterror",
+    "readtimeouterror",
+    "timed out",
+    "timeout",
+)
+_HTTP_404_STATUS_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9_])404\s+(?:client\s+error|not\s+found)\b"
+    r"|(?<![a-z0-9_])http(?:/\d(?:\.\d)?)?\s+404\b"
+    r"|(?<![a-z0-9_])(?:http[\s_]*)?status(?:[\s_]*code)?\s*[:=]\s*404\b"
+    r"|(?<![a-z0-9_])error\s*[:=]?\s*404\b"
+    r"|/unassign/[^\s:]+:\s*404\b"
+    r"|^404\b"
+    r")(?!\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|bytes|b|kb|mb|gb|kib|mib|gib)\b)",
+    re.IGNORECASE,
+)
 
 
 def validate_colab_session_name(name: str) -> str:
@@ -379,15 +401,48 @@ _AUTH_HEADER_RE = re.compile(
     + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
 )
-_COLAB_SECRET_RE = re.compile(
-    r"("
-    r'(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
-    r'|(?<![A-Za-z0-9_-])x-goog-colab-token(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
-    r'|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
-    r"|(?<![A-Za-z0-9_-])Bearer\s+"
-    r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
-    r")(?!\[REDACTED\])([^&\s\"'\\<>)}\],;]+)",
+_SCHEME_PREFIX_RE = re.compile(rf"^{_ANY_URI_SCHEME}://")
+_COLAB_SECRET_KEY_ALT = (
+    r"(?:x-)?colab-runtime-proxy-token"
+    r"|x-goog-colab-token"
+    r"|access_token|refresh_token|id_token|client_secret"
+)
+
+
+def _build_keyed_secret_re(
+    key_alt: str, *, include_bearer_and_query: bool = False
+) -> re.Pattern[str]:
+    extra_unquoted = (
+        r"|(?<![A-Za-z0-9_-])Bearer\s+"
+        r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
+        if include_bearer_and_query
+        else ""
+    )
+    return re.compile(
+        rf'((?<![A-Za-z0-9_-])(?:{key_alt})\\{{2,}}"\s*[:=]\s*\\{{2,}}")'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\{8}|\\{7}"|\\(?![\\"\r\n])|\\\\(?!\\*"))+(?=\\{2,}"|$|\r|\n)'
+        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\")?\s*[:=]\s*\\")'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?!\\?")|\\(?![\\"\r\n]))+(?=\\"|$|\r|\n)'
+        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})["\']?\s*[:=]\s*")'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?="|$|\r|\n)'
+        rf"|((?<![A-Za-z0-9_-])(?:{key_alt})[\"']?\s*[:=]\s*')"
+        r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?='|$|\r|\n)"
+        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})\s*[:=]\s*(?!["\']|\\+")'
+        rf"{extra_unquoted})"
+        r"(?!\[REDACTED\])(?:[^&\s\"'\\<>)}\],;]+)",
+        re.IGNORECASE,
+    )
+
+
+_COLAB_SECRET_RE = _build_keyed_secret_re(
+    _COLAB_SECRET_KEY_ALT, include_bearer_and_query=True
+)
+_COLAB_TOKEN_CONTAINER_RE = re.compile(
+    r'(?<![A-Za-z0-9_-])(?:runtimeProxyInfo|runtime_proxy_info|connectionInfo|connection_info)(?:\\+"|["\'])?\s*[:=]\s*\{',
     re.IGNORECASE,
+)
+_COLAB_SCOPED_TOKEN_RE = _build_keyed_secret_re(
+    r"token", include_bearer_and_query=False
 )
 _STANDALONE_BASIC_TOKEN_RE = re.compile(
     r"((?<![A-Za-z0-9_-])Basic[ \t]+)"
@@ -527,45 +582,111 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+def _replace_colab_secret(match: re.Match[str]) -> str:
+    prefix = (
+        match.group(1)
+        or match.group(2)
+        or match.group(3)
+        or match.group(4)
+        or match.group(5)
+        or ""
+    )
+    return f"{prefix}[REDACTED]"
+
+
+def _find_balanced_brace_end(text: str, brace_pos: int) -> int:
+    """Return exclusive end index of `{...}` starting at *brace_pos*, or `len(text)` if truncated."""
+    n = len(text)
+    depth = 0
+    in_quote: str | None = None
+    esc = False
+    for idx in range(brace_pos, n):
+        ch = text[idx]
+        if in_quote is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return n
+
+
+def _redact_scoped_colab_tokens(text: str) -> str:
+    """Redact `"token"` fields inside `runtimeProxyInfo` / `connectionInfo` objects only."""
+    if not text:
+        return text
+    low = text.lower()
+    if (
+        "runtimeproxyinfo" not in low
+        and "runtime_proxy_info" not in low
+        and "connectioninfo" not in low
+        and "connection_info" not in low
+    ):
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _COLAB_TOKEN_CONTAINER_RE.search(text, pos)
+        if m is None:
+            break
+        brace_pos = m.end() - 1
+        end_pos = _find_balanced_brace_end(text, brace_pos)
+        pieces.append(text[cursor:brace_pos])
+        pieces.append(
+            _COLAB_SCOPED_TOKEN_RE.sub(_replace_colab_secret, text[brace_pos:end_pos])
+        )
+        cursor = end_pos
+        pos = end_pos
+    if cursor == 0 and not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def _redact_proxy_url(url: str | None) -> str:
-    """Redact credentials from a structured single proxy URL via `urllib.parse.urlsplit`."""
+    """Redact credentials from a structured single proxy URL (with scheme, protocol-relative, or scheme-less)."""
     raw = (url or "").strip()
     if not raw:
         return ""
-    try:
-        parts = urllib.parse.urlsplit(raw)
-    except ValueError:
-        # Fallback for malformed brackets/ports (e.g. `https://user:p]a[ss@proxy:8443`):
-        # scrub authority userinfo manually before general secret redaction.
-        scheme_sep = raw.find("://")
-        if scheme_sep > 0:
-            after_scheme = raw[scheme_sep + 3 :]
-            auth_end = len(after_scheme)
-            for delim in ("/", "?", "#"):
-                idx = after_scheme.find(delim)
-                if idx != -1 and idx < auth_end:
-                    auth_end = idx
-            authority = after_scheme[:auth_end]
-            if "@" in authority:
-                _userinfo, _sep, hostport = authority.rpartition("@")
-                rebuilt = (
-                    f"{raw[: scheme_sep + 3]}[REDACTED]@{hostport}"
-                    f"{after_scheme[auth_end:]}"
-                )
-                return _redact_colab_secrets(rebuilt)
-        return _redact_colab_secrets(raw)
-    if parts.scheme and parts.netloc and "@" in parts.netloc:
-        _userinfo, _sep, hostport = parts.netloc.rpartition("@")
-        redacted = urllib.parse.urlunsplit(
-            (
-                parts.scheme,
-                f"[REDACTED]@{hostport}",
-                parts.path,
-                parts.query,
-                parts.fragment,
-            )
-        )
-        return _redact_colab_secrets(redacted)
+    m_scheme = _SCHEME_PREFIX_RE.match(raw)
+    if m_scheme is not None:
+        auth_start = m_scheme.end()
+    elif raw.startswith("://"):
+        auth_start = 3
+    elif raw.startswith("//"):
+        auth_start = 2
+    else:
+        auth_start = 0
+    rest = raw[auth_start:]
+    auth_end = len(rest)
+    for delim in ("/", "?", "#"):
+        idx = rest.find(delim)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+    authority = rest[:auth_end]
+    if "@" in authority:
+        userinfo, _sep, hostport = authority.rpartition("@")
+        if userinfo and userinfo != "[REDACTED]":
+            rebuilt = f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
+            return _redact_colab_secrets(rebuilt)
     return _redact_colab_secrets(raw)
 
 
@@ -575,7 +696,8 @@ def _redact_colab_secrets(text: str | None) -> str:
         return ""
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, str(text))
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
-    redacted = _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
+    redacted = _redact_scoped_colab_tokens(redacted)
     return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
 
 
@@ -586,16 +708,21 @@ def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
 
 
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
-    if f"session '{sess_name.lower()}' not found" in diag_lower:
+    low = (diag_lower or "").lower()
+    if f"session '{sess_name.lower()}' not found" in low:
         return True
-    if "/unassign/" in diag_lower and (
-        ": not found" in diag_lower
-        or "404 client error" in diag_lower
-        or "404 not found" in diag_lower
-        or _HTTP_404_STATUS_RE.search(diag_lower) is not None
+    if any(tok in low for tok in _SESSION_ALREADY_GONE_TOKENS):
+        return True
+    if "/unassign/" in low and not any(
+        tok in low for tok in _UNASSIGN_TRANSPORT_ERR_TOKENS
     ):
-        return True
-    return any(tok in diag_lower for tok in _SESSION_ALREADY_GONE_TOKENS)
+        return (
+            ": not found" in low
+            or "404 client error" in low
+            or "404 not found" in low
+            or _HTTP_404_STATUS_RE.search(low) is not None
+        )
+    return False
 
 
 def _extract_colab_diagnostic_lines(raw_stdout: str) -> list[str]:

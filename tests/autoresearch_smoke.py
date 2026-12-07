@@ -6245,6 +6245,104 @@ def get_harness(): return MiniLm()
                 )
                 self.assertNotIn("p]a[ss", rep_ws_env["colab_cli_detail"])
 
+            # R6-P1-10 & R6-P1-12 (colab_bridge): scheme-less / protocol-relative proxy URLs redact
+            # cleanly in colab_preflight_report, and multi-mount hosts NEVER trigger default-arg
+            # query_colab_whoami_email() after rejecting a proxy or receiving an empty whoami email
+            fake_multi_home = root / "multi_drive_home"
+            for acct in ("alpha@example.com", "beta@example.com"):
+                (
+                    fake_multi_home
+                    / "Library"
+                    / "CloudStorage"
+                    / f"GoogleDrive-{acct}"
+                    / "My Drive"
+                ).mkdir(parents=True, exist_ok=True)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_PROXY_URL": "",
+                        "HTTPS_PROXY": "",
+                        "https_proxy": "",
+                        "ALL_PROXY": "",
+                        "all_proxy": "",
+                        "HTTP_PROXY": "",
+                        "http_proxy": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(pathlib.Path, "home", return_value=fake_multi_home),
+                mock.patch.object(
+                    cb_mod,
+                    "query_colab_whoami_email",
+                    side_effect=AssertionError("colab_preflight_report must not call default-arg whoami"),
+                ),
+                mock.patch(
+                    "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                    return_value="/usr/bin/colab",
+                ),
+            ):
+                for raw_p, exp_p in (
+                    (
+                        "analyst:EXAMPLE_SECRET@proxy.example:3128",
+                        "[REDACTED]@proxy.example:3128",
+                    ),
+                    (
+                        "//analyst:EXAMPLE_SECRET@proxy.example:3128",
+                        "//[REDACTED]@proxy.example:3128",
+                    ),
+                ):
+                    rep_sl = cb_mod.colab_preflight_report(
+                        proxy_url=raw_p, auto_proxy=False
+                    )
+                    self.assertFalse(rep_sl["colab_cli_ready"])
+                    self.assertEqual(rep_sl["proxy_url"], exp_p)
+                    self.assertNotIn("EXAMPLE_SECRET", rep_sl["colab_cli_detail"])
+                    self.assertEqual(len(rep_sl["local_google_drives"]), 2)
+
+                rep_rej = cb_mod.colab_preflight_report(
+                    proxy_url="https://proxy.invalid:8443", auto_proxy=False
+                )
+                self.assertFalse(rep_rej["colab_cli_ready"])
+                self.assertEqual(len(rep_rej["local_google_drives"]), 2)
+
+                with (
+                    mock.patch.object(
+                        ColabCliSandbox,
+                        "check_colab_available",
+                        return_value=(True, "ok"),
+                    ),
+                    mock.patch.object(
+                        ColabCliSandbox,
+                        "query_whoami",
+                        return_value={"ok": True, "email": ""},
+                    ),
+                    mock.patch.object(
+                        ColabCliSandbox,
+                        "query_usage",
+                        return_value={"ok": True},
+                    ),
+                ):
+                    rep_empty_who = cb_mod.colab_preflight_report(
+                        auth="adc",
+                        proxy_url="http://127.0.0.1:7897",
+                        auto_proxy=False,
+                    )
+                self.assertTrue(rep_empty_who["colab_cli_ready"])
+                self.assertEqual(rep_empty_who["authenticated_email"], "")
+                self.assertEqual(len(rep_empty_who["local_google_drives"]), 2)
+
+                # Direct `allow_whoami=False` on all three Drive helpers suppresses whoami fallback
+                self.assertEqual(
+                    len(cb_mod.discover_local_google_drives(allow_whoami=False)), 2
+                )
+                self.assertIsNotNone(
+                    cb_mod.resolve_drive_mount_root("auto", allow_whoami=False)
+                )
+                self.assertIsNotNone(
+                    cb_mod.normalize_colab_drive_queue_dir("auto", allow_whoami=False)
+                )
+
             # ----------------------------------------------------------
             # R3-P1-4a: prepare_eval.run_sim_proxy_eval finally: defers first SIGTERM
             #           until server_proc killpg(SIGKILL) + wait finish, then exits 143

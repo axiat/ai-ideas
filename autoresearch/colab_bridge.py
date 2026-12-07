@@ -124,6 +124,7 @@ def discover_local_google_drives(
     *,
     account_hint: str = "",
     strict_hint: bool = False,
+    allow_whoami: bool = True,
 ) -> list[pathlib.Path]:
     """Discover deduplicated local Google Drive for Desktop `My Drive` mount directories."""
     base_home = pathlib.Path(home) if home is not None else pathlib.Path.home()
@@ -160,7 +161,7 @@ def discover_local_google_drives(
         _add(legacy_root / "MyDrive")
 
     hint = (account_hint or "").strip().lower()
-    if not hint and home is None and len(found) > 1:
+    if allow_whoami and not hint and home is None and len(found) > 1:
         who_email = query_colab_whoami_email().lower()
         if who_email:
             hint = who_email
@@ -184,6 +185,7 @@ def resolve_drive_mount_root(
     *,
     home: pathlib.Path | None = None,
     account_hint: str = "",
+    allow_whoami: bool = True,
 ) -> pathlib.Path | None:
     """Resolve a target Google Drive `My Drive` mount from `--drive-root`, `--account-hint`, or `whoami`."""
     raw = str(drive_root or "").strip()
@@ -192,7 +194,10 @@ def resolve_drive_mount_root(
         eff_hint = raw if is_email_hint else account_hint
         strict = bool(is_email_hint or (account_hint or "").strip())
         drives = discover_local_google_drives(
-            home=home, account_hint=eff_hint, strict_hint=strict
+            home=home,
+            account_hint=eff_hint,
+            strict_hint=strict,
+            allow_whoami=allow_whoami,
         )
         return drives[0].resolve() if drives else None
 
@@ -212,7 +217,9 @@ def resolve_drive_mount_root(
     for anc in resolved.parents:
         if anc.name in ("My Drive", "MyDrive"):
             return anc
-    for mount in discover_local_google_drives(home=home, account_hint=account_hint):
+    for mount in discover_local_google_drives(
+        home=home, account_hint=account_hint, allow_whoami=allow_whoami
+    ):
         m_real = mount.resolve()
         try:
             resolved.relative_to(m_real)
@@ -227,6 +234,7 @@ def normalize_colab_drive_queue_dir(
     *,
     home: pathlib.Path | None = None,
     account_hint: str = "",
+    allow_whoami: bool = True,
 ) -> pathlib.Path | None:
     """Normalize a Drive root / queue path so bare `My Drive` roots map to `autoresearch/colab_queue`."""
     raw = str(raw_drive_root or "").strip()
@@ -235,7 +243,10 @@ def normalize_colab_drive_queue_dir(
         eff_hint = raw if is_email_hint else account_hint
         strict = bool(is_email_hint or (account_hint or "").strip())
         drives = discover_local_google_drives(
-            home=home, account_hint=eff_hint, strict_hint=strict
+            home=home,
+            account_hint=eff_hint,
+            strict_hint=strict,
+            allow_whoami=allow_whoami,
         )
         if not drives:
             return None
@@ -304,7 +315,7 @@ def infer_colab_mounted_drive_path(
                 if rel_posix in ("", ".")
                 else f"/content/drive/MyDrive/{rel_posix}"
             )
-    for drive_root in discover_local_google_drives(home=home):
+    for drive_root in discover_local_google_drives(home=home, allow_whoami=False):
         try:
             rel = target.relative_to(drive_root.resolve())
         except ValueError:
@@ -373,9 +384,14 @@ def colab_preflight_report(
         else {"ok": False, "skipped": "unauthenticated"}
     )
     eff_hint = account_hint or auth_email
-    drives = [str(p) for p in discover_local_google_drives(account_hint=eff_hint)]
+    drives = [
+        str(p)
+        for p in discover_local_google_drives(
+            account_hint=eff_hint, allow_whoami=False
+        )
+    ]
     selected_queue = normalize_colab_drive_queue_dir(
-        drive_root or "auto", account_hint=eff_hint
+        drive_root or "auto", account_hint=eff_hint, allow_whoami=False
     )
     return {
         "colab_binary": colab_bin,

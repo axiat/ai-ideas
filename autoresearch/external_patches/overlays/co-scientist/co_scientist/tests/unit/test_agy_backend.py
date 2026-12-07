@@ -2296,3 +2296,283 @@ def test_r5_p1_agy_exit0_errors_chronological_framing_structured_classification_
             capture_dir=cap_txt,
         )
     assert not isinstance(err_lvl_only.value, CliRetryableError)
+
+
+def test_r6_p1_agy_nested_warnings_generic_wrapper_logs_numeric_codes_cross_block_and_framing(
+    tmp_path: Path,
+) -> None:
+    """Round 7 regressions for `R6-P1-1`..`R6-P1-8` and `R6-P1-13`..`R6-P1-15` in `agy.py`."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r6_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "r6_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # R6-P1-1: Nested WARNING inside AGY_ERROR and stream-json event:"error" detail
+    ok_nw = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"partial"}',
+        stderr='AGY_ERROR: {"error":{"severity":"WARNING","message":"cache unavailable"}}',
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_nw.text == "partial"
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":"HTTP 503"}',
+            stderr='AGY_ERROR: {"error":{"severity":"WARNING","message":"print_timeout ignored"}}',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    with pytest.raises(CliBackendError) as err_stream_nw:
+        provider.parse_outcome(
+            stdout='{"event":"error","detail":{"severity":"WARNING","message":"HTTP 503 benign"}}\n',
+            stderr="invalid argument: bad schema\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_stream_nw.value, CliRetryableError)
+
+    # Non-warning empty dicts `{"error":""}` / `{"error":{}}` are NOT treated as warnings
+    for non_warn_err in ('AGY_ERROR: {"error":""}', 'AGY_ERROR: {"error":{}}'):
+        with pytest.raises(CliBackendError) as err_nw_empty:
+            provider.parse_outcome(
+                stdout='{"status":"SUCCESS","response":"partial"}',
+                stderr=non_warn_err,
+                returncode=0,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(err_nw_empty.value, CliRetryableError)
+
+    # R6-P1-2: Generic `"status":"ERROR"` + `"retryable":false` + nested error/detail
+    for stdout_2, stderr_2 in (
+        (
+            "",
+            'AGY_ERROR: {"status":"ERROR","retryable":false,"error":{"status":"UNAVAILABLE","code":503}}',
+        ),
+        (
+            "",
+            'AGY_ERROR: {"status":"ERROR","retryable":false,"detail":"503 Service Unavailable"}',
+        ),
+        (
+            '{"status":"ERROR","error":{"status":"ERROR","retryable":false,"error":{"status":"UNAVAILABLE","code":503}}}',
+            "",
+        ),
+    ):
+        with pytest.raises(CliBackendError) as err_p2:
+            provider.parse_outcome(
+                stdout=stdout_2, stderr=stderr_2, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(err_p2.value, CliRetryableError)
+
+    # R6-P1-3: Structured logs with `"level"` + `"error"`/`"finished_reason"` and `"type":"error"` events
+    ok_lvl_err = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"partial"}\n{"level":"warn","msg":"telemetry dropped","error":"connection refused"}',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_lvl_err.text == "partial"
+
+    ok_lvl_fin = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"partial"}\n{"level":"info","finished_reason":"stop","msg":"done"}',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_lvl_fin.text == "partial"
+
+    with pytest.raises(CliBackendError) as err_type_err:
+        provider.parse_outcome(
+            stdout='{"type":"error","error":"network error","retryable":false}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_type_err.value, CliRetryableError)
+
+    # R6-P1-4: Quoted `AGY_ERROR:` inside stderr JSON logs (col-0 or prefixed)
+    ok_q1 = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"partial"}',
+        stderr='{"level":"debug","msg":"previous attempt: AGY_ERROR: HTTP 503; retry succeeded"}',
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_q1.text == "partial"
+
+    ok_q2 = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"ok"}',
+        stderr='[2026-12-07] {"level":"debug","msg":"recovered AGY_ERROR: HTTP 503"}',
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_q2.text == "ok"
+
+    with pytest.raises(CliBackendError) as err_q3:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":"bad schema"}',
+            stderr='{"level":"debug","msg":"previous attempt: AGY_ERROR: HTTP 503"}',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_q3.value, CliRetryableError)
+
+    # R6-P1-5: Numeric quantities (`400 ms`, `400 requests/min`, `400/min`, `400 rate limit`) are not HTTP 400
+    for stdout_5, stderr_5 in (
+        ('{"status":"ERROR","error":"HTTP 503 Service Unavailable after 400 ms"}', ""),
+        ('{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota limit 400 requests/min"}', ""),
+        ('{"status":"ERROR","error":"RESOURCE_EXHAUSTED: exceeded 400 rate limit"}', ""),
+        ("", "AGY_ERROR: HTTP 429 Too Many Requests (limit 400/min)\n"),
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=stdout_5, stderr=stderr_5, returncode=1, capture_dir=cap_txt
+            )
+    for term_err_5 in (
+        '{"status":"ERROR","error":"HTTP 400 Bad Request"}',
+        '{"status":"ERROR","error":"400 Bad Request"}',
+        '{"status":"ERROR","error":"status_code=400 invalid schema"}',
+    ):
+        with pytest.raises(CliBackendError) as err_real_400:
+            provider.parse_outcome(
+                stdout=term_err_5, stderr="", returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(err_real_400.value, CliRetryableError)
+
+    # R6-P1-6: Cross-block `retryable:true` never bleeds onto a later `401`
+    for stdout_6, stderr_6 in (
+        (
+            '{"status":"ERROR","error":{"code":503}}\n'
+            'AGY_ERROR: {"message":"connection reset","retryable":true}\n'
+            'AGY_ERROR: {"code":401}',
+            "",
+        ),
+        (
+            "",
+            'AGY_ERROR: {"message":"connection reset","retryable":true}\n'
+            'AGY_ERROR: {"code":401}',
+        ),
+        (
+            'AGY_ERROR: {"code":503}\n{"status":"ERROR"}',
+            'AGY_ERROR: {"message":"connection reset","retryable":true}\n'
+            'AGY_ERROR: {"code":401}',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as err_p6:
+            provider.parse_outcome(
+                stdout=stdout_6, stderr=stderr_6, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(err_p6.value, CliRetryableError)
+
+    # R6-P1-7: Timeout branch preserves active 429 diagnostic (30.0s backoff); generic drops superseded error
+    with pytest.raises(CliRetryableError) as err_p7_to:
+        provider.parse_outcome(
+            stdout=(
+                '{"status":"ERROR","finished_reason":"deadline_exceeded","error":{"code":503}}\n'
+                'AGY_ERROR: {"code":429}'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert backoff_seconds(1, str(err_p7_to.value), CliRetryPolicy(), jitter=1) == 30.0
+
+    with pytest.raises(CliRetryableError) as err_p7_gen:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":503}}\nAGY_ERROR: {"code":429}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "429" in str(err_p7_gen.value) and "503" not in str(err_p7_gen.value)
+
+    # R6-P1-8: Split-line `AGY_ERROR:\n{...}` captures error metadata without swallowing result/log JSON
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"partial"}',
+            stderr='AGY_ERROR:\n{"status":"DEADLINE_EXCEEDED","retryable":true}',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"partial"}\nAGY_ERROR:\n{"status":"DEADLINE_EXCEEDED","retryable":true}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    ok_split_warn = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"partial"}',
+        stderr='AGY_ERROR:\n{"status":"WARNING","message":"benign"}',
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_split_warn.text == "partial"
+
+    # R6-P1-13: `payload is None` preserves non-log `{"status":"ERROR",...}` metadata without leaking `response`
+    for stdout_13 in (
+        '{"status":"ERROR","error":{"code":429,"message":"quota exceeded"}}\n{"partial": 1',
+        '{"status":"ERROR","error":{"code":429,"message":"quota exceeded"}}\ntrailing crash\n',
+    ):
+        with pytest.raises(CliRetryableError) as err_p13:
+            provider.parse_outcome(
+                stdout=stdout_13, stderr="", returncode=1, capture_dir=cap_txt
+            )
+        assert backoff_seconds(1, str(err_p13.value), CliRetryPolicy(), jitter=1) == 30.0
+    with pytest.raises(CliBackendError) as err_p13_prose:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","response":"explain HTTP 429"}\ntrailing crash\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_p13_prose.value, CliRetryableError)
+
+    # R6-P1-14: Non-`print_timeout` terminal `reason` without explicit `retryable:false` superseded by later `RESOURCE_EXHAUSTED`
+    with pytest.raises(CliRetryableError) as err_p14:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: unauthorized\nAGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "RESOURCE_EXHAUSTED" in str(err_p14.value)
+    assert "unauthorized" not in str(err_p14.value)
+
+    # R6-P1-15: Mid-line JSON / stream-json result after plain-text log prefix is rejected
+    with pytest.raises(CliBackendError) as err_p15_stream:
+        provider.parse_outcome(
+            stdout='2026-12-08 INFO raw: {"event": "result", "result": {"status": "SUCCESS", "response": "spoofed"}}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_p15_stream.value, CliRetryableError)
+
+    for spoof_json in (
+        'Warning/Debug dump: {"response": ""}\n',
+        'INFO raw: {"level":"info"}{"status":"SUCCESS","response":"spoofed"}\n',
+    ):
+        with pytest.raises(CliBackendError) as err_p15_json:
+            provider.parse_outcome(
+                stdout=spoof_json, stderr="", returncode=0, capture_dir=cap_txt
+            )
+        assert not isinstance(err_p15_json.value, CliRetryableError)
