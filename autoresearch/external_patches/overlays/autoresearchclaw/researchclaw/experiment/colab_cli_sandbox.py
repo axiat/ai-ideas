@@ -184,21 +184,27 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
     return {ep for name, ep, _hw in _parse_session_entries(clean_stdout) if name == "?"}
 
 
+_PROXY_CRED_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#'\"<>)}\],:]+):([^/\s@?#'\"<>)}\],]+)@"
+)
 _COLAB_SECRET_RE = re.compile(
     r"("
     r"(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token[\"']?\s*[:=]\s*[\"']?"
-    r"|(?<![A-Za-z0-9_-])access_token[\"']?\s*[:=]\s*[\"']?"
-    r"|[?&]token="
-    r")([^&\s\"'<>)}\],]+)",
+    r"|(?<![A-Za-z0-9_-])x-goog-colab-token[\"']?\s*[:=]\s*[\"']?"
+    r"|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)[\"']?\s*[:=]\s*[\"']?"
+    r"|(?<![A-Za-z0-9_-])(?:Bearer|Basic)\s+"
+    r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
+    r")([^&\s\"'<>)}\],;]+)",
     re.IGNORECASE,
 )
 
 
 def _redact_colab_secrets(text: str | None) -> str:
-    """Redact Colab runtime proxy tokens and OAuth/query tokens from logs and results."""
+    """Redact Colab runtime proxy tokens, OAuth/query tokens, auth headers, and proxy credentials."""
     if not text:
         return ""
-    return _COLAB_SECRET_RE.sub(r"\1[REDACTED]", str(text))
+    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
+    return _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
 
 
 def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
@@ -934,7 +940,9 @@ class ColabCliSandbox:
                 "Install via `uv tool install google-colab-cli`.",
             )
         env = build_colab_cli_env(config)
-        proxy_used = env.get("HTTPS_PROXY") or env.get("https_proxy") or ""
+        proxy_used = _redact_colab_secrets(
+            env.get("HTTPS_PROXY") or env.get("https_proxy") or ""
+        )
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "sessions"]
@@ -1686,6 +1694,19 @@ class ColabCliSandbox:
             pre_entries is not None
             and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
         )
+        pre_eps = (
+            {ep for _name, ep, _hw in pre_entries}
+            if pre_entries is not None
+            else set()
+        )
+        refuse_unverified_named = bool(
+            pre_entries is None
+            and sess_name == self.config.session_name
+            and not self._ephemeral_state_file
+        )
+        raw_pre_list_ep = _read_session_endpoint_from_state_file(
+            self._state_file, sess_name
+        )
         post_entries = self._list_session_entries()
         if post_entries is None:
             if pre_has_sess:
@@ -1696,17 +1717,23 @@ class ColabCliSandbox:
                     sess_name,
                 )
                 return False
-            if (
-                pre_entries is None
-                and sess_name == self.config.session_name
-                and not self._ephemeral_state_file
-            ):
+            if refuse_unverified_named:
                 logger.warning(
                     "Timed-out `colab new -s %s` with both pre-snapshot and post-check unavailable; "
                     "refusing to queue potentially pre-existing named session for stop and rotating session name.",
                     sess_name,
                 )
                 return False
+            if raw_pre_list_ep and raw_pre_list_ep in pre_eps:
+                logger.warning(
+                    "Timed-out `colab new -s %s` and post-check `colab sessions` failed; "
+                    "state file endpoint %s was pre-existing so refusing to queue stop and rotating session name.",
+                    sess_name,
+                    raw_pre_list_ep,
+                )
+                return False
+            if raw_pre_list_ep:
+                self._session_endpoints[sess_name] = raw_pre_list_ep
             logger.warning(
                 "Timed-out `colab new -s %s` and post-check `colab sessions` failed; "
                 "conservatively queuing %s for stop and rotating session name.",
@@ -2025,11 +2052,22 @@ class ColabCliSandbox:
                         pre_entries is not None
                         and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
                     )
+                    pre_eps = (
+                        {ep for _name, ep, _hw in pre_entries}
+                        if pre_entries is not None
+                        else set()
+                    )
+                    refuse_unverified_named = bool(
+                        pre_entries is None
+                        and sess_name == self.config.session_name
+                        and not self._ephemeral_state_file
+                    )
                     if not pre_has_sess and _state_file_has_session(self._state_file, sess_name):
                         ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
-                        if ep:
-                            self._session_endpoints[sess_name] = ep
-                        self._record_pending_stop(sess_name)
+                        if not refuse_unverified_named and not (ep and ep in pre_eps):
+                            if ep:
+                                self._session_endpoints[sess_name] = ep
+                            self._record_pending_stop(sess_name)
                     elif not pre_has_sess:
                         try:
                             self._reconcile_timed_out_allocation(
@@ -2038,12 +2076,14 @@ class ColabCliSandbox:
                                 requested_hw=hw_val or "CPU",
                             )
                         except BaseException:
-                            if not (
-                                pre_entries is None
-                                and sess_name == self.config.session_name
-                                and not self._ephemeral_state_file
-                            ):
-                                self._record_pending_stop(sess_name)
+                            if not refuse_unverified_named:
+                                ep = _read_session_endpoint_from_state_file(
+                                    self._state_file, sess_name
+                                )
+                                if not (ep and ep in pre_eps):
+                                    if ep:
+                                        self._session_endpoints[sess_name] = ep
+                                    self._record_pending_stop(sess_name)
                     raise
 
                 if cp_new.returncode == 0:
@@ -2717,6 +2757,14 @@ class ColabCliSandbox:
                         elapsed_sec=elapsed,
                         metrics={},
                         timed_out=True,
+                    )
+                except OSError as exc:
+                    return SandboxResult(
+                        returncode=-1,
+                        stdout="",
+                        stderr=f"Colab exec failed: {_redact_colab_secrets(str(exc))}",
+                        elapsed_sec=time.monotonic() - t0,
+                        metrics={},
                     )
 
                 elapsed = time.monotonic() - t0

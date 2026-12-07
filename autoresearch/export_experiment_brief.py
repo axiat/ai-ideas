@@ -105,18 +105,24 @@ def cosci_db_from_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
     return data_dir / "co_scientist.db"
 
 
+def _normalize_db_path(path: pathlib.Path) -> pathlib.Path:
+    """Resolve parent directories while preserving the final path component (including symlinks)."""
+    exp = pathlib.Path(path).expanduser()
+    return (exp.parent.resolve() / exp.name) if exp.name else exp.resolve()
+
+
 def resolve_cosci_db_for_harness(harness: HarnessPlugin | str = "robomme") -> pathlib.Path:
     """Resolve `co_scientist.db` consistently from `plugin.coscientist_config_path()`."""
     plugin = load_harness(harness)
     cfg_path = plugin.coscientist_config_path()
     if cfg_path.is_file():
-        configured = cosci_db_from_config(cfg_path).expanduser().resolve()
+        configured = _normalize_db_path(cosci_db_from_config(cfg_path))
         if configured.is_file():
             return configured
-        if configured == DEFAULT_COSCI_DB.resolve() and LEGACY_COSCI_DB.is_file():
-            return LEGACY_COSCI_DB.resolve()
+        if configured == _normalize_db_path(DEFAULT_COSCI_DB) and LEGACY_COSCI_DB.is_file():
+            return _normalize_db_path(LEGACY_COSCI_DB)
         return configured
-    return resolve_default_cosci_db().expanduser().resolve()
+    return _normalize_db_path(resolve_default_cosci_db())
 
 
 def _load_cosci_artifact_record(data_dir: pathlib.Path, artifact_path: str) -> dict[str, Any]:
@@ -193,9 +199,9 @@ def export_from_coscientist(
 ) -> list[dict[str, Any]]:
     plugin = load_harness(harness)
     eff_cosci_db = (
-        pathlib.Path(cosci_db).expanduser().resolve()
+        _normalize_db_path(pathlib.Path(cosci_db))
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
+        else _normalize_db_path(resolve_cosci_db_for_harness(plugin))
     )
     if not eff_cosci_db.is_file():
         return []
@@ -227,7 +233,7 @@ def export_from_coscientist(
             mconn.close()
 
     norm_query = query.strip() if isinstance(query, str) and query.strip() else None
-    conn = sqlite3.connect(f"file:{eff_cosci_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{eff_cosci_db.as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         params: list[Any] = []

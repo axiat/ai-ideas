@@ -1625,10 +1625,18 @@ index 08073bf..c22e306 100644
          return ColabDriveSandbox(colab_cfg, workdir)
  
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
-index 768ad22..4a8cba1 100644
+index 768ad22..46c4468 100644
 --- a/researchclaw/experiment/ssh_sandbox.py
 +++ b/researchclaw/experiment/ssh_sandbox.py
-@@ -239,10 +239,45 @@ class SshRemoteSandbox:
+@@ -232,6 +232,7 @@ class SshRemoteSandbox:
+                 entry_point=entry_point,
+                 args=entry_args,
+                 env_overrides=env_overrides,
++                run_tag=run_id,
+             )
+         else:
+             exec_cmd = self._build_bare_exec_cmd(
+@@ -239,10 +240,51 @@ class SshRemoteSandbox:
                  entry_point=entry_point,
                  args=entry_args,
                  env_overrides=env_overrides,
@@ -1636,8 +1644,14 @@ index 768ad22..4a8cba1 100644
              )
  
 +        run_tag_q = shlex.quote(f"RC_SSH_RUN_TAG={run_id}")
++        docker_cleanup_prefix = (
++            f"docker rm -f {shlex.quote(run_id)} >/dev/null 2>&1 || true; "
++            if cfg.use_docker
++            else ""
++        )
 +        cleanup_cmd = (
-+            f'_rd=$(readlink -f {remote_dir_q} 2>/dev/null || printf %s {remote_dir_q}); '
++            docker_cleanup_prefix
++            + f'_rd=$(readlink -f {remote_dir_q} 2>/dev/null || printf %s {remote_dir_q}); '
 +            f'_tag={run_tag_q}; '
 +            'set --; '
 +            'for d in /proc/[0-9]*; do '
@@ -1675,7 +1689,7 @@ index 768ad22..4a8cba1 100644
          elapsed = time.monotonic() - start
  
          timed_out = result.timed_out
-@@ -250,9 +285,6 @@ class SshRemoteSandbox:
+@@ -250,9 +292,6 @@ class SshRemoteSandbox:
          # 5. Parse metrics from stdout
          metrics = parse_metrics(result.stdout)
  
@@ -1685,7 +1699,7 @@ index 768ad22..4a8cba1 100644
          return SandboxResult(
              returncode=result.returncode,
              stdout=result.stdout,
-@@ -269,6 +301,7 @@ class SshRemoteSandbox:
+@@ -269,6 +308,7 @@ class SshRemoteSandbox:
          entry_point: str,
          args: list[str] | None = None,
          env_overrides: dict[str, str] | None = None,
@@ -1693,7 +1707,7 @@ index 768ad22..4a8cba1 100644
      ) -> str:
          """Build command to run Python directly on remote host (with basic sandboxing)."""
          cfg = self.config
-@@ -278,36 +311,51 @@ class SshRemoteSandbox:
+@@ -278,36 +318,51 @@ class SshRemoteSandbox:
          arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
          arg_suffix = f" {arg_text}" if arg_text else ""
          _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1748,22 +1762,52 @@ index 768ad22..4a8cba1 100644
              f"cd {rd} && "
 -            f"if command -v unshare >/dev/null 2>&1; then "
 -            f"HOME={rd} "
-+            f"{home_prefix}"
-             f"{gpu_env}"
-             f"{env_prefix}"
+-            f"{gpu_env}"
+-            f"{env_prefix}"
 -            f"unshare --net {py} -u {ep}{arg_suffix}; "
 -            f"else "
 -            f"echo 'WARNING: unshare not available, running without network isolation' >&2; "
 -            f"HOME={rd} "
--            f"{gpu_env}"
--            f"{env_prefix}"
++            f"{home_prefix}"
+             f"{gpu_env}"
+             f"{env_prefix}"
 -            f"{py} -u {ep}{arg_suffix}; "
 -            f"fi"
 +            f"{py} -u {ep}{arg_suffix}"
          )
  
      def _build_docker_exec_cmd(
-@@ -350,11 +398,19 @@ class SshRemoteSandbox:
+@@ -317,6 +372,7 @@ class SshRemoteSandbox:
+         entry_point: str,
+         args: list[str] | None = None,
+         env_overrides: dict[str, str] | None = None,
++        run_tag: str | None = None,
+     ) -> str:
+         """Build command to run inside a Docker container on the remote host.
+ 
+@@ -325,8 +381,10 @@ class SshRemoteSandbox:
+         to the host filesystem beyond the experiment directory.
+         """
+         cfg = self.config
+-        parts = [
+-            "docker", "run", "--rm",
++        parts = ["docker", "run", "--rm"]
++        if run_tag:
++            parts.extend(["--name", shlex.quote(run_tag)])
++        parts.extend([
+             "-v", f"{shlex.quote(remote_dir)}:/workspace",
+             "-w", "/workspace",
+             # BUG-DA8-14: Mirror local Docker sandbox security hardening
+@@ -335,7 +393,7 @@ class SshRemoteSandbox:
+             "-e", "MPLCONFIGDIR=/tmp/matplotlib",
+             f"--memory={cfg.docker_memory_limit_mb}m",
+             f"--shm-size={cfg.docker_shm_size_mb}m",
+-        ]
++        ])
+ 
+         # Network isolation
+         if cfg.docker_network_policy == "none":
+@@ -350,11 +408,21 @@ class SshRemoteSandbox:
              parts.extend(["--gpus", "all"])
  
          _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1780,6 +1824,8 @@ index 768ad22..4a8cba1 100644
 +            for name, value in env_overrides.items():
 +                if value is not None:
 +                    docker_env[name] = str(value)
++        if run_tag:
++            docker_env["RC_SSH_RUN_TAG"] = run_tag
 +        for name, value in sorted(docker_env.items()):
 +            if not _SAFE_ENV.match(name):
 +                continue
@@ -1788,7 +1834,7 @@ index 768ad22..4a8cba1 100644
          parts.append(shlex.quote(cfg.docker_image))
          parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..95a6cd5 100644
+index 20f0336..612c390 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,23 @@ Key advantage: a single persistent session maintains context across all
@@ -1847,7 +1893,7 @@ index 20f0336..95a6cd5 100644
  
  
  @dataclass
-@@ -43,6 +75,10 @@ class ACPConfig:
+@@ -43,20 +75,113 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -1855,12 +1901,125 @@ index 20f0336..95a6cd5 100644
 +    model: str = ""
 +    args: tuple[str, ...] = ()
 +    keep_session: bool = False
++
++
++def _resolve_host_home() -> Path | None:
++    """Resolve real host home directory, handling Python 3.13 `HOME=''` via `pwd` fallback."""
++    if os.environ.get("HOME") == "":
++        try:
++            import pwd
++
++            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
++            return Path(pw_dir) if pw_dir else None
++        except (ImportError, KeyError, AttributeError, OSError):
++            return None
++    try:
++        return Path.home()
++    except RuntimeError:
++        try:
++            import pwd
++
++            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
++            return Path(pw_dir) if pw_dir else None
++        except (ImportError, KeyError, AttributeError, OSError):
++            return None
++
++
++def _expand_user_path(raw: str) -> str:
++    """Expand leading `~` safely even when `HOME=''` under Python 3.13."""
++    if raw == "~" or raw.startswith(("~/", f"~{os.sep}")):
++        if os.environ.get("HOME") == "":
++            host_home = _resolve_host_home()
++            if host_home is not None:
++                suffix = raw[2:] if len(raw) > 1 else ""
++                return str(host_home / suffix) if suffix else str(host_home)
++    return os.path.expanduser(raw)
++
++
++def _resolve_executable_path(cmd: str) -> str | None:
++    """Resolve an executable file path (`~/...`, relative, absolute, or PATH lookup)."""
++    raw = (cmd or "").strip()
++    if not raw:
++        return None
++    expanded = _expand_user_path(raw)
++    has_sep = (
++        os.path.isabs(expanded)
++        or os.sep in expanded
++        or (os.altsep is not None and os.altsep in expanded)
++    )
++    if has_sep:
++        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
++            return os.path.abspath(expanded)
++        return None
++    found = shutil.which(expanded)
++    if found and os.path.isfile(found) and os.access(found, os.X_OK):
++        return os.path.abspath(found)
++    return None
++
++
++def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
++    """Terminate and unconditionally SIGKILL + reap a subprocess started in its own session."""
++    if proc.poll() is None:
++        if hasattr(os, "killpg"):
++            try:
++                os.killpg(proc.pid, signal.SIGTERM)
++            except ProcessLookupError:
++                pass
++            except OSError:
++                try:
++                    proc.terminate()
++                except Exception:  # noqa: BLE001
++                    pass
++        else:
++            try:
++                proc.terminate()
++            except Exception:  # noqa: BLE001
++                pass
++        try:
++            proc.wait(timeout=2)
++        except Exception:  # noqa: BLE001
++            pass
++    if hasattr(os, "killpg"):
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++        except OSError:
++            pass
++    if proc.poll() is None:
++        try:
++            proc.kill()
++        except Exception:  # noqa: BLE001
++            pass
++    try:
++        proc.wait(timeout=5)
++    except Exception:  # noqa: BLE001
++        pass
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +111,18 @@ class ACPClient:
+     """Find the acpx binary — check PATH, then OpenClaw's plugin directory."""
+-    found = shutil.which("acpx")
++    found = _resolve_executable_path("acpx")
+     if found:
+         return found
+     # Check OpenClaw's bundled acpx plugin
+-    openclaw_acpx = os.path.expanduser(
+-        "~/.openclaw/extensions/acpx/node_modules/.bin/acpx"
+-    )
+-    if os.path.isfile(openclaw_acpx) and os.access(openclaw_acpx, os.X_OK):
+-        return openclaw_acpx
+-    return None
++    return _resolve_executable_path("~/.openclaw/extensions/acpx/node_modules/.bin/acpx")
+ 
+ 
+ class ACPClient:
+@@ -73,8 +198,20 @@ class ACPClient:
+ 
+     def __init__(self, acp_config: ACPConfig) -> None:
          self.config = acp_config
-         self._acpx: str | None = acp_config.acpx_command or None
+-        self._acpx: str | None = acp_config.acpx_command or None
++        self._acpx: str | None = None
          self._session_ready = False
 +        self._stdio_proc: subprocess.Popen[str] | None = None
 +        self._stdio_queue: queue.Queue[str | None] | None = None
@@ -1877,7 +2036,7 @@ index 20f0336..95a6cd5 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +134,34 @@ class ACPClient:
+@@ -86,13 +223,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -1916,7 +2075,7 @@ index 20f0336..95a6cd5 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +193,99 @@ class ACPClient:
+@@ -124,37 +282,366 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -1954,19 +2113,37 @@ index 20f0336..95a6cd5 100644
              finish_reason="stop",
          )
  
++    def _resolve_agent_path(self) -> str | None:
++        return _resolve_executable_path(self.config.agent)
++
++    def _acpx_agent_arg(self) -> str:
++        raw = (self.config.agent or "").strip()
++        if not raw:
++            return raw
++        expanded = _expand_user_path(raw)
++        has_sep = (
++            os.path.isabs(expanded)
++            or os.sep in expanded
++            or (os.altsep is not None and os.altsep in expanded)
++        )
++        if has_sep:
++            resolved = _resolve_executable_path(raw)
++            return resolved if resolved else os.path.abspath(expanded)
++        return raw
++
 +    def _is_agy_agent(self) -> bool:
-+        agent = os.path.expanduser(self.config.agent)
++        raw = (self.config.agent or "").strip()
++        if not raw:
++            return False
++        agent = _expand_user_path(raw)
 +        if os.path.basename(agent) == "agy":
 +            return True
-+        resolved = shutil.which(agent) if not os.path.isabs(agent) else agent
-+        if not resolved and os.path.exists(agent):
-+            resolved = agent
++        resolved = self._resolve_agent_path()
 +        if not resolved:
 +            return False
-+        abs_resolved = os.path.abspath(resolved)
 +        return (
-+            os.path.basename(abs_resolved) == "agy"
-+            or os.path.basename(os.path.realpath(abs_resolved)) == "agy"
++            os.path.basename(resolved) == "agy"
++            or os.path.basename(os.path.realpath(resolved)) == "agy"
 +        )
 +
 +    @staticmethod
@@ -1996,7 +2173,7 @@ index 20f0336..95a6cd5 100644
 -        """Check that acpx and the agent are available."""
 +        """Check that the ACP transport and agent are available."""
 +        agent = self.config.agent
-+        agent_path = shutil.which(agent) if not os.path.isabs(agent) else (agent if os.access(agent, os.X_OK) else None)
++        agent_path = self._resolve_agent_path()
 +        if not agent_path:
 +            return False, f"ACP agent CLI not found: {agent!r} (not on PATH)"
 +        if self._is_stdio_mode():
@@ -2004,7 +2181,11 @@ index 20f0336..95a6cd5 100644
 +                self._ensure_stdio_session(model=self.config.model)
 +                return True, f"OK - Native stdio ACP session ready ({agent}, model={self._stdio_active_model or 'default'})"
 +            except Exception as exc:  # noqa: BLE001
++                self.close()
 +                return False, f"Native stdio ACP session init failed: {exc}"
++            except BaseException:
++                self.close()
++                raise
 +        if self._is_agy_agent():
 +            return (
 +                False,
@@ -2023,10 +2204,14 @@ index 20f0336..95a6cd5 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -153,8 +293,230 @@ class ACPClient:
+             return True, f"OK - ACP session ready ({agent} via acpx)"
          except Exception as exc:  # noqa: BLE001
++            self.close()
              return False, f"ACP session init failed: {exc}"
- 
++        except BaseException:
++            self.close()
++            raise
++
 +    def _cleanup_stdio_gemini_dir(self) -> None:
 +        iso_dir = self._stdio_gemini_dir
 +        iso_home = self._stdio_agy_home
@@ -2050,17 +2235,19 @@ index 20f0336..95a6cd5 100644
 +        iso_app.mkdir(mode=0o700, parents=True, exist_ok=True)
 +        iso_cfg = iso_root / "config"
 +        iso_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
-+        home_gemini = Path.home() / ".gemini"
-+        home_app = home_gemini / "antigravity-cli"
-+        for fname in _AGY_ACP_AUTH_FILES:
-+            for src_base, dst_base in ((home_gemini, iso_root), (home_app, iso_app)):
-+                src_fp = src_base / fname
-+                dst_fp = dst_base / fname
-+                if src_fp.exists() and not dst_fp.exists():
-+                    try:
-+                        dst_fp.symlink_to(src_fp)
-+                    except OSError:
-+                        pass
++        host_home = _resolve_host_home()
++        if host_home is not None:
++            home_gemini = host_home / ".gemini"
++            home_app = home_gemini / "antigravity-cli"
++            for fname in _AGY_ACP_AUTH_FILES:
++                for src_base, dst_base in ((home_gemini, iso_root), (home_app, iso_app)):
++                    src_fp = src_base / fname
++                    dst_fp = dst_base / fname
++                    if src_fp.exists() and not dst_fp.exists():
++                        try:
++                            dst_fp.symlink_to(src_fp)
++                        except OSError:
++                            pass
 +        strict_config = {
 +            "userSettings": {
 +                "globalPermissionGrants": {
@@ -2090,20 +2277,28 @@ index 20f0336..95a6cd5 100644
 +    def _create_isolated_agy_gemini_dir(cls) -> str:
 +        """Create a private temporary `--gemini-dir` outside `cwd` for `agy acp`."""
 +        iso_root = Path(tempfile.mkdtemp(prefix="rc_acp_gemini_"))
-+        cls._populate_isolated_agy_gemini_dir(iso_root)
-+        return str(iso_root)
++        try:
++            cls._populate_isolated_agy_gemini_dir(iso_root)
++            return str(iso_root)
++        except BaseException:
++            shutil.rmtree(iso_root, ignore_errors=True)
++            raise
 +
 +    @classmethod
 +    def _create_isolated_agy_home(cls) -> tuple[str, str]:
 +        """Create an isolated temp `HOME` containing strict `.gemini` so host hooks/plugins cannot load."""
 +        iso_home = Path(tempfile.mkdtemp(prefix="rc_acp_home_"))
 +        try:
-+            os.chmod(iso_home, 0o700)
-+        except OSError:
-+            pass
-+        iso_gemini = iso_home / ".gemini"
-+        cls._populate_isolated_agy_gemini_dir(iso_gemini)
-+        return str(iso_home), str(iso_gemini)
++            try:
++                os.chmod(iso_home, 0o700)
++            except OSError:
++                pass
++            iso_gemini = iso_home / ".gemini"
++            cls._populate_isolated_agy_gemini_dir(iso_gemini)
++            return str(iso_home), str(iso_gemini)
++        except BaseException:
++            shutil.rmtree(iso_home, ignore_errors=True)
++            raise
 +
 +    @staticmethod
 +    def _enforce_agy_isolation_args(
@@ -2144,7 +2339,7 @@ index 20f0336..95a6cd5 100644
 +        if iso_gemini is not None:
 +            cleaned.extend(["--gemini-dir", iso_gemini])
 +        return tuple(cleaned + tail_args)
-+
+ 
      def close(self) -> None:
 -        """Close the acpx session."""
 +        """Close the ACP session (stdio or acpx)."""
@@ -2255,15 +2450,27 @@ index 20f0336..95a6cd5 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -165,6 +527,7 @@ class ACPClient:
+@@ -163,8 +650,9 @@ class ACPClient:
+         try:
+             subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
-                  self.config.agent, "sessions", "close",
+-                 self.config.agent, "sessions", "close",
++                 self._acpx_agent_arg(), "sessions", "close",
                   self.config.session_name],
 +                env=self._scrubbed_env(),
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=15,
              )
-@@ -205,6 +568,440 @@ class ACPClient:
+@@ -199,12 +687,455 @@ class ACPClient:
+         """Resolve the acpx binary path (cached)."""
+         if self._acpx:
+             return self._acpx
++        if self.config.acpx_command:
++            self._acpx = _resolve_executable_path(self.config.acpx_command)
++            return self._acpx
+         self._acpx = _find_acpx()
+         return self._acpx
+ 
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -2463,11 +2670,9 @@ index 20f0336..95a6cd5 100644
 +        if self._stdio_proc is not None and self._stdio_proc.poll() is None:
 +            return
 +        self.close()
-+        agent = os.path.expanduser(self.config.agent)
-+        agent_bin = shutil.which(agent) if not os.path.isabs(agent) else agent
++        agent_bin = self._resolve_agent_path()
 +        if not agent_bin:
 +            raise RuntimeError(f"ACP agent binary not found: {self.config.agent!r}")
-+        agent_bin = os.path.abspath(agent_bin)
 +
 +        is_agy = (
 +            self._is_agy_agent()
@@ -2475,54 +2680,53 @@ index 20f0336..95a6cd5 100644
 +            or os.path.basename(os.path.realpath(agent_bin)) == "agy"
 +        )
 +        extra_env: dict[str, str] = {}
-+        if is_agy:
-+            iso_home, iso_gemini = self._create_isolated_agy_home()
-+            self._stdio_agy_home = iso_home
-+            iso_cwd = tempfile.mkdtemp(prefix="rc_acp_cwd_")
-+            try:
-+                os.chmod(iso_cwd, 0o700)
-+            except OSError:
-+                pass
-+            self._stdio_agy_cwd = iso_cwd
-+            extra_env["HOME"] = iso_home
-+            if not self.config.args:
-+                self._stdio_gemini_dir = iso_gemini
-+                default_args: tuple[str, ...] = (
-+                    "acp",
-+                    "--stdio",
-+                    "--sandbox",
-+                    "--include-default-customizations=false",
-+                    "--gemini-dir",
-+                    iso_gemini,
-+                )
-+            else:
-+                raw_args = list(self.config.args)
-+                dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
-+                flag_args = raw_args[:dash_idx]
-+                has_gemini_dir = any(
-+                    a in ("--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir")
-+                    or a.startswith(
-+                        ("--gemini-dir=", "--gemini_dir=", "-gemini-dir=", "-gemini_dir=")
-+                    )
-+                    for a in flag_args
-+                )
-+                if has_gemini_dir:
-+                    default_args = self._enforce_agy_isolation_args(
-+                        raw_args, iso_gemini=None
++        try:
++            if is_agy:
++                iso_home, iso_gemini = self._create_isolated_agy_home()
++                self._stdio_agy_home = iso_home
++                iso_cwd = tempfile.mkdtemp(prefix="rc_acp_cwd_")
++                self._stdio_agy_cwd = iso_cwd
++                try:
++                    os.chmod(iso_cwd, 0o700)
++                except OSError:
++                    pass
++                extra_env["HOME"] = iso_home
++                if not self.config.args:
++                    self._stdio_gemini_dir = iso_gemini
++                    default_args: tuple[str, ...] = (
++                        "acp",
++                        "--stdio",
++                        "--sandbox",
++                        "--include-default-customizations=false",
++                        "--gemini-dir",
++                        iso_gemini,
 +                    )
 +                else:
-+                    self._stdio_gemini_dir = iso_gemini
-+                    default_args = self._enforce_agy_isolation_args(
-+                        raw_args, iso_gemini=iso_gemini
++                    raw_args = list(self.config.args)
++                    dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
++                    flag_args = raw_args[:dash_idx]
++                    has_gemini_dir = any(
++                        a in ("--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir")
++                        or a.startswith(
++                            ("--gemini-dir=", "--gemini_dir=", "-gemini-dir=", "-gemini_dir=")
++                        )
++                        for a in flag_args
 +                    )
-+        else:
-+            default_args = self.config.args or ("acp", "--stdio")
-+        cmd = [agent_bin, *default_args]
-+        env = self._scrubbed_env(extra_env or None)
-+        cwd = self._stdio_agy_cwd if (is_agy and self._stdio_agy_cwd) else self._abs_cwd()
-+        os.makedirs(cwd, exist_ok=True)
-+
-+        try:
++                    if has_gemini_dir:
++                        default_args = self._enforce_agy_isolation_args(
++                            raw_args, iso_gemini=None
++                        )
++                    else:
++                        self._stdio_gemini_dir = iso_gemini
++                        default_args = self._enforce_agy_isolation_args(
++                            raw_args, iso_gemini=iso_gemini
++                        )
++            else:
++                default_args = self.config.args or ("acp", "--stdio")
++            cmd = [agent_bin, *default_args]
++            env = self._scrubbed_env(extra_env or None)
++            cwd = self._stdio_agy_cwd if (is_agy and self._stdio_agy_cwd) else self._abs_cwd()
++            os.makedirs(cwd, exist_ok=True)
 +            proc = subprocess.Popen(
 +                cmd,
 +                cwd=cwd,
@@ -2536,7 +2740,7 @@ index 20f0336..95a6cd5 100644
 +                bufsize=1,
 +                start_new_session=True,
 +            )
-+        except Exception:
++        except BaseException:
 +            self._cleanup_stdio_gemini_dir()
 +            raise
 +        q: queue.Queue[str | None] = queue.Queue()
@@ -2587,31 +2791,40 @@ index 20f0336..95a6cd5 100644
 +            raise
 +
 +    def _open_stdio_session(self, *, model: str = "") -> str:
++        was_running = self._stdio_proc is not None and self._stdio_proc.poll() is None
 +        self._ensure_stdio_proc()
-+        cwd = self._stdio_agy_cwd or self._abs_cwd()
-+        sres, _ = self._stdio_rpc(
-+            "session/new",
-+            {"cwd": cwd, "mcpServers": []},
-+            timeout_sec=30,
-+        )
-+        sid = str(sres.get("sessionId") or "")
-+        if not sid:
-+            raise RuntimeError(f"ACP session/new returned no sessionId: {sres}")
-+        cur_model = str((sres.get("models") or {}).get("currentModelId") or "")
-+        target_model = model or self.config.model
-+        if target_model and target_model != cur_model:
-+            try:
-+                self._stdio_rpc(
-+                    "session/set_model",
-+                    {"sessionId": sid, "modelId": target_model},
-+                    timeout_sec=30,
-+                )
-+            except Exception:
-+                self._close_stdio_session_id(sid)
-+                raise
-+            cur_model = target_model
-+        self._stdio_active_model = cur_model
-+        return sid
++        try:
++            cwd = self._stdio_agy_cwd or self._abs_cwd()
++            sres, _ = self._stdio_rpc(
++                "session/new",
++                {"cwd": cwd, "mcpServers": []},
++                timeout_sec=30,
++            )
++            sid = str(sres.get("sessionId") or "")
++            if not sid:
++                raise RuntimeError(f"ACP session/new returned no sessionId: {sres}")
++            cur_model = str((sres.get("models") or {}).get("currentModelId") or "")
++            target_model = model or self.config.model
++            if target_model and target_model != cur_model:
++                try:
++                    self._stdio_rpc(
++                        "session/set_model",
++                        {"sessionId": sid, "modelId": target_model},
++                        timeout_sec=30,
++                    )
++                except BaseException:
++                    self._close_stdio_session_id(sid)
++                    raise
++                cur_model = target_model
++            self._stdio_active_model = cur_model
++            return sid
++        except Exception:
++            if not was_running:
++                self.close()
++            raise
++        except BaseException:
++            self.close()
++            raise
 +
 +    def _close_stdio_session_id(self, sid: str) -> None:
 +        if not sid or self._stdio_proc is None or self._stdio_proc.poll() is not None:
@@ -2704,7 +2917,7 @@ index 20f0336..95a6cd5 100644
      def _ensure_session(self) -> None:
          """Find or create the named acpx session.
  
-@@ -215,15 +1012,18 @@ class ACPClient:
+@@ -215,15 +1146,19 @@ class ACPClient:
          """
          if self._session_ready:
              return
@@ -2714,32 +2927,40 @@ index 20f0336..95a6cd5 100644
              raise RuntimeError("acpx not found")
  
 +        acpx_env = self._scrubbed_env()
++        agent_arg = self._acpx_agent_arg()
          # Use 'ensure' which finds existing or creates new
          result = subprocess.run(
              [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
-              self.config.agent, "sessions", "ensure",
+-             self.config.agent, "sessions", "ensure",
++             agent_arg, "sessions", "ensure",
               "--name", self.config.session_name],
 +            env=acpx_env,
              capture_output=True, text=True, encoding="utf-8",
              errors="replace", timeout=30,
          )
-@@ -233,6 +1033,7 @@ class ACPClient:
+@@ -231,8 +1166,9 @@ class ACPClient:
+             # Fall back to 'new'
+             result = subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
-                  self.config.agent, "sessions", "new",
+-                 self.config.agent, "sessions", "new",
++                 agent_arg, "sessions", "new",
                   "--name", self.config.session_name],
 +                env=acpx_env,
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=30,
              )
-@@ -257,6 +1058,7 @@ class ACPClient:
+@@ -255,8 +1191,9 @@ class ACPClient:
+             subprocess.run(
+                 [acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
                   "--ttl", "0", "--cwd", self._abs_cwd(),
-                  self.config.agent, "-s", self.config.session_name,
+-                 self.config.agent, "-s", self.config.session_name,
++                 agent_arg, "-s", self.config.session_name,
                   _warmup],
 +                env=acpx_env,
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=60,
              )
-@@ -317,6 +1119,7 @@ class ACPClient:
+@@ -317,6 +1254,7 @@ class ACPClient:
          # or OpenAlex API responses — subprocess.run() rejects \x00 because
          # the underlying C execve() treats it as a string terminator.
          prompt = prompt.replace("\x00", "")
@@ -2747,14 +2968,184 @@ index 20f0336..95a6cd5 100644
  
          acpx = self._resolve_acpx()
          if not acpx:
-@@ -410,6 +1213,7 @@ class ACPClient:
+@@ -399,32 +1337,27 @@ class ACPClient:
+         """Run an ACP subprocess with periodic heartbeat logging.
+ 
+         Instead of a silent blocking ``subprocess.run``, this uses ``Popen``
+-        with a background reader thread and logs a progress heartbeat every
+-        30 seconds so the user knows the agent is still working.
++        with background reader/writer threads and logs a progress heartbeat
++        every 30 seconds so the user knows the agent is still working.
+ 
+-        When *input_data* is provided, it is written to the process's stdin
+-        (used for ``-f -`` stdin-pipe transport).
++        When *input_data* is provided, it is written asynchronously on a
++        daemon thread (preventing large stdin pipe deadlocks while stdout and
++        stderr are drained concurrently).
+         """
+-        timeout = self.config.timeout_sec
+-        heartbeat_interval = 30  # seconds
++        timeout = max(0.05, float(self.config.timeout_sec))
++        heartbeat_interval = 30.0  # seconds
  
          proc = subprocess.Popen(
              cmd,
+-            stdin=subprocess.PIPE if input_data else None,
 +            env=self._scrubbed_env(),
-             stdin=subprocess.PIPE if input_data else None,
++            stdin=subprocess.PIPE if input_data is not None else None,
              stdout=subprocess.PIPE,
              stderr=subprocess.PIPE,
+             encoding="utf-8",
+             errors="replace",
++            start_new_session=True,
+         )
+ 
+-        # Write stdin data and close immediately so the process can read it.
+-        if input_data and proc.stdin:
+-            try:
+-                proc.stdin.write(input_data)
+-                proc.stdin.close()
+-            except OSError:
+-                pass
+-
+         stdout_chunks: list[str] = []
+         stderr_chunks: list[str] = []
+ 
+@@ -435,34 +1368,95 @@ class ACPClient:
+             except Exception:  # noqa: BLE001
+                 pass
+ 
++        def _writer(stream: Any, payload: str) -> None:
++            try:
++                if payload:
++                    stream.write(payload)
++                    stream.flush()
++            except OSError:
++                pass
++            finally:
++                try:
++                    stream.close()
++                except OSError:
++                    pass
++
+         t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks), daemon=True)
+         t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks), daemon=True)
+-        t_out.start()
+-        t_err.start()
++        t_in: threading.Thread | None = None
++        cleaned = False
++
++        def _join_and_close(join_timeout: float) -> None:
++            for thread in (t_in, t_out, t_err):
++                if thread is not None and thread.is_alive():
++                    thread.join(timeout=join_timeout)
++            for stream, thread in (
++                (proc.stdin, t_in),
++                (proc.stdout, t_out),
++                (proc.stderr, t_err),
++            ):
++                if stream is not None and (thread is None or not thread.is_alive()):
++                    try:
++                        stream.close()
++                    except Exception:  # noqa: BLE001
++                        pass
+ 
+-        start = time.monotonic()
+-        while True:
+-            try:
+-                proc.wait(timeout=heartbeat_interval)
+-                break  # process finished
+-            except subprocess.TimeoutExpired:
+-                elapsed = time.monotonic() - start
+-                if elapsed >= timeout:
+-                    proc.kill()
+-                    t_out.join(timeout=5)
+-                    t_err.join(timeout=5)
++        try:
++            t_out.start()
++            t_err.start()
++            if input_data is not None and proc.stdin is not None:
++                t_in = threading.Thread(
++                    target=_writer, args=(proc.stdin, input_data), daemon=True
++                )
++                t_in.start()
++
++            start = time.monotonic()
++            deadline = start + timeout
++            next_heartbeat = start + heartbeat_interval
++            while True:
++                now = time.monotonic()
++                remaining = deadline - now
++                if remaining <= 0:
++                    _terminate_proc_group(proc)
++                    cleaned = True
++                    _join_and_close(2.0)
+                     raise subprocess.TimeoutExpired(
+-                        cmd, timeout,
++                        cmd,
++                        self.config.timeout_sec,
+                         output="".join(stdout_chunks),
+                         stderr="".join(stderr_chunks),
+                     )
+-                logger.info(
+-                    "%s still running... %.0fs elapsed (timeout: %ds)",
+-                    label, elapsed, timeout,
+-                )
+-
+-        t_out.join(timeout=5)
+-        t_err.join(timeout=5)
++                wait_slice = min(remaining, max(0.05, next_heartbeat - now))
++                try:
++                    proc.wait(timeout=wait_slice)
++                    break  # process finished
++                except subprocess.TimeoutExpired:
++                    now = time.monotonic()
++                    if now >= deadline:
++                        _terminate_proc_group(proc)
++                        cleaned = True
++                        _join_and_close(2.0)
++                        raise subprocess.TimeoutExpired(
++                            cmd,
++                            self.config.timeout_sec,
++                            output="".join(stdout_chunks),
++                            stderr="".join(stderr_chunks),
++                        ) from None
++                    if now >= next_heartbeat:
++                        logger.info(
++                            "%s still running... %.0fs elapsed (timeout: %ds)",
++                            label,
++                            now - start,
++                            self.config.timeout_sec,
++                        )
++                        next_heartbeat = now + heartbeat_interval
++        except BaseException:
++            if not cleaned:
++                _terminate_proc_group(proc)
++                _join_and_close(1.0)
++            raise
++
++        _join_and_close(5.0)
+ 
+         return subprocess.CompletedProcess(
+             args=cmd,
+@@ -476,7 +1470,7 @@ class ACPClient:
+         cmd = [
+             acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
+             "--ttl", "0", "--cwd", self._abs_cwd(),
+-            self.config.agent, "-s", self.config.session_name, prompt,
++            self._acpx_agent_arg(), "-s", self.config.session_name, prompt,
+         ]
+         try:
+             result = self._run_acp_with_heartbeat(cmd, label="ACP prompt (cli)")
+@@ -496,7 +1490,7 @@ class ACPClient:
+         cmd = [
+             acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
+             "--ttl", "0", "--cwd", self._abs_cwd(),
+-            self.config.agent, "-s", self.config.session_name,
++            self._acpx_agent_arg(), "-s", self.config.session_name,
+             "-f", "-",
+         ]
+         try:
 diff --git a/researchclaw/pipeline/runner.py b/researchclaw/pipeline/runner.py
 index 2e58835..6b05e2f 100644
 --- a/researchclaw/pipeline/runner.py

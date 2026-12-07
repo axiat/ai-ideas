@@ -15,19 +15,24 @@ Enforces four invariants:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as dt
+import functools
 import hashlib
 import importlib.util
 import json
 import math
 import os
 import pathlib
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, TypeVar
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -41,6 +46,38 @@ DEFAULT_SEEDS = (7, 42)
 MAX_CANDIDATE_PARAMS = 4_000_000
 CAUSALITY_ATOL = 1e-5
 MAX_CPU_FW_BW_MS = 600.0
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+@contextlib.contextmanager
+def _scoped_sigterm_exit() -> Iterator[None]:
+    """Convert SIGTERM to SystemExit(143) on the main thread so `finally:` cleanup runs."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    if prev_handler is signal.SIG_IGN:
+        yield
+        return
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
+def _with_scoped_sigterm_exit(fn: _F) -> _F:
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _scoped_sigterm_exit():
+            return fn(*args, **kwargs)
+
+    return _wrapped  # type: ignore[return-value]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -624,22 +661,25 @@ def run_feature_proxy(
             torch.manual_seed(seed)
             np.random.seed(seed)
             model = cls_fn().to(device)
-            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-            rng = np.random.default_rng(seed)
+            trainable_params = [p for p in model.parameters() if p.requires_grad]
+            if trainable_params:
+                opt = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=1e-4)
+                rng = np.random.default_rng(seed)
 
-            model.train()
-            for _ in range(epochs):
-                order = rng.permutation(len(train_gpu))
-                for idx_batch in np.array_split(order, max(1, len(train_gpu) // 8)):
-                    opt.zero_grad(set_to_none=True)
-                    batch_loss = torch.zeros((), device=device)
-                    for idx in idx_batch:
-                        ep_t = train_gpu[int(idx)]
-                        pred = model(ep_t["pooled_vis"], ep_t["states"], ep_t["demo_mask"])
-                        batch_loss = batch_loss + _masked_mse(pred, ep_t)
-                    (batch_loss / max(1, len(idx_batch))).backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    opt.step()
+                model.train()
+                for _ in range(epochs):
+                    order = rng.permutation(len(train_gpu))
+                    for idx_batch in np.array_split(order, max(1, len(train_gpu) // 8)):
+                        opt.zero_grad(set_to_none=True)
+                        batch_loss = torch.zeros((), device=device)
+                        for idx in idx_batch:
+                            ep_t = train_gpu[int(idx)]
+                            pred = model(ep_t["pooled_vis"], ep_t["states"], ep_t["demo_mask"])
+                            batch_loss = batch_loss + _masked_mse(pred, ep_t)
+                        if batch_loss.requires_grad:
+                            (batch_loss / max(1, len(idx_batch))).backward()
+                            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                            opt.step()
 
             model.eval()
             val_losses: list[float] = []
@@ -772,6 +812,7 @@ def _is_local_tcp_listening(port: int, log_path: pathlib.Path) -> bool:
     return False
 
 
+@_with_scoped_sigterm_exit
 def run_sim_proxy(
     *,
     output_dir: pathlib.Path,

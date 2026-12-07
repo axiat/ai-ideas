@@ -1051,3 +1051,189 @@ def test_agy_parse_outcome_honors_explicit_retryable_true_and_http_504(tmp_path:
         capture_dir=cap,
     )
     assert ok_out.text == "GOOD_OUTPUT"
+
+
+def test_round2_p1_6_and_p1_12_agy_parse_outcome_and_empty_home_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-6 & P1-12: AGY_ERROR stdout exclusion, payload.error priority, consistent print_timeout without response prose false positives, and HOME='' + temp-dir cleanup."""
+    import pwd
+    import shutil
+    import tempfile
+    from types import SimpleNamespace
+
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap = tmp_path / "cap_p16"
+    cap.mkdir()
+    (cap / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+
+    # 1. AGY_ERROR:-prefixed JSON on stdout with rc=0 MUST NOT return empty CliOutcome(text="")!
+    with pytest.raises(CliRetryableError, match="Service unavailable"):
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"code": 503, "message": "Service unavailable"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap,
+        )
+
+    # 2. AGY_ERROR:-prefixed JSON on stdout with rc=1 MUST NOT drop message into "unknown agy error"!
+    with pytest.raises(CliBackendError) as err_stdout_rc1:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"code": 400, "message": "invalid schema parameter"}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_stdout_rc1.value, CliRetryableError)
+    assert "invalid schema parameter" in str(err_stdout_rc1.value)
+    assert "unknown agy error" not in str(err_stdout_rc1.value)
+
+    # 3. AGY_ERROR: warning before real JSON result still extracts the real result cleanly
+    ok_after_err = provider.parse_outcome(
+        stdout='AGY_ERROR: {"status": "WARNING"}\n'
+        + json.dumps({"status": "SUCCESS", "response": "REAL_TEXT"}),
+        stderr="",
+        returncode=0,
+        capture_dir=cap,
+    )
+    assert ok_after_err.text == "REAL_TEXT"
+
+    # 4. payload["error"] metadata takes priority over earlier stderr/stdout AGY_ERROR metadata
+    with pytest.raises(CliBackendError) as err_prio_nonret:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": {"status": "INVALID_ARGUMENT", "retryable": False},
+                }
+            ),
+            stderr='AGY_ERROR: {"status": "UNAVAILABLE", "retryable": true}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_prio_nonret.value, CliRetryableError)
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": 'AGY_ERROR: {"status": "UNAVAILABLE", "retryable": true}',
+                }
+            ),
+            stderr='AGY_ERROR: {"status": "INVALID_ARGUMENT", "retryable": false}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # 5. Plain "print_timeout" detected consistently across ALL 3 failure branches:
+    #    (a) Branch 1: payload is None + stderr has plain print_timeout
+    with pytest.raises(CliBackendError) as pt_b1:
+        provider.parse_outcome(
+            stdout="",
+            stderr="fatal: DEADLINE_EXCEEDED due to print_timeout after 580s\n",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(pt_b1.value, CliRetryableError)
+
+    #    (b) Branch 2: finished_reason="deadline_exceeded" + error="print_timeout"
+    with pytest.raises(CliBackendError) as pt_b2:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "finished_reason": "deadline_exceeded",
+                    "error": "print_timeout",
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(pt_b2.value, CliRetryableError)
+
+    #    (c) Branch 3: status="ERROR" + stderr mentions print_timeout
+    with pytest.raises(CliBackendError) as pt_b3:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "error": "execution aborted"}),
+            stderr="CLI exited due to print_timeout\n",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(pt_b3.value, CliRetryableError)
+
+    # 6. Prose mentioning "print_timeout" in payload["response"] on HTTP 503 MUST NOT be
+    #    misclassified as terminal CliBackendError (neither in Branch 2 nor Branch 3)!
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "response": "The flag --print-timeout triggers print_timeout when exceeded.",
+                }
+            ),
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "finished_reason": "deadline_exceeded",
+                    "response": "Discussing print_timeout behavior in CLI tools.",
+                }
+            ),
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # 7. P1-12: HOME="" falls back to pwd.getpwuid(os.getuid()).pw_dir (not "/")
+    pwd_home = tmp_path / "pwd_cosci_home"
+    (pwd_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (pwd_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        "tok", encoding="utf-8"
+    )
+    with monkeypatch.context() as mp_h:
+        mp_h.setenv("HOME", "")
+        mp_h.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(pwd_home)))
+        iso_home = agy_mod._create_isolated_agy_home()
+        try:
+            assert (
+                iso_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            ).is_symlink()
+        finally:
+            shutil.rmtree(iso_home, ignore_errors=True)
+
+    # 8. P1-12: Exception inside _create_isolated_agy_home cleans up created temp dir
+    created_dirs: list[str] = []
+    orig_mkdtemp = tempfile.mkdtemp
+
+    def _spy_mkdtemp(*args: object, **kwargs: object) -> str:
+        d = orig_mkdtemp(*args, **kwargs)
+        created_dirs.append(d)
+        return d
+
+    with monkeypatch.context() as mp_fail:
+        mp_fail.setattr(tempfile, "mkdtemp", _spy_mkdtemp)
+        mp_fail.setattr(
+            agy_mod,
+            "_resolve_host_home",
+            lambda: (_ for _ in ()).throw(RuntimeError("boom during home setup")),
+        )
+        with pytest.raises(RuntimeError, match="boom during home setup"):
+            agy_mod._create_isolated_agy_home()
+    assert len(created_dirs) == 1
+    assert not Path(created_dirs[0]).exists(), "_create_isolated_agy_home leaked temp dir on failure!"

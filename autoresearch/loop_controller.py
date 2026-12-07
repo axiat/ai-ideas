@@ -14,8 +14,10 @@ Orchestrates:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
+import functools
 import importlib.util
 import inspect
 import json
@@ -28,9 +30,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, TypeVar
 
 try:
     from autoresearch.bootstrap_external import verify_external_tree
@@ -97,6 +100,44 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 autoresearch/l
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 COSCI_DIR = ROOT / "external" / "co-scientist"
 RC_DIR = ROOT / "external" / "autoresearchclaw"
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _normalize_db_path(path: pathlib.Path) -> pathlib.Path:
+    """Resolve parent directories while preserving the final path component (including symlinks)."""
+    exp = pathlib.Path(path).expanduser()
+    return (exp.parent.resolve() / exp.name) if exp.name else exp.resolve()
+
+
+@contextlib.contextmanager
+def _scoped_sigterm_exit() -> Iterator[None]:
+    """Install a scoped main-thread SIGTERM -> SystemExit(143) handler so `finally:` cleanup runs."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    if prev_handler is signal.SIG_IGN:
+        yield
+        return
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
+def _with_scoped_sigterm_exit(fn: _F) -> _F:
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _scoped_sigterm_exit():
+            return fn(*args, **kwargs)
+
+    return _wrapped  # type: ignore[return-value]
 
 _CODEX_ISSUE_RE = re.compile(r"(?m)^\s*(?:[-*]\s*)?(CRITICAL_ISSUE|ISSUE)\b", re.I)
 _CANDIDATE_TIMEOUT_TOKENS = (
@@ -373,11 +414,13 @@ def update_coscientist_hypothesis_outcome(
     """Write empirical outcome back into Co-Scientist's `hypotheses` state and `system_feedback`."""
     if not item_id or not str(item_id).startswith("cosci:"):
         return {"updated": False, "reason": "non_coscientist_item"}
-    eff_cosci_db = (
-        pathlib.Path(cosci_db).expanduser().resolve()
-        if cosci_db is not None
-        else resolve_default_cosci_db().expanduser().resolve()
-    )
+    if cosci_db is not None:
+        eff_cosci_db = _normalize_db_path(pathlib.Path(cosci_db))
+    else:
+        try:
+            eff_cosci_db = _normalize_db_path(resolve_cosci_db_for_harness(domain))
+        except (ValueError, FileNotFoundError):
+            eff_cosci_db = _normalize_db_path(resolve_default_cosci_db())
     if not eff_cosci_db.is_file():
         return {"updated": False, "reason": "coscientist_db_missing"}
 
@@ -683,10 +726,10 @@ def run_doctor(
 
 
 def _list_cosci_sessions(cosci_db: pathlib.Path) -> list[str]:
-    eff_db = pathlib.Path(cosci_db).expanduser().resolve()
+    eff_db = _normalize_db_path(pathlib.Path(cosci_db))
     if not eff_db.is_file():
         return []
-    conn = sqlite3.connect(f"file:{eff_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{eff_db.as_uri()}?mode=ro", uri=True)
     try:
         return [
             str(r[0])
@@ -743,8 +786,14 @@ def _build_cosci_config_with_data_dir(
     base_cfg_path: pathlib.Path, data_dir: pathlib.Path
 ) -> pathlib.Path:
     """Write a temporary Co-Scientist TOML config overriding `[storage].data_dir`."""
-    raw = base_cfg_path.read_text(encoding="utf-8") if base_cfg_path.is_file() else ""
-    encoded_dir = json.dumps(str(data_dir.expanduser().resolve()))
+    if not base_cfg_path.is_file():
+        raise FileNotFoundError(
+            f"Base Co-Scientist config not found: {base_cfg_path}"
+        )
+    raw = base_cfg_path.read_text(encoding="utf-8")
+    encoded_dir = json.dumps(
+        str(data_dir.expanduser().resolve()), ensure_ascii=False
+    )
     lines = raw.splitlines()
     out_lines: list[str] = []
     in_storage = False
@@ -757,7 +806,7 @@ def _build_cosci_config_with_data_dir(
             if in_storage and not replaced_key:
                 out_lines.append(f"data_dir = {encoded_dir}")
                 replaced_key = True
-            in_storage = header == "[storage]"
+            in_storage = re.fullmatch(r"\[\s*storage\s*\]", header) is not None
             if in_storage:
                 found_storage = True
             out_lines.append(line)
@@ -786,6 +835,7 @@ def _build_cosci_config_with_data_dir(
     return pathlib.Path(tmp_name)
 
 
+@_with_scoped_sigterm_exit
 def run_ideate(
     goal: str | None = None,
     *,
@@ -802,16 +852,17 @@ def run_ideate(
     plugin = load_harness(harness)
     cosci_cfg = plugin.coscientist_config_path()
     eff_goal = (goal or plugin.default_goal).strip()
-    eff_cosci_db = (
-        pathlib.Path(cosci_db).expanduser().resolve()
+    raw_cosci_db = (
+        pathlib.Path(cosci_db).expanduser()
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
+        else resolve_cosci_db_for_harness(plugin).expanduser()
     )
-    if eff_cosci_db.name != "co_scientist.db":
+    if raw_cosci_db.name != "co_scientist.db":
         raise ValueError(
             "Co-Scientist SQLite filename must be 'co_scientist.db' "
-            f"(Co-Scientist writes to <storage.data_dir>/co_scientist.db), got {eff_cosci_db}"
+            f"(Co-Scientist writes to <storage.data_dir>/co_scientist.db), got {raw_cosci_db}"
         )
+    eff_cosci_db = _normalize_db_path(raw_cosci_db)
     cosci_bin = COSCI_DIR / ".venv" / "bin" / "co-scientist"
     prior_sessions = set(_list_cosci_sessions(eff_cosci_db))
 
@@ -823,7 +874,7 @@ def run_ideate(
     tmp_cosci_cfg: pathlib.Path | None = None
     eff_cosci_cfg = cosci_cfg
     cfg_default_db = (
-        cosci_db_from_config(cosci_cfg).expanduser().resolve()
+        _normalize_db_path(cosci_db_from_config(cosci_cfg))
         if cosci_cfg.is_file()
         else None
     )
@@ -984,6 +1035,7 @@ def _record_colab_session_tracker(
             tracker.append(s)
 
 
+@_with_scoped_sigterm_exit
 def evaluate_brief_with_autoresearchclaw(
     brief: dict[str, Any],
     *,
@@ -1254,9 +1306,9 @@ def evaluate_brief_with_autoresearchclaw(
     eff_theme = str(brief.get("theme") or plugin.default_theme)
     target_repo = plugin.target_repo_label(norm_backend)
     eff_cosci_db = (
-        pathlib.Path(cosci_db).expanduser().resolve()
+        _normalize_db_path(pathlib.Path(cosci_db))
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
+        else _normalize_db_path(resolve_cosci_db_for_harness(plugin))
     )
 
     if not best_metrics:
@@ -1442,6 +1494,7 @@ def _eval_fn_accepts_output_dir(eval_fn: Callable[..., Any]) -> bool:
     )
 
 
+@_with_scoped_sigterm_exit
 def run_cycle(
     goal: str | None = None,
     *,
@@ -1485,9 +1538,9 @@ def run_cycle(
     norm_backend = normalize_backend(backend)
     eff_goal = (goal or plugin.default_goal).strip()
     eff_cosci_db = (
-        pathlib.Path(cosci_db).expanduser().resolve()
+        _normalize_db_path(pathlib.Path(cosci_db))
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
+        else _normalize_db_path(resolve_cosci_db_for_harness(plugin))
     )
 
     rounds = max(1, int(rounds))
@@ -1960,6 +2013,7 @@ def _add_execution_args(p: argparse.ArgumentParser, *, default_iters: int) -> No
     p.add_argument("--verify-with-codex", action="store_true")
 
 
+@_with_scoped_sigterm_exit
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(argv if argv is not None else sys.argv[1:])
     if raw_argv and raw_argv[0] == "colab":

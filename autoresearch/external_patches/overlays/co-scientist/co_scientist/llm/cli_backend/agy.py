@@ -66,6 +66,7 @@ _AGY_AUTH_FILES: tuple[str, ...] = (
     "installation_id",
 )
 _AGY_ERROR_PREFIX_RE = re.compile(r"AGY_ERROR\s*:\s*")
+_AGY_ERROR_TRAILING_PREFIX_RE = re.compile(r"AGY_ERROR\s*:\s*$")
 _STDERR_SIGNAL_RE = re.compile(
     r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
@@ -99,10 +100,39 @@ def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
     return f"{text[:half]} ... {text[-half:]}"
 
 
+def _strip_agy_error_objects(text: str) -> str:
+    """Strip `AGY_ERROR: {...}` blocks from trailing output fragments."""
+    if not text or not _AGY_ERROR_PREFIX_RE.search(text):
+        return text
+    decoder = json.JSONDecoder()
+    pieces: list[str] = []
+    cursor = 0
+    for match in _AGY_ERROR_PREFIX_RE.finditer(text):
+        if match.start() < cursor:
+            continue
+        pos = match.end()
+        if pos < len(text) and text[pos] == "{":
+            try:
+                obj, end_pos = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                pieces.append(text[cursor : match.start()])
+                cursor = end_pos
+    if cursor == 0:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def _extract_agy_result_payload(
     stdout: str, *, require_stream_result: bool = False
 ) -> dict[str, Any] | None:
-    """Parse either `--output-format json` or `--output-format stream-json` output."""
+    """Parse either `--output-format json` or `--output-format stream-json` output.
+
+    Excludes `AGY_ERROR: {...}` diagnostic objects so they are never mistaken
+    for a successful or empty CLI result payload.
+    """
     for line in reversed(stdout.splitlines()):
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -117,7 +147,80 @@ def _extract_agy_result_payload(
                 return res
     if require_stream_result:
         return None
-    return _extract_json_object(stdout)
+    text = stdout.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    decoder = json.JSONDecoder()
+    start = text.find("{")
+    while start != -1:
+        if _AGY_ERROR_TRAILING_PREFIX_RE.search(text[:start]):
+            try:
+                _err_obj, end_pos = decoder.raw_decode(text, start)
+                start = text.find("{", end_pos)
+            except json.JSONDecodeError:
+                start = text.find("{", start + 1)
+            continue
+        try:
+            parsed, end_pos = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            start = text.find("{", start + 1)
+            continue
+        if isinstance(parsed, dict):
+            tail = _strip_agy_error_objects(text[end_pos:]).strip()
+            if not tail:
+                return parsed
+        start = text.find("{", start + 1)
+    return None
+
+
+def _has_print_timeout_signal(
+    *,
+    finished_reason: str = "",
+    agy_err_reason: str = "",
+    raw_error: Any = None,
+    stderr: str = "",
+) -> bool:
+    """Detect non-retryable `print_timeout` from structured/error fields only (never response prose)."""
+    if finished_reason == "print_timeout" or agy_err_reason == "print_timeout":
+        return True
+    if raw_error:
+        raw_err_str = (
+            json.dumps(raw_error, sort_keys=True)
+            if isinstance(raw_error, (dict, list))
+            else str(raw_error)
+        )
+        if "print_timeout" in raw_err_str.lower():
+            return True
+    return bool(stderr and "print_timeout" in stderr.lower())
+
+
+def _resolve_host_home() -> Path | None:
+    """Resolve real host home directory, handling Python 3.13 `HOME=''` via `pwd` fallback."""
+    if os.environ.get("HOME") == "":
+        try:
+            import pwd
+
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+            return Path(pw_dir) if pw_dir else None
+        except (ImportError, KeyError, AttributeError, OSError):
+            return None
+    try:
+        return Path.home()
+    except RuntimeError:
+        try:
+            import pwd
+
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+            return Path(pw_dir) if pw_dir else None
+        except (ImportError, KeyError, AttributeError, OSError):
+            return None
 
 
 def _extract_agy_error_meta(text: str) -> dict[str, Any] | None:
@@ -146,48 +249,54 @@ def _create_isolated_agy_home() -> Path:
     `~/.gemini/config/hooks.json`, or global permission allowlists.
     """
     iso_home = Path(tempfile.mkdtemp(prefix="cosci-agy-home-"))
-    with contextlib.suppress(OSError):
-        os.chmod(iso_home, 0o700)
-    iso_gemini = iso_home / ".gemini"
-    iso_app = iso_gemini / "antigravity-cli"
-    iso_cfg = iso_gemini / "config"
-    iso_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
-    iso_app.mkdir(mode=0o700, parents=True, exist_ok=True)
-    iso_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(iso_home, 0o700)
+        iso_gemini = iso_home / ".gemini"
+        iso_app = iso_gemini / "antigravity-cli"
+        iso_cfg = iso_gemini / "config"
+        iso_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
+        iso_app.mkdir(mode=0o700, parents=True, exist_ok=True)
+        iso_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    home_gemini = Path.home() / ".gemini"
-    home_app = home_gemini / "antigravity-cli"
-    for fname in _AGY_AUTH_FILES:
-        for src_base, dst_base in ((home_gemini, iso_gemini), (home_app, iso_app)):
-            src_fp = src_base / fname
-            dst_fp = dst_base / fname
-            if src_fp.exists() and not dst_fp.exists():
-                with contextlib.suppress(OSError):
-                    dst_fp.symlink_to(src_fp)
+        host_home = _resolve_host_home()
+        if host_home is not None:
+            home_gemini = host_home / ".gemini"
+            home_app = home_gemini / "antigravity-cli"
+            for fname in _AGY_AUTH_FILES:
+                for src_base, dst_base in ((home_gemini, iso_gemini), (home_app, iso_app)):
+                    src_fp = src_base / fname
+                    dst_fp = dst_base / fname
+                    if src_fp.exists() and not dst_fp.exists():
+                        with contextlib.suppress(OSError):
+                            dst_fp.symlink_to(src_fp)
 
-    strict_config = {
-        "userSettings": {
-            "globalPermissionGrants": {
+        strict_config = {
+            "userSettings": {
+                "globalPermissionGrants": {
+                    "allow": [],
+                    "deny": list(_AGY_DENY_RULES),
+                },
+                "permissionGrantsV2Migrated": True,
+                "enableTerminalSandbox": True,
+            },
+        }
+        (iso_cfg / "config.json").write_text(json.dumps(strict_config), encoding="utf-8")
+        (iso_cfg / ".migrated").write_text("", encoding="utf-8")
+        strict_settings = {
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
                 "allow": [],
                 "deny": list(_AGY_DENY_RULES),
             },
-            "permissionGrantsV2Migrated": True,
-            "enableTerminalSandbox": True,
-        },
-    }
-    (iso_cfg / "config.json").write_text(json.dumps(strict_config), encoding="utf-8")
-    (iso_cfg / ".migrated").write_text("", encoding="utf-8")
-    strict_settings = {
-        "allowNonWorkspaceAccess": False,
-        "permissions": {
-            "allow": [],
-            "deny": list(_AGY_DENY_RULES),
-        },
-    }
-    (iso_app / "settings.json").write_text(
-        json.dumps(strict_settings), encoding="utf-8"
-    )
-    return iso_home
+        }
+        (iso_app / "settings.json").write_text(
+            json.dumps(strict_settings), encoding="utf-8"
+        )
+        return iso_home
+    except BaseException:
+        shutil.rmtree(iso_home, ignore_errors=True)
+        raise
 
 
 def is_too_old(version_text: str | None) -> bool:
@@ -336,8 +445,12 @@ class AgyCliProvider(AgentCliProvider):
             )
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
+            is_print_timeout = _has_print_timeout_signal(
+                agy_err_reason=agy_err_reason,
+                stderr=stderr or "",
+            )
             if explicitly_non_retryable or (
-                not explicitly_retryable and agy_err_reason == "print_timeout"
+                not explicitly_retryable and is_print_timeout
             ):
                 raise CliBackendError(err_msg)
             if explicitly_retryable and not explicitly_non_retryable:
@@ -356,15 +469,24 @@ class AgyCliProvider(AgentCliProvider):
             payload.get("finished_reason") or payload.get("finish_reason") or ""
         ).strip().lower()
         raw_error = payload.get("error")
-        if agy_err_meta is None and raw_error:
+        payload_err_meta: dict[str, Any] | None = None
+        if raw_error:
             if isinstance(raw_error, dict):
-                agy_err_meta = raw_error
+                payload_err_meta = raw_error
             elif isinstance(raw_error, str):
-                agy_err_meta = _extract_agy_error_meta(raw_error)
-            if isinstance(agy_err_meta, dict):
-                explicitly_non_retryable = agy_err_meta.get("retryable") is False
-                explicitly_retryable = agy_err_meta.get("retryable") is True
-                agy_err_reason = str(agy_err_meta.get("reason") or "").strip().lower()
+                payload_err_meta = _extract_agy_error_meta(raw_error)
+                if payload_err_meta is None and raw_error.strip().startswith("{"):
+                    try:
+                        parsed_err = json.loads(raw_error.strip())
+                        if isinstance(parsed_err, dict):
+                            payload_err_meta = parsed_err
+                    except json.JSONDecodeError:
+                        pass
+        if payload_err_meta is not None:
+            agy_err_meta = payload_err_meta
+            explicitly_non_retryable = agy_err_meta.get("retryable") is False
+            explicitly_retryable = agy_err_meta.get("retryable") is True
+            agy_err_reason = str(agy_err_meta.get("reason") or "").strip().lower()
         has_payload_error = (
             bool(raw_error.strip()) if isinstance(raw_error, str) else bool(raw_error)
         )
@@ -386,12 +508,14 @@ class AgyCliProvider(AgentCliProvider):
             or stderr_deadline
         ):
             stderr_clean = (stderr or "").strip()
+            is_print_timeout = _has_print_timeout_signal(
+                finished_reason=finished_reason,
+                agy_err_reason=agy_err_reason,
+                raw_error=raw_error,
+                stderr=stderr_clean,
+            )
             is_terminal_timeout = explicitly_non_retryable or (
-                not explicitly_retryable
-                and (
-                    finished_reason == "print_timeout"
-                    or agy_err_reason == "print_timeout"
-                )
+                not explicitly_retryable and is_print_timeout
             )
             if is_timeout_reason or stderr_deadline:
                 detail = str(
@@ -426,11 +550,7 @@ class AgyCliProvider(AgentCliProvider):
                 detail = _extract_error_excerpt(primary, 800)
             err_msg = f"agy failed (status={status}, exit={returncode}): {detail}"
             if explicitly_non_retryable or (
-                not explicitly_retryable
-                and (
-                    agy_err_reason == "print_timeout"
-                    or "print_timeout" in primary.lower()
-                )
+                not explicitly_retryable and is_print_timeout
             ):
                 raise CliBackendError(err_msg)
             if explicitly_retryable and not explicitly_non_retryable:

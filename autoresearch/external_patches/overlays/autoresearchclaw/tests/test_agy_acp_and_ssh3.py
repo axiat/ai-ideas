@@ -4956,3 +4956,469 @@ def test_p1_2_3_4_5_7_9_13_colab_acp_and_ssh_regressions(
     )
     assert "finally:\n        try:\n            os.killpg(proc.pid, signal.SIGKILL)" in rem_src
     assert "finally:\n        try:\n            os.killpg(proc.pid, signal.SIGKILL)" in COLAB_WORKER_TEMPLATE
+
+
+def test_round2_p1_3_4_5_11_12_colab_ssh_and_acp_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 P1 regressions for colab_cli_sandbox, ssh_sandbox, and acp_client."""
+    import os
+    import pwd
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+    from types import SimpleNamespace
+
+    from researchclaw.config import ColabCliConfig, SshRemoteConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+    )
+    from researchclaw.experiment.ssh_sandbox import SshRemoteSandbox, _SshResult
+    from researchclaw.llm.acp_client import ACPClient, ACPConfig
+
+    # ------------------------------------------------------------------
+    # P1-3: except BaseException during `colab new` enforces BOTH
+    #       pre_entries is None safety refusal AND endpoint ownership guard
+    # ------------------------------------------------------------------
+    sf_p3 = tmp_path / "p3_sessions.json"
+    sf_p3.write_text(
+        json.dumps({"shared-user": {"endpoint": "m-s-existing-user"}}),
+        encoding="utf-8",
+    )
+    sb_p3_none = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary="/usr/bin/true",
+            gpu="H100",
+            gpu_fallbacks=(),
+            high_mem=True,
+            session_name="shared-user",
+            state_file=str(sf_p3),
+            keep_alive=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "p3_w1",
+    )
+    # Attempt 0 (H100 --high-mem) rejects with HTTP 400, advancing to shape_idx=1 where
+    # attach_probe_entries is no longer reused and pre_entries is genuinely None.
+    sb_p3_none._ephemeral_state_file = False
+    monkeypatch.setattr(sb_p3_none, "_probe_existing_sessions_stdout", lambda **_kw: "")
+    monkeypatch.setattr(sb_p3_none, "_list_session_entries", lambda **_kw: None)
+    p3_calls = {"n": 0}
+
+    def _p3_new_then_ki(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        p3_calls["n"] += 1
+        if p3_calls["n"] == 1:
+            return subprocess.CompletedProcess([], 1, "", "HTTP 400 omit --high-mem")
+        sf_p3.write_text(
+            json.dumps({"shared-user": {"endpoint": "m-s-existing-user"}}),
+            encoding="utf-8",
+        )
+        raise KeyboardInterrupt("sigint during new")
+
+    # Start with empty state file during attempt 0 so attempt 0 doesn't reconcile; then
+    # simulate shared-user existing in state file on attempt 1 with pre_entries=None.
+    sf_p3.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sb_p3_none, "_run_colab", _p3_new_then_ki)
+    with pytest.raises(KeyboardInterrupt):
+        sb_p3_none._ensure_session()
+    assert p3_calls["n"] == 2
+    assert "shared-user" not in sb_p3_none._pending_stop_sessions
+    assert "shared-user" not in sb_p3_none._session_endpoints
+
+    # Case B: pre_entries contains m-s-existing-user (e.g. under [?] or another label),
+    # and state file maps fresh sess_name to that same pre-existing endpoint -> MUST NOT stop it!
+    sf_p3b = tmp_path / "p3b_sessions.json"
+    sb_p3_ep = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary="/usr/bin/true",
+            session_name="new-sess-p3b",
+            state_file=str(sf_p3b),
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "p3_w2",
+    )
+    monkeypatch.setattr(
+        sb_p3_ep,
+        "_probe_existing_sessions_stdout",
+        lambda **_kw: "[?] m-s-existing-user | Hardware: A100 | Shape: High-RAM | Variant: GPU\n",
+    )
+    monkeypatch.setattr(
+        sb_p3_ep,
+        "_list_session_entries",
+        lambda **_kw: [("?", "m-s-existing-user", "A100")],
+    )
+
+    def _ki_write_existing(*_a: object, **_kw: object) -> object:
+        sf_p3b.write_text(
+            json.dumps({"new-sess-p3b": {"endpoint": "m-s-existing-user"}}),
+            encoding="utf-8",
+        )
+        raise KeyboardInterrupt("sigint")
+
+    monkeypatch.setattr(sb_p3_ep, "_run_colab", _ki_write_existing)
+    with pytest.raises(KeyboardInterrupt):
+        sb_p3_ep._ensure_session()
+    assert "new-sess-p3b" not in sb_p3_ep._pending_stop_sessions
+    assert "new-sess-p3b" not in sb_p3_ep._session_endpoints
+
+    # Case C: genuinely brand-new endpoint NOT in pre_eps -> DOES record endpoint + pending stop
+    sf_p3c = tmp_path / "p3c_sessions.json"
+    sb_p3_new = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary="/usr/bin/true",
+            session_name="new-sess-p3c",
+            state_file=str(sf_p3c),
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "p3_w3",
+    )
+    monkeypatch.setattr(sb_p3_new, "_probe_existing_sessions_stdout", lambda **_kw: "")
+    monkeypatch.setattr(
+        sb_p3_new,
+        "_list_session_entries",
+        lambda **_kw: [("?", "m-s-existing-user", "A100")],
+    )
+
+    def _ki_write_fresh(*_a: object, **_kw: object) -> object:
+        sf_p3c.write_text(
+            json.dumps({"new-sess-p3c": {"endpoint": "m-s-brand-new-99"}}),
+            encoding="utf-8",
+        )
+        raise KeyboardInterrupt("sigint")
+
+    monkeypatch.setattr(sb_p3_new, "_run_colab", _ki_write_fresh)
+    with pytest.raises(KeyboardInterrupt):
+        sb_p3_new._ensure_session()
+    assert "new-sess-p3c" in sb_p3_new._pending_stop_sessions
+    assert sb_p3_new._session_endpoints.get("new-sess-p3c") == "m-s-brand-new-99"
+
+    # ------------------------------------------------------------------
+    # P1-4: SshRemoteSandbox use_docker=True passes --name & RC_SSH_RUN_TAG
+    #       and prepends `docker rm -f <run_id>` to cleanup_cmd
+    # ------------------------------------------------------------------
+    docker_cmds: list[str] = []
+    sb_docker = SshRemoteSandbox(
+        SshRemoteConfig(
+            host="fake-gpu",
+            user="u",
+            use_docker=True,
+            docker_image="pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime",
+        ),
+        tmp_path / "ssh_docker",
+    )
+    monkeypatch.setattr(sb_docker, "_scp_upload", lambda *_a, **_kw: True)
+
+    def _rec_docker_ssh(command: str, *, timeout_sec: int | None = None) -> _SshResult:
+        docker_cmds.append(command)
+        if len(docker_cmds) == 2:
+            return _SshResult(-1, "", "SSH timed out", timed_out=True)
+        return _SshResult(0, "", "", timed_out=False)
+
+    monkeypatch.setattr(sb_docker, "_ssh_run", _rec_docker_ssh)
+    res_docker = sb_docker.run("print('docker')", timeout_sec=10)
+    assert res_docker.timed_out is True
+    assert len(docker_cmds) == 3
+    d_exec, d_cleanup = docker_cmds[1], docker_cmds[2]
+    m_name = re.search(r"--name\s+(rc-[0-9a-f]+)", d_exec)
+    assert m_name is not None, f"Missing --name <run_id> in docker exec cmd: {d_exec}"
+    d_run_id = m_name.group(1)
+    assert f"-e RC_SSH_RUN_TAG={d_run_id}" in d_exec
+    assert d_cleanup.startswith(f"docker rm -f {d_run_id} >/dev/null 2>&1 || true; ")
+
+    # ------------------------------------------------------------------
+    # P1-5: ACPClient tilde executable resolution, preflight/_open_stdio_session
+    #       daemon cleanup, and _run_acp_with_heartbeat large-stdin + killpg
+    # ------------------------------------------------------------------
+    fake_user_home = tmp_path / "tilde_home"
+    tilde_bin_dir = fake_user_home / "bin"
+    tilde_bin_dir.mkdir(parents=True)
+    tilde_agy = tilde_bin_dir / "agy"
+    fail_pid_file = tmp_path / "preflight_fail_daemon.pid"
+    tilde_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"open({str(fail_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    rid = msg.get('id')\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'ok': True}}), flush=True)\n"
+        "    elif m == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-bad', 'models': {'currentModelId': 'm0'}}}), flush=True)\n"
+        "    elif m == 'session/set_model':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -1, 'message': 'unsupported model'}}), flush=True)\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    tilde_agy.chmod(0o755)
+    non_exec_file = tilde_bin_dir / "not_exec"
+    non_exec_file.write_text("#!/bin/sh\n", encoding="utf-8")
+    non_exec_file.chmod(0o644)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setenv("HOME", str(fake_user_home))
+        # Directory path must be rejected (even though directories have +x)
+        c_dir = ACPClient(ACPConfig(agent=str(tilde_bin_dir), transport="stdio", cwd=str(tmp_path)))
+        ok_dir, _ = c_dir.preflight()
+        assert ok_dir is False
+
+        # Non-executable file must be rejected
+        c_nx = ACPClient(ACPConfig(agent="~/bin/not_exec", transport="stdio", cwd=str(tmp_path)))
+        ok_nx, _ = c_nx.preflight()
+        assert ok_nx is False
+
+        # Tilde path `~/bin/agy` MUST be accepted by preflight() and cleaned up on failure!
+        c_tilde = ACPClient(
+            ACPConfig(agent="~/bin/agy", model="bad-model", transport="stdio", cwd=str(tmp_path))
+        )
+        assert c_tilde._is_agy_agent() is True
+        ok_t, msg_t = c_tilde.preflight()
+        assert ok_t is False and "unsupported model" in msg_t
+        assert c_tilde._stdio_proc is None
+        assert c_tilde._stdio_agy_home is None
+        assert c_tilde._stdio_agy_cwd is None
+        leaked_pid = int(fail_pid_file.read_text(encoding="utf-8").strip())
+        daemon_dead = False
+        for _ in range(40):
+            try:
+                os.kill(leaked_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                daemon_dead = True
+                break
+        assert daemon_dead, f"preflight() failure leaked stdio daemon PID {leaked_pid}"
+
+        # Direct _open_stdio_session failure on fresh proc MUST call close() and clean up daemon
+        fail_pid_file.unlink()
+        c_open = ACPClient(
+            ACPConfig(agent="~/bin/agy", model="bad-model", transport="stdio", cwd=str(tmp_path))
+        )
+        with pytest.raises(RuntimeError, match="unsupported model"):
+            c_open._open_stdio_session(model="bad-model")
+        assert c_open._stdio_proc is None
+        assert c_open._stdio_agy_home is None
+        leaked_pid2 = int(fail_pid_file.read_text(encoding="utf-8").strip())
+        dead2 = False
+        for _ in range(40):
+            try:
+                os.kill(leaked_pid2, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead2 = True
+                break
+        assert dead2, f"_open_stdio_session fresh-proc failure leaked PID {leaked_pid2}"
+
+    # _run_acp_with_heartbeat: large stdin (> 256 KiB) + simultaneous large stdout/stderr must NOT deadlock
+    hb_client = ACPClient(ACPConfig(agent="codex", transport="acpx", timeout_sec=10, cwd=str(tmp_path)))
+    large_payload = "A" * (300 * 1024)
+    echo_script = (
+        "import sys\n"
+        "sys.stdout.write('O' * (128 * 1024)); sys.stdout.flush()\n"
+        "sys.stderr.write('E' * (128 * 1024)); sys.stderr.flush()\n"
+        "data = sys.stdin.read()\n"
+        "print(f'\\nLEN={len(data)}')\n"
+    )
+    cp_big = hb_client._run_acp_with_heartbeat(
+        [sys.executable, "-c", echo_script],
+        input_data=large_payload,
+    )
+    assert cp_big.returncode == 0
+    assert f"LEN={len(large_payload)}" in cp_big.stdout
+    assert len(cp_big.stderr) == 128 * 1024
+
+    # _run_acp_with_heartbeat: timeout kills child + grandchild via os.killpg and reaps promptly
+    hb_timeout_client = ACPClient(
+        ACPConfig(agent="codex", transport="acpx", timeout_sec=1, cwd=str(tmp_path))
+    )
+    hb_gc_pid_file = tmp_path / "hb_gc.pid"
+    spawn_gc_cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess, sys, time\n"
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(hb_gc_pid_file)!r}, 'w').write(str(gc.pid))\n"
+            "time.sleep(60)\n"
+        ),
+    ]
+    t_hb0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        hb_timeout_client._run_acp_with_heartbeat(spawn_gc_cmd, input_data="x" * 1024)
+    assert time.monotonic() - t_hb0 < 6.0
+    hb_gc_pid = int(hb_gc_pid_file.read_text(encoding="utf-8").strip())
+    gc_dead = False
+    for _ in range(40):
+        try:
+            os.kill(hb_gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            gc_dead = True
+            break
+    assert gc_dead, f"_run_acp_with_heartbeat timeout leaked grandchild PID {hb_gc_pid}"
+
+    # ------------------------------------------------------------------
+    # P1-11: Extended secret/proxy redaction, post_entries is None endpoint
+    #        capture before _list_session_entries(), and colab exec OSError
+    # ------------------------------------------------------------------
+    raw_secret_sample = (
+        "Authorization: Bearer ya29.secret_bearer_123 "
+        "Proxy-Authorization: Basic dXNlcjpwYXNz== "
+        '{"refresh_token": "1//0gRefreshSecret", "id_token": "eyJhbGc.id.sig", '
+        '"client_secret": "GOCSPX-secret99"} '
+        "x-goog-colab-token: gtok_secret_77 "
+        "http://alice:hunter2@127.0.0.1:7897 "
+        "http://127.0.0.1:7897"
+    )
+    red = _redact_colab_secrets(raw_secret_sample)
+    for leaked in (
+        "ya29.secret_bearer_123",
+        "dXNlcjpwYXNz==",
+        "1//0gRefreshSecret",
+        "eyJhbGc.id.sig",
+        "GOCSPX-secret99",
+        "gtok_secret_77",
+        "alice",
+        "hunter2",
+    ):
+        assert leaked not in red, f"Secret {leaked!r} leaked in: {red}"
+    assert "http://[REDACTED]@127.0.0.1:7897" in red
+    assert "http://127.0.0.1:7897" in red
+
+    # check_colab_available redacts proxy credentials in timeout, unauth, and ready messages
+    fake_bin_p11 = tmp_path / "fake_colab_p11"
+    fake_bin_p11.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    fake_bin_p11.chmod(0o755)
+    cfg_proxy_p11 = ColabCliConfig(
+        colab_binary=str(fake_bin_p11),
+        proxy_url="http://bob:topsecret@127.0.0.1:7897",
+        auto_proxy=False,
+    )
+    ok_p11, msg_p11 = ColabCliSandbox.check_colab_available(cfg_proxy_p11)
+    assert ok_p11 is True
+    assert "topsecret" not in msg_p11 and "bob" not in msg_p11
+    assert "http://[REDACTED]@127.0.0.1:7897" in msg_p11
+
+    # _reconcile_timed_out_allocation captures endpoint from state file BEFORE _list_session_entries()
+    sf_p11 = tmp_path / "p11_state.json"
+    sf_p11.write_text(
+        json.dumps({"rc-timeout-p11": {"endpoint": "m-s-captured-before-list"}}),
+        encoding="utf-8",
+    )
+    sb_p11 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin_p11),
+            state_file=str(sf_p11),
+            auto_proxy=False,
+        ),
+        tmp_path / "p11_w",
+    )
+
+    def _wipe_and_fail_list(**_kw: object) -> None:
+        # Simulate `colab sessions` pruning/wiping state file before failing!
+        sf_p11.write_text("{}", encoding="utf-8")
+        return None
+
+    monkeypatch.setattr(sb_p11, "_list_session_entries", _wipe_and_fail_list)
+    reusable_p11 = sb_p11._reconcile_timed_out_allocation(
+        "rc-timeout-p11",
+        pre_entries=[("?", "m-s-other", "A100")],
+    )
+    assert reusable_p11 is False
+    assert "rc-timeout-p11" in sb_p11._pending_stop_sessions
+    assert sb_p11._session_endpoints.get("rc-timeout-p11") == "m-s-captured-before-list"
+
+    # Main `colab exec` OSError returns redacted SandboxResult(returncode=-1)
+    sb_exec_err = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin_p11), auto_proxy=False),
+        tmp_path / "p11_exec_err",
+    )
+    proj_p11 = tmp_path / "p11_proj"
+    proj_p11.mkdir()
+    (proj_p11 / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    monkeypatch.setattr(sb_exec_err, "_ensure_session", lambda: "rc-s1")
+    monkeypatch.setattr(
+        sb_exec_err,
+        "_upload_file",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+    )
+    monkeypatch.setattr(
+        sb_exec_err,
+        "_run_colab",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            OSError("spawn failed Bearer ya29.exec_secret http://u:pw@127.0.0.1:7897")
+        ),
+    )
+    res_exec_oserr = sb_exec_err.run_project(proj_p11, entry_point="main.py", timeout_sec=15)
+    assert res_exec_oserr.returncode == -1
+    assert "ya29.exec_secret" not in res_exec_oserr.stderr
+    assert "pw" not in res_exec_oserr.stderr
+    assert "[REDACTED]" in res_exec_oserr.stderr
+
+    # ------------------------------------------------------------------
+    # P1-12 (acp_client): HOME="" resolves via pwd.getpwuid AND setup
+    #        exceptions clean up created temp dirs
+    # ------------------------------------------------------------------
+    pwd_home = tmp_path / "pwd_real_home"
+    (pwd_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (pwd_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        "tok", encoding="utf-8"
+    )
+    with monkeypatch.context() as mp_p12:
+        mp_p12.setenv("HOME", "")
+        mp_p12.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(pwd_home)))
+        iso_h, iso_g = ACPClient._create_isolated_agy_home()
+        try:
+            assert (
+                Path(iso_g) / "antigravity-cli" / "antigravity-oauth-token"
+            ).is_symlink()
+        finally:
+            shutil.rmtree(iso_h, ignore_errors=True)
+
+    # Temp-dir cleanup when _populate_isolated_agy_gemini_dir raises inside _create_isolated_agy_home
+    created_homes: list[str] = []
+    orig_mkdtemp = tempfile.mkdtemp
+
+    def _spy_mkdtemp(*args: object, **kwargs: object) -> str:
+        d = orig_mkdtemp(*args, **kwargs)
+        created_homes.append(d)
+        return d
+
+    with monkeypatch.context() as mp_leak:
+        mp_leak.setattr(tempfile, "mkdtemp", _spy_mkdtemp)
+        mp_leak.setattr(
+            ACPClient,
+            "_populate_isolated_agy_gemini_dir",
+            staticmethod(lambda _p: (_ for _ in ()).throw(RuntimeError("disk full"))),
+        )
+        with pytest.raises(RuntimeError, match="disk full"):
+            ACPClient._create_isolated_agy_home()
+    assert len(created_homes) == 1
+    assert not Path(created_homes[0]).exists(), "Failed _create_isolated_agy_home leaked temp dir!"
+
+    # Temp-dir cleanup when _ensure_stdio_proc fails AFTER _create_isolated_agy_home (e.g. rc_acp_cwd_ mkdtemp fails)
+    created_proc_dirs: list[str] = []
+    mkdtemp_calls = {"n": 0}
+
+    def _fail_second_mkdtemp(*args: object, **kwargs: object) -> str:
+        mkdtemp_calls["n"] += 1
+        if mkdtemp_calls["n"] == 2:
+            raise OSError("ENOSPC on rc_acp_cwd_")
+        d = orig_mkdtemp(*args, **kwargs)
+        created_proc_dirs.append(d)
+        return d
+
+    c_leak = ACPClient(ACPConfig(agent=str(tilde_agy), transport="stdio", cwd=str(tmp_path)))
+    with monkeypatch.context() as mp_leak2:
+        mp_leak2.setattr(tempfile, "mkdtemp", _fail_second_mkdtemp)
+        with pytest.raises(OSError, match="ENOSPC"):
+            c_leak._ensure_stdio_proc()
+    assert len(created_proc_dirs) == 1
+    assert not Path(created_proc_dirs[0]).exists(), "_ensure_stdio_proc leaked iso_home when rc_acp_cwd_ failed!"
+    assert c_leak._stdio_agy_home is None
+    assert c_leak._stdio_agy_cwd is None

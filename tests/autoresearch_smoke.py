@@ -81,6 +81,24 @@ except ModuleNotFoundError:  # pragma: no cover - direct `python3 tests/autorese
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+def _mp_open_db_barrier_worker(
+    db_str: str,
+    barrier: Any,
+    result_queue: Any,
+) -> None:
+    try:
+        barrier.wait(timeout=20.0)
+        conn = open_db(pathlib.Path(db_str))
+        try:
+            jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            result_queue.put(("ok", jm, uv))
+        finally:
+            conn.close()
+    except BaseException as exc:  # noqa: BLE001
+        result_queue.put(("err", type(exc).__name__, str(exc)))
+
+
 class AutoresearchSmoke(unittest.TestCase):
     def test_compact_memory_build_search_and_domain_general_writeback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -5304,6 +5322,659 @@ def get_harness(): return MiniLm()
                 self.assertEqual(blank_cat, "empirical")
             finally:
                 rc_conn.close()
+
+    def test_round2_p1_1_2_7_9_10_11_regressions(self) -> None:
+        """Round 2 verified P1 regressions: concurrent open_db, SIGTERM cleanup, frozen/detached feature-proxy, URI/TOML/symlink/writeback, bootstrap preflight, and proxy redaction."""
+        import multiprocessing as mp
+        import signal
+        import threading
+        import time
+        import tomllib
+        from unittest import mock
+
+        from autoresearch import bootstrap_external as be_mod
+        from autoresearch import colab_bridge as cb_mod
+        from autoresearch import loop_controller as lc_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            # ----------------------------------------------------------
+            # P1-1: multiprocessing.Barrier-synchronized concurrent open_db()
+            #       on brand-new, DELETE-mode v2, and DELETE-mode v1 DBs
+            # ----------------------------------------------------------
+            ctx = mp.get_context("spawn")
+            n_procs = 6
+
+            def _run_concurrent_open(db_path: pathlib.Path) -> None:
+                bar = ctx.Barrier(n_procs)
+                q: Any = ctx.Queue()
+                procs = [
+                    ctx.Process(
+                        target=_mp_open_db_barrier_worker,
+                        args=(str(db_path), bar, q),
+                    )
+                    for _ in range(n_procs)
+                ]
+                for p in procs:
+                    p.start()
+                for p in procs:
+                    p.join(timeout=30.0)
+                    if p.is_alive():
+                        p.kill()
+                        p.join(timeout=5.0)
+                    self.assertEqual(p.exitcode, 0)
+                outcomes = [q.get(timeout=5.0) for _ in range(n_procs)]
+                errs = [o for o in outcomes if o[0] != "ok"]
+                self.assertEqual(errs, [], f"Concurrent open_db() failed on {db_path}: {errs}")
+                for _tag, jm, uv in outcomes:
+                    self.assertEqual(jm, "wal")
+                    self.assertGreaterEqual(uv, 2)
+
+            # (a) Brand-new DB
+            _run_concurrent_open(root / "mp_brand_new.sqlite3")
+
+            # (b) Existing DELETE-mode v2 DB
+            del_v2 = root / "mp_delete_v2.sqlite3"
+            c_init = open_db(del_v2)
+            c_init.close()
+            raw_c = sqlite3.connect(str(del_v2))
+            try:
+                self.assertEqual(
+                    str(raw_c.execute("PRAGMA journal_mode = DELETE").fetchone()[0]).lower(),
+                    "delete",
+                )
+            finally:
+                raw_c.close()
+            _run_concurrent_open(del_v2)
+
+            # (c) Existing DELETE-mode v1 DB requiring concurrent v1->v2 migration
+            del_v1 = root / "mp_delete_v1.sqlite3"
+            raw_v1 = sqlite3.connect(str(del_v1))
+            try:
+                raw_v1.execute("PRAGMA journal_mode = DELETE")
+                raw_v1.execute(
+                    """
+                    CREATE TABLE empirical_runs (
+                        run_id TEXT PRIMARY KEY,
+                        item_id TEXT,
+                        hypothesis_title TEXT NOT NULL,
+                        source_framework TEXT NOT NULL,
+                        target_repo TEXT NOT NULL,
+                        eval_mode TEXT NOT NULL,
+                        proxy_score REAL,
+                        memory_gain_pct REAL,
+                        val_action_mse REAL,
+                        infer_ms REAL,
+                        peak_vram_mb REAL,
+                        stage15_decision TEXT NOT NULL DEFAULT '',
+                        failure_diagnosis TEXT NOT NULL DEFAULT '',
+                        artifact_dir TEXT NOT NULL DEFAULT '',
+                        metrics_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                raw_v1.execute(
+                    """
+                    INSERT INTO empirical_runs (
+                        run_id, item_id, hypothesis_title, source_framework,
+                        target_repo, eval_mode, proxy_score, stage15_decision, created_at
+                    ) VALUES (
+                        'vla-migr-1', 'cosci:h1', 'H1', 'co-scientist',
+                        'ssh3:/repo/robomme', 'feature-proxy', 0.81, 'PROCEED', '2026-01-01T00:00:00Z'
+                    )
+                    """
+                )
+                raw_v1.execute("PRAGMA user_version = 1")
+                raw_v1.commit()
+            finally:
+                raw_v1.close()
+            _run_concurrent_open(del_v1)
+            chk_v1 = open_db(del_v1)
+            try:
+                migr_row = chk_v1.execute(
+                    "SELECT domain, backend, primary_metric_value FROM empirical_runs WHERE run_id = 'vla-migr-1'"
+                ).fetchone()
+                self.assertEqual(migr_row["domain"], "robomme")
+                self.assertEqual(migr_row["backend"], "ssh3")
+                self.assertAlmostEqual(float(migr_row["primary_metric_value"]), 0.81)
+            finally:
+                chk_v1.close()
+
+            # ----------------------------------------------------------
+            # P1-2: Scoped SIGTERM -> SystemExit(143) runs `finally:` cleanup
+            #       in loop_controller entrypoints & prepare_eval.run_sim_proxy,
+            #       restores previous handler, and is safe on worker threads
+            # ----------------------------------------------------------
+            # Non-main thread safety (must not raise ValueError)
+            thread_ok: list[bool] = []
+
+            def _thread_check() -> None:
+                with lc_mod._scoped_sigterm_exit():
+                    with prepare_eval._scoped_sigterm_exit():
+                        thread_ok.append(True)
+
+            t_sig = threading.Thread(target=_thread_check)
+            t_sig.start()
+            t_sig.join(timeout=5.0)
+            self.assertEqual(thread_ok, [True])
+
+            # Handler restoration check on main thread
+            prev_main_handler = signal.getsignal(signal.SIGTERM)
+            with lc_mod._scoped_sigterm_exit():
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), prev_main_handler)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_main_handler)
+
+            # Real subprocess SIGTERM during loop_controller.run_ideate terminates child process group
+            ideate_ready = root / "ideate_ready.txt"
+            ideate_child_pid = root / "ideate_child.pid"
+            ideate_script = root / "test_sigterm_ideate.py"
+            ideate_script.write_text(
+                "import os, pathlib, subprocess, sys, time\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from autoresearch import loop_controller as lc\n"
+                f"ready_fp = pathlib.Path({str(ideate_ready)!r})\n"
+                f"pid_fp = pathlib.Path({str(ideate_child_pid)!r})\n"
+                "orig_popen = subprocess.Popen\n"
+                "def _fake_popen(*_a, **kw):\n"
+                "    p = orig_popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+                "    pid_fp.write_text(str(p.pid), encoding='utf-8')\n"
+                "    ready_fp.write_text('ready', encoding='utf-8')\n"
+                "    return p\n"
+                f"db_p = pathlib.Path({str(root / 'sig_ideate' / 'co_scientist.db')!r})\n"
+                "db_p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "with mock.patch.object(subprocess, 'Popen', side_effect=_fake_popen):\n"
+                "    lc.run_ideate('sigterm goal', cosci_db=db_p, wall_clock_sec=30)\n",
+                encoding="utf-8",
+            )
+            p_ideate = subprocess.Popen([sys.executable, str(ideate_script)])
+            try:
+                for _ in range(100):
+                    if ideate_ready.is_file() and ideate_child_pid.is_file():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ideate_ready.is_file())
+                child_pid = int(ideate_child_pid.read_text(encoding="utf-8").strip())
+                p_ideate.send_signal(signal.SIGTERM)
+                rc_ideate = p_ideate.wait(timeout=10.0)
+                self.assertEqual(rc_ideate, 143)
+                child_dead = False
+                for _ in range(40):
+                    try:
+                        os.kill(child_pid, 0)
+                        time.sleep(0.05)
+                    except ProcessLookupError:
+                        child_dead = True
+                        break
+                self.assertTrue(child_dead, f"SIGTERM leaked co-scientist child PID {child_pid}")
+            finally:
+                if p_ideate.poll() is None:
+                    p_ideate.kill()
+                    p_ideate.wait()
+
+            # Real subprocess SIGTERM during prepare_eval.run_sim_proxy kills serve_policy.py group
+            sim_ready = root / "sim_ready.txt"
+            sim_srv_pid = root / "sim_srv.pid"
+            sim_out = root / "sim_out"
+            sim_out.mkdir()
+            sim_script = root / "test_sigterm_sim.py"
+            sim_script.write_text(
+                "import os, pathlib, subprocess, sys, time\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from autoresearch.harnesses.robomme import prepare_eval as pe\n"
+                f"ready_fp = pathlib.Path({str(sim_ready)!r})\n"
+                f"pid_fp = pathlib.Path({str(sim_srv_pid)!r})\n"
+                "orig_popen = subprocess.Popen\n"
+                "def _fake_popen(*_a, **kw):\n"
+                "    p = orig_popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+                "    pid_fp.write_text(str(p.pid), encoding='utf-8')\n"
+                "    ready_fp.write_text('ready', encoding='utf-8')\n"
+                "    return p\n"
+                "with (\n"
+                "    mock.patch.object(pe, 'query_gpu_free_mb', return_value=(20000, 24000, 'FakeGPU')),\n"
+                "    mock.patch.object(pe, 'check_offscreen_render_variance', return_value=(True, 10.0, 'ok')),\n"
+                "    mock.patch.object(pe, '_is_local_tcp_listening', return_value=False),\n"
+                "    mock.patch.object(subprocess, 'Popen', side_effect=_fake_popen),\n"
+                "):\n"
+                f"    pe.run_sim_proxy(output_dir=pathlib.Path({str(sim_out)!r}), checkpoint_dir=pathlib.Path({str(sim_out)!r}))\n",
+                encoding="utf-8",
+            )
+            p_sim = subprocess.Popen([sys.executable, str(sim_script)])
+            try:
+                for _ in range(100):
+                    if sim_ready.is_file() and sim_srv_pid.is_file():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(sim_ready.is_file())
+                srv_pid = int(sim_srv_pid.read_text(encoding="utf-8").strip())
+                p_sim.send_signal(signal.SIGTERM)
+                rc_sim = p_sim.wait(timeout=10.0)
+                self.assertEqual(rc_sim, 143)
+                srv_dead = False
+                for _ in range(40):
+                    try:
+                        os.kill(srv_pid, 0)
+                        time.sleep(0.05)
+                    except ProcessLookupError:
+                        srv_dead = True
+                        break
+                self.assertTrue(srv_dead, f"SIGTERM leaked serve_policy.py PID {srv_pid}")
+            finally:
+                if p_sim.poll() is None:
+                    p_sim.kill()
+                    p_sim.wait()
+
+            # Real subprocess SIGTERM during loop_controller.run_cycle runs round-shared Colab cleanup
+            cyc_marker = root / "cyc_stopped.txt"
+            cyc_ready = root / "cyc_ready.txt"
+            cyc_script = root / "test_sigterm_cycle.py"
+            cyc_script.write_text(
+                "import pathlib, sys, time\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from autoresearch import loop_controller as lc\n"
+                "lc._ensure_rc_importable()\n"
+                "from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox\n"
+                f"ready_fp = pathlib.Path({str(cyc_ready)!r})\n"
+                f"stop_fp = pathlib.Path({str(cyc_marker)!r})\n"
+                "def _fake_eval(brief, **kw):\n"
+                "    ready_fp.write_text('ready', encoding='utf-8')\n"
+                "    time.sleep(60)\n"
+                "    return {'decision': 'PIVOT'}\n"
+                "def _fake_stop(_cfg, sess, **_kw):\n"
+                "    with stop_fp.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write(sess + '\\n')\n"
+                "    return True\n"
+                "briefs = [\n"
+                "    {'item_id': 'cosci:s1', 'title': 'H1', 'statement': 's1', 'mechanism': 'm1'},\n"
+                "    {'item_id': 'cosci:s2', 'title': 'H2', 'statement': 's2', 'mechanism': 'm2'},\n"
+                "]\n"
+                "with (\n"
+                "    mock.patch.object(lc, 'evaluate_brief_with_autoresearchclaw', side_effect=_fake_eval),\n"
+                "    mock.patch.object(ColabCliSandbox, 'stop_named_session', side_effect=_fake_stop),\n"
+                "):\n"
+                "    lc.run_cycle(\n"
+                "        'sigterm cycle',\n"
+                "        backend='colab_cli',\n"
+                "        rounds=1,\n"
+                "        evals_per_round=2,\n"
+                "        ideate_fn=lambda *_a, **_kw: briefs,\n"
+                "        eval_fn=lc.evaluate_brief_with_autoresearchclaw,\n"
+                f"        db_path=pathlib.Path({str(root / 'cyc_mem.sqlite3')!r}),\n"
+                f"        cosci_db=pathlib.Path({str(root / 'cyc_cosci' / 'co_scientist.db')!r}),\n"
+                f"        cycle_output_dir=pathlib.Path({str(root / 'cyc_out')!r}),\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            p_cyc = subprocess.Popen([sys.executable, str(cyc_script)])
+            try:
+                for _ in range(100):
+                    if cyc_ready.is_file():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(cyc_ready.is_file())
+                p_cyc.send_signal(signal.SIGTERM)
+                rc_cyc = p_cyc.wait(timeout=10.0)
+                self.assertEqual(rc_cyc, 143)
+                self.assertTrue(
+                    cyc_marker.is_file() and cyc_marker.read_text(encoding="utf-8").strip().startswith("rc-r1-"),
+                    "SIGTERM bypassed run_cycle finally round-shared Colab stop!",
+                )
+            finally:
+                if p_cyc.poll() is None:
+                    p_cyc.kill()
+                    p_cyc.wait()
+
+            # ----------------------------------------------------------
+            # P1-7: AllFrozenCausal and DetachedOut complete run_feature_proxy
+            #       without crashing (and AllFrozenCausal still passes invariants)
+            # ----------------------------------------------------------
+            rc_venv_py = ROOT / "external" / "autoresearchclaw" / ".venv" / "bin" / "python"
+            torch_py = rc_venv_py if rc_venv_py.is_file() else pathlib.Path(sys.executable)
+            p17_probe = (
+                "import json, math, pathlib, sys, tempfile, numpy as np, torch\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from autoresearch.harnesses.robomme import prepare_eval as pe\n"
+                "with tempfile.TemporaryDirectory() as td:\n"
+                "    troot = pathlib.Path(td)\n"
+                "    ds = troot / 'ds'\n"
+                "    rng = np.random.default_rng(0)\n"
+                "    for task in pe.DEFAULT_PROXY_TASKS:\n"
+                "        for split in ('train', 'val'):\n"
+                "            d = ds / task / split\n"
+                "            d.mkdir(parents=True, exist_ok=True)\n"
+                "            for ep_i in range(2):\n"
+                "                T = 8\n"
+                "                np.savez(\n"
+                "                    d / f'episode_{ep_i:04d}.npz',\n"
+                "                    features=rng.standard_normal((T, 16, 2048)).astype(np.float32),\n"
+                "                    states=rng.standard_normal((T, 8)).astype(np.float32),\n"
+                "                    actions=rng.standard_normal((T, 20, 8)).astype(np.float32),\n"
+                "                    action_mask=np.ones((T, 20), dtype=bool),\n"
+                "                    demo_mask=np.array([True, True] + [False] * (T - 2), dtype=bool),\n"
+                "                    exec_start_idx=np.int64(2),\n"
+                "                )\n"
+                "    frozen_cand = troot / 'frozen_cand.py'\n"
+                "    frozen_cand.write_text(\n"
+                "        'import torch, torch.nn as nn\\n'\n"
+                "        'class CandidateMemoryPolicy(nn.Module):\\n'\n"
+                "        '    def __init__(self):\\n'\n"
+                "        '        super().__init__()\\n'\n"
+                "        '        self.w = nn.Parameter(torch.zeros(2056, 160), requires_grad=False)\\n'\n"
+                "        '    def forward(self, vis, states, demo_mask):\\n'\n"
+                "        '        x = torch.cat([vis, states], dim=-1)\\n'\n"
+                "        '        return (x @ self.w).view(vis.shape[0], vis.shape[1], 20, 8)\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n"
+                "    detached_cand = troot / 'detached_cand.py'\n"
+                "    detached_cand.write_text(\n"
+                "        'import torch, torch.nn as nn\\n'\n"
+                "        'class CandidateMemoryPolicy(nn.Module):\\n'\n"
+                "        '    def __init__(self):\\n'\n"
+                "        '        super().__init__()\\n'\n"
+                "        '        self.proj = nn.Linear(2056, 160)\\n'\n"
+                "        '    def forward(self, vis, states, demo_mask):\\n'\n"
+                "        '        x = torch.cat([vis, states], dim=-1)\\n'\n"
+                "        '        return self.proj(x).detach().view(vis.shape[0], vis.shape[1], 20, 8)\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n"
+                "    orig_seeds = pe.DEFAULT_SEEDS\n"
+                "    pe.DEFAULT_SEEDS = (7,)\n"
+                "    try:\n"
+                "        for name, cpath in (('frozen', frozen_cand), ('detached', detached_cand)):\n"
+                "            out_d = troot / f'out_{name}'\n"
+                "            out_d.mkdir()\n"
+                "            rep = pe.run_feature_proxy(\n"
+                "                candidate_path=cpath,\n"
+                "                dataset_root=ds,\n"
+                "                output_dir=out_d,\n"
+                "                epochs=2,\n"
+                "                train_eps_per_task=2,\n"
+                "                val_eps_per_task=2,\n"
+                "                min_free_vram_mb=999999,\n"
+                "            )\n"
+                "            score = rep['summary']['proposed_memory']['proxy_score_mean']\n"
+                "            assert math.isfinite(score) and score > 0.0, (name, score)\n"
+                "            assert (out_d / 'eval_summary.json').is_file()\n"
+                "    finally:\n"
+                "        pe.DEFAULT_SEEDS = orig_seeds\n"
+                "print('P1_7_OK')\n"
+            )
+            cp_p17 = subprocess.run(
+                [str(torch_py), "-c", p17_probe],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cp_p17.returncode,
+                0,
+                f"P1-7 feature-proxy probe failed:\nSTDOUT:\n{cp_p17.stdout}\nSTDERR:\n{cp_p17.stderr}",
+            )
+            self.assertIn("P1_7_OK", cp_p17.stdout)
+
+            # ----------------------------------------------------------
+            # P1-9: SQLite URI with #/?, spaced [ storage ] + non-BMP TOML +
+            #       missing base cfg, symlink co_scientist.db -> archive/run.sqlite3,
+            #       and update_coscientist_hypothesis_outcome harness fallback
+            # ----------------------------------------------------------
+            special_dir = root / "dir#hash?query=1"
+            special_dir.mkdir(parents=True)
+            special_db = special_dir / "co_scientist.db"
+            sconn = sqlite3.connect(str(special_db))
+            try:
+                sconn.executescript(
+                    """
+                    CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT, research_goal TEXT);
+                    CREATE TABLE hypotheses (
+                        id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
+                        strategy TEXT, title TEXT, summary TEXT, full_text TEXT,
+                        artifact_path TEXT, elo REAL, matches_played INTEGER, state TEXT
+                    );
+                    CREATE TABLE system_feedback (
+                        id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
+                        source TEXT, kind TEXT, target_id TEXT, text TEXT,
+                        artifact_path TEXT, active INTEGER
+                    );
+                    INSERT INTO sessions VALUES ('s_special', '2026-01-01T00:00:00Z', 'robomme memory');
+                    INSERT INTO hypotheses VALUES (
+                        'h_special', 's_special', '2026-01-01T00:00:00Z',
+                        'gen', 'RoboMME Special Path Idea', 'summary', 'full text',
+                        '', 1550.0, 2, 'active'
+                    );
+                    """
+                )
+                sconn.commit()
+            finally:
+                sconn.close()
+            self.assertEqual(lc_mod._list_cosci_sessions(special_db), ["s_special"])
+            special_briefs = export_from_coscientist(
+                cosci_db=special_db, limit=3, harness="robomme"
+            )
+            self.assertEqual(len(special_briefs), 1)
+            self.assertEqual(special_briefs[0]["item_id"], "cosci:h_special")
+
+            # TOML override: [ storage ] spacing + non-BMP dir_🚀 + missing base cfg FileNotFoundError
+            spaced_toml = root / "spaced_cosci.toml"
+            spaced_toml.write_text(
+                '[llm]\nprovider = "agy_cli"\n\n[ storage ] # spaced header\ndata_dir = "./old"\n',
+                encoding="utf-8",
+            )
+            emoji_dir = root / "dir_🚀_data"
+            emoji_dir.mkdir()
+            built_toml = lc_mod._build_cosci_config_with_data_dir(spaced_toml, emoji_dir)
+            try:
+                parsed_toml = tomllib.loads(built_toml.read_text(encoding="utf-8"))
+                self.assertEqual(parsed_toml["storage"]["data_dir"], str(emoji_dir.resolve()))
+                self.assertEqual(parsed_toml["llm"]["provider"], "agy_cli")
+            finally:
+                built_toml.unlink(missing_ok=True)
+            with self.assertRaises(FileNotFoundError):
+                lc_mod._build_cosci_config_with_data_dir(root / "does_not_exist.toml", emoji_dir)
+
+            # Symlink co_scientist.db -> archive/run.sqlite3 passes basename check in run_ideate
+            sym_parent = root / "sym_data"
+            sym_archive = sym_parent / "archive"
+            sym_archive.mkdir(parents=True)
+            real_archive_db = sym_archive / "run.sqlite3"
+            sqlite3.connect(str(real_archive_db)).close()
+            sym_db = sym_parent / "co_scientist.db"
+            sym_db.symlink_to(real_archive_db)
+            captured_cfg_data_dir: list[str] = []
+
+            class _DoneProc:
+                pid = 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            def _spy_ideate_popen(cmd: list[str], **_kw: Any) -> _DoneProc:
+                cfg_fp = pathlib.Path(cmd[cmd.index("--config") + 1])
+                parsed = tomllib.loads(cfg_fp.read_text(encoding="utf-8"))
+                captured_cfg_data_dir.append(str(parsed["storage"]["data_dir"]))
+                return _DoneProc()
+
+            with (
+                mock.patch.object(subprocess, "Popen", side_effect=_spy_ideate_popen),
+                mock.patch.object(lc_mod, "export_from_coscientist", return_value=[]),
+            ):
+                lc_mod.run_ideate("symlink goal", cosci_db=sym_db, wall_clock_sec=30)
+            self.assertEqual(captured_cfg_data_dir, [str(sym_parent.resolve())])
+
+            # update_coscientist_hypothesis_outcome(..., cosci_db=None) tries harness first,
+            # falls back to resolve_default_cosci_db() for default domain='autoresearch'
+            with (
+                mock.patch.object(lc_mod, "resolve_cosci_db_for_harness", return_value=special_db) as m_har,
+                mock.patch.object(lc_mod, "resolve_default_cosci_db") as m_def,
+            ):
+                wb_robomme = update_coscientist_hypothesis_outcome(
+                    cosci_db=None,
+                    item_id="cosci:h_special",
+                    run_id="r-p19-robomme",
+                    hypothesis_title="RoboMME Special Path Idea",
+                    domain="robomme",
+                    decision="PROCEED",
+                    diagnosis="good",
+                )
+                self.assertTrue(wb_robomme["updated"])
+                m_har.assert_called_once_with("robomme")
+                m_def.assert_not_called()
+
+            with mock.patch.object(lc_mod, "resolve_default_cosci_db", return_value=special_db) as m_def2:
+                wb_default = update_coscientist_hypothesis_outcome(
+                    cosci_db=None,
+                    item_id="cosci:h_special",
+                    run_id="r-p19-default",
+                    hypothesis_title="RoboMME Special Path Idea",
+                    decision="REFINE",
+                    diagnosis="ok",
+                )
+                self.assertTrue(wb_default["updated"])
+                m_def2.assert_called_once()
+
+            # ----------------------------------------------------------
+            # P1-10: bootstrap_external dirty edit outside patch hunk,
+            #        non-ASCII untracked overlay, clone-missing non-empty dir,
+            #        and empty patched_files with non-empty patch
+            # ----------------------------------------------------------
+            b10_src = root / "b10_src"
+            r1_s = b10_src / "external" / "repo1"
+            r2_s = b10_src / "external" / "repo2"
+            for rdir, pkg in ((r1_s, "pkg1"), (r2_s, "pkg2")):
+                (rdir / pkg).mkdir(parents=True)
+                lines = [f"line_{i} = {i}\n" for i in range(1, 35)]
+                (rdir / pkg / "m.py").write_text("".join(lines), encoding="utf-8")
+                subprocess.run(["git", "-C", str(rdir), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "config", "user.email", "t@e.com"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "config", "user.name", "t"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(rdir), "commit", "-q", "-m", "base"], check=True)
+                # Patch only line 1
+                lines[0] = "line_1 = 999\n"
+                (rdir / pkg / "m.py").write_text("".join(lines), encoding="utf-8")
+            specs10 = {
+                "repo1": {"rel_path": "external/repo1", "upstream_url": str(r1_s), "overlay_allow_prefixes": ("pkg1/",)},
+                "repo2": {"rel_path": "external/repo2", "upstream_url": str(r2_s), "overlay_allow_prefixes": ("pkg2/",)},
+            }
+            pdir10 = root / "b10_patches"
+            with mock.patch.object(be_mod, "EXTERNAL_SPECS", specs10):
+                be_mod.export_external_patches(source_root=b10_src, patch_root=pdir10)
+                tgt10 = root / "b10_tgt"
+                r1_t = tgt10 / "external" / "repo1"
+                r2_t = tgt10 / "external" / "repo2"
+                subprocess.run(["git", "clone", "-q", str(r1_s), str(r1_t)], check=True)
+                subprocess.run(["git", "clone", "-q", str(r2_s), str(r2_t)], check=True)
+                orig_r1 = (r1_t / "pkg1" / "m.py").read_text(encoding="utf-8")
+
+                # (a) Dirty edit on line 34 of repo2/pkg2/m.py (OUTSIDE patch hunk at line 1!)
+                r2_lines = (r2_t / "pkg2" / "m.py").read_text(encoding="utf-8").splitlines(keepends=True)
+                r2_lines[-1] = "line_34 = 99999\n"
+                (r2_t / "pkg2" / "m.py").write_text("".join(r2_lines), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "modified tracked file"):
+                    be_mod.apply_external_patches(target_root=tgt10, patch_root=pdir10, reset_modified=False)
+                self.assertEqual((r1_t / "pkg1" / "m.py").read_text(encoding="utf-8"), orig_r1)
+
+                # (b) Restore m.py, add non-ASCII stray overlay pkg2/实验.py -> must be caught before mutating repo1
+                subprocess.run(["git", "-C", str(r2_t), "checkout", "--", "pkg2/m.py"], check=True)
+                non_ascii_ov = r2_t / "pkg2" / "实验.py"
+                non_ascii_ov.write_text("x = 1\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "unexported overlay"):
+                    be_mod.apply_external_patches(target_root=tgt10, patch_root=pdir10, reset_modified=False)
+                self.assertEqual((r1_t / "pkg1" / "m.py").read_text(encoding="utf-8"), orig_r1)
+                non_ascii_ov.unlink()
+
+                # (c) Under clone_missing=True, non-empty directory without .git at repo2 rejects before mutating repo1
+                tgt10_cm = root / "b10_tgt_cm"
+                r1_cm = tgt10_cm / "external" / "repo1"
+                r2_cm = tgt10_cm / "external" / "repo2"
+                subprocess.run(["git", "clone", "-q", str(r1_s), str(r1_cm)], check=True)
+                r2_cm.mkdir(parents=True)
+                (r2_cm / "blocker.txt").write_text("hi", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "non-empty directory"):
+                    be_mod.apply_external_patches(
+                        target_root=tgt10_cm, patch_root=pdir10, clone_missing=True, reset_modified=False
+                    )
+                self.assertEqual((r1_cm / "pkg1" / "m.py").read_text(encoding="utf-8"), orig_r1)
+
+            # (d) Empty patched_files={} with non-empty deletion-only patch MUST apply patch (not all([]) == True)
+            del_src = root / "del_src"
+            r_del = del_src / "external" / "rdel"
+            (r_del / "pkg").mkdir(parents=True)
+            (r_del / "pkg" / "keep.py").write_text("k = 1\n", encoding="utf-8")
+            (r_del / "pkg" / "obsolete.py").write_text("old = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(r_del), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(r_del), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(r_del), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(r_del), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(r_del), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(r_del), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (r_del / "pkg" / "obsolete.py").unlink()
+            del_patch_text = subprocess.run(
+                ["git", "-C", str(r_del), "diff", "--binary", base_sha, "--"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            del_patch_root = root / "del_patches"
+            del_patch_root.mkdir()
+            (del_patch_root / "rdel.patch").write_text(del_patch_text, encoding="utf-8")
+            (del_patch_root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "autoresearch-external-v1",
+                        "repos": {
+                            "rdel": {
+                                "rel_path": "external/rdel",
+                                "upstream_url": str(r_del),
+                                "base_commit": base_sha,
+                                "patch_file": "rdel.patch",
+                                "patch_sha256": be_mod._sha256_bytes(del_patch_text.encode("utf-8")),
+                                "overlay_dir": "overlays/rdel",
+                                "patched_files": {},
+                                "overlay_files": {},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            del_tgt = root / "del_tgt"
+            subprocess.run(["git", "clone", "-q", str(r_del), str(del_tgt / "external" / "rdel")], check=True)
+            with (
+                mock.patch.object(
+                    be_mod,
+                    "EXTERNAL_SPECS",
+                    {"rdel": {"rel_path": "external/rdel", "upstream_url": str(r_del), "overlay_allow_prefixes": ("pkg/",)}},
+                ),
+                mock.patch.object(be_mod, "verify_external_tree", return_value={"all_ok": True, "repos": {}}),
+            ):
+                app_res = be_mod.apply_external_patches(
+                    target_root=del_tgt, patch_root=del_patch_root, reset_modified=False
+                )
+            self.assertEqual(app_res["repos"]["rdel"]["patch_action"], "applied")
+            self.assertFalse((del_tgt / "external" / "rdel" / "pkg" / "obsolete.py").exists())
+
+            # ----------------------------------------------------------
+            # P1-11 (colab_bridge): colab_preflight_report redacts proxy credentials
+            # ----------------------------------------------------------
+            cb_mod.ensure_rc_importable()
+            from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+            with (
+                mock.patch.object(ColabCliSandbox, "check_colab_available", return_value=(False, "unauth")),
+                mock.patch.object(cb_mod, "discover_local_google_drives", return_value=[]),
+                mock.patch.object(cb_mod, "normalize_colab_drive_queue_dir", return_value=None),
+            ):
+                pref = cb_mod.colab_preflight_report(
+                    proxy_url="http://alice:supersecretpass@127.0.0.1:7897",
+                    auto_proxy=False,
+                )
+            self.assertNotIn("supersecretpass", pref["proxy_url"])
+            self.assertNotIn("alice", pref["proxy_url"])
+            self.assertIn("http://[REDACTED]@127.0.0.1:7897", pref["proxy_url"])
 
 
 if __name__ == "__main__":

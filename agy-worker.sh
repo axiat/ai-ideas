@@ -154,6 +154,7 @@ stamp="$launch_root/tmp/agy.last-launch"
 lockd="$launch_root/tmp/agy.launch.lock"
 lock_held=0
 iso_home=""
+sleep_pid=""
 agy_pid=""
 cleanup() {
   if [ "$lock_held" -eq 1 ] && [ -n "${lockd:-}" ]; then
@@ -170,17 +171,22 @@ cleanup() {
 on_signal() {
   sig="$1"
   exit_code="$2"
+  if [ -n "${sleep_pid:-}" ]; then
+    kill -TERM "$sleep_pid" 2>/dev/null || true
+    kill -KILL "$sleep_pid" 2>/dev/null || true
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  fi
   if [ -n "${agy_pid:-}" ]; then
-    kill "-$sig" "$agy_pid" 2>/dev/null || true
+    kill "-$sig" "-$agy_pid" 2>/dev/null || kill "-$sig" "$agy_pid" 2>/dev/null || true
     _i=0
     while [ "$_i" -lt 10 ]; do
-      kill -0 "$agy_pid" 2>/dev/null || break
+      kill -0 "-$agy_pid" 2>/dev/null || kill -0 "$agy_pid" 2>/dev/null || break
       sleep 0.2
       _i=$((_i + 1))
     done
-    if kill -0 "$agy_pid" 2>/dev/null; then
-      kill -KILL "$agy_pid" 2>/dev/null || true
-    fi
+    kill -KILL "-$agy_pid" 2>/dev/null || true
+    kill -KILL "$agy_pid" 2>/dev/null || true
     wait "$agy_pid" 2>/dev/null || true
     agy_pid=""
   fi
@@ -188,6 +194,7 @@ on_signal() {
   exit "$exit_code"
 }
 trap cleanup EXIT
+trap 'on_signal HUP 129' HUP
 trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 
@@ -202,7 +209,10 @@ if [ "$gap" -gt 0 ]; then
       rm -rf "$lockd"
       continue
     fi
-    sleep 1
+    sleep 1 &
+    sleep_pid=$!
+    wait "$sleep_pid" || true
+    sleep_pid=""
   done
   lock_held=1
   echo $$ > "$lockd/pid"
@@ -211,7 +221,10 @@ if [ "$gap" -gt 0 ]; then
   wait_s=$(( last + gap - now ))
   if [ "$wait_s" -gt 0 ]; then
     echo "agy-worker: launch gap is ${gap}s; waiting ${wait_s}s" >&2
-    sleep "$wait_s"
+    sleep "$wait_s" &
+    sleep_pid=$!
+    wait "$sleep_pid" || true
+    sleep_pid=""
   fi
   now=$(date +%s)
   if ! launch_stamp write "$now"; then
@@ -229,6 +242,10 @@ tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
 iso_home=$(umask 077 && mktemp -d "${tmp_base}/agy-worker-home.XXXXXX") || {
   echo "agy-worker: cannot create isolated HOME" >&2
+  exit 1
+}
+iso_home="$(cd "$iso_home" && pwd)" || {
+  echo "agy-worker: cannot canonicalize isolated HOME" >&2
   exit 1
 }
 if ! chmod 700 "$iso_home"; then
@@ -277,7 +294,17 @@ agy_args=(--dangerously-skip-permissions --disable-slash-commands --model "$mode
 [ -n "$effort" ] && agy_args+=(--effort "$effort")
 unset GEMINI_API_KEY GOOGLE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY CODEX_API_KEY OPENALEX_API_KEY
 rc=0
-HOME="$iso_home" agy "${agy_args[@]}" -p "${pre}
+HOME="$iso_home" python3 -c '
+import os, signal, sys
+os.setsid()
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except FileNotFoundError:
+    sys.stderr.write(f"agy-worker: command not found: {sys.argv[1]}\n")
+    raise SystemExit(127)
+' agy "${agy_args[@]}" -p "${pre}
 
 ${prompt}" &
 agy_pid=$!

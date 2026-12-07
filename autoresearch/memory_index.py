@@ -19,9 +19,12 @@ import hashlib
 import json
 import math
 import pathlib
+import random
 import re
 import sqlite3
-from typing import Any
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_COMPACT_DB = ROOT / ".ai-ideas" / "compact_memory.sqlite3"
@@ -106,6 +109,71 @@ CREATE TABLE IF NOT EXISTS empirical_runs (
 CREATE INDEX IF NOT EXISTS idx_empirical_runs_item ON empirical_runs(item_id);
 """
 
+_SCHEMA_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS memory_items (
+        item_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        row_number INTEGER,
+        date TEXT NOT NULL DEFAULT '',
+        theme TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        overlap TEXT NOT NULL DEFAULT 'unknown',
+        category TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        awr_ready INTEGER NOT NULL DEFAULT 0 CHECK (awr_ready IN (0, 1)),
+        revised_markdown TEXT NOT NULL DEFAULT '',
+        vector BLOB NOT NULL,
+        norm REAL NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_memory_items_verdict ON memory_items(verdict, awr_ready)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_items_theme ON memory_items(theme)",
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+        item_id UNINDEXED,
+        title,
+        summary,
+        theme,
+        reason,
+        revised_markdown,
+        tokenize = 'unicode61'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS empirical_runs (
+        run_id TEXT PRIMARY KEY,
+        item_id TEXT,
+        hypothesis_title TEXT NOT NULL,
+        source_framework TEXT NOT NULL,
+        target_repo TEXT NOT NULL,
+        eval_mode TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT '',
+        backend TEXT NOT NULL DEFAULT '',
+        primary_metric_key TEXT NOT NULL DEFAULT 'proxy_score',
+        primary_metric_value REAL,
+        proxy_score REAL,
+        memory_gain_pct REAL,
+        val_action_mse REAL,
+        infer_ms REAL,
+        peak_vram_mb REAL,
+        stage15_decision TEXT NOT NULL DEFAULT '',
+        failure_diagnosis TEXT NOT NULL DEFAULT '',
+        artifact_dir TEXT NOT NULL DEFAULT '',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_empirical_runs_item ON empirical_runs(item_id)",
+)
+_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {"memory_items", "memory_fts", "empirical_runs"}
+)
+_T = TypeVar("_T")
+
 _EMPIRICAL_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("domain", "TEXT NOT NULL DEFAULT ''"),
     ("backend", "TEXT NOT NULL DEFAULT ''"),
@@ -159,7 +227,49 @@ def _cosine(vec_a: array.array, blob_b: bytes, norm_b: float) -> float:
     return float(sum(a * b for a, b in zip(vec_a, vec_b)))
 
 
-def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
+def _run_with_lock_retry(
+    fn: Callable[[], _T],
+    *,
+    max_attempts: int = 25,
+    base_delay: float = 0.015,
+    max_delay: float = 0.25,
+) -> _T:
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_lock_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            delay = min(max_delay, base_delay * (1.5**attempt)) * random.uniform(0.5, 1.5)
+            time.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _schema_ready(conn: sqlite3.Connection) -> bool:
+    user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if user_version < SCHEMA_USER_VERSION:
+        return False
+    tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if not _REQUIRED_TABLES.issubset(tables):
+        return False
+    existing_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(empirical_runs)")
+    }
+    return all(col_name in existing_cols for col_name, _col_def in _EMPIRICAL_MIGRATION_COLUMNS)
+
+
+def _apply_empirical_migration_in_tx(conn: sqlite3.Connection) -> None:
     existing = {
         str(row["name"])
         for row in conn.execute("PRAGMA table_info(empirical_runs)")
@@ -176,64 +286,88 @@ def _ensure_empirical_columns(conn: sqlite3.Connection) -> None:
     if user_version >= SCHEMA_USER_VERSION:
         return
 
-    with conn:
-        conn.execute(
-            """
-            UPDATE empirical_runs
-            SET domain = 'robomme'
-            WHERE domain = ''
-              AND (
-                  run_id LIKE 'vla-%'
-                  OR lower(target_repo) LIKE '%robomme%'
-                  OR eval_mode IN ('feature-proxy', 'sim-proxy')
+    conn.execute(
+        """
+        UPDATE empirical_runs
+        SET domain = 'robomme'
+        WHERE domain = ''
+          AND (
+              run_id LIKE 'vla-%'
+              OR lower(target_repo) LIKE '%robomme%'
+              OR eval_mode IN ('feature-proxy', 'sim-proxy')
+          )
+        """
+    )
+    conn.execute(
+        """
+        UPDATE empirical_runs
+        SET backend = 'ssh3'
+        WHERE backend = '' AND lower(target_repo) LIKE 'ssh3:%'
+        """
+    )
+    conn.execute(
+        """
+        UPDATE empirical_runs
+        SET primary_metric_value = proxy_score
+        WHERE primary_metric_value IS NULL AND proxy_score IS NOT NULL
+        """
+    )
+    conn.execute(
+        """
+        UPDATE empirical_runs
+        SET stage15_decision = 'ERROR'
+        WHERE primary_metric_value IS NULL
+          AND proxy_score IS NULL
+          AND stage15_decision = 'PIVOT'
+          AND (
+              failure_diagnosis LIKE '%execution failed (rc=-1)%'
+              OR failure_diagnosis LIKE '%execution failed on %(rc=-1)%'
+              OR failure_diagnosis LIKE '%proxy dataset not found%'
+              OR failure_diagnosis LIKE '%SSH timed out%'
+              OR failure_diagnosis LIKE '%Colab execution exceeded outer timeout%'
+              OR failure_diagnosis LIKE '%Colab worker did not complete task%'
+              OR (
+                  failure_diagnosis LIKE '%LLM synthesis error%'
+                  AND failure_diagnosis NOT LIKE '%; Iteration %'
               )
-            """
-        )
-        conn.execute(
-            """
-            UPDATE empirical_runs
-            SET backend = 'ssh3'
-            WHERE backend = '' AND lower(target_repo) LIKE 'ssh3:%'
-            """
-        )
-        conn.execute(
-            """
-            UPDATE empirical_runs
-            SET primary_metric_value = proxy_score
-            WHERE primary_metric_value IS NULL AND proxy_score IS NOT NULL
-            """
-        )
-        conn.execute(
-            """
-            UPDATE empirical_runs
-            SET stage15_decision = 'ERROR'
-            WHERE primary_metric_value IS NULL
-              AND proxy_score IS NULL
-              AND stage15_decision = 'PIVOT'
-              AND (
-                  failure_diagnosis LIKE '%execution failed (rc=-1)%'
-                  OR failure_diagnosis LIKE '%execution failed on %(rc=-1)%'
-                  OR failure_diagnosis LIKE '%proxy dataset not found%'
-                  OR failure_diagnosis LIKE '%SSH timed out%'
-                  OR failure_diagnosis LIKE '%Colab execution exceeded outer timeout%'
-                  OR failure_diagnosis LIKE '%Colab worker did not complete task%'
-                  OR (
-                      failure_diagnosis LIKE '%LLM synthesis error%'
-                      AND failure_diagnosis NOT LIKE '%; Iteration %'
-                  )
-              )
-              AND lower(failure_diagnosis) NOT LIKE '%failed validation%'
-              AND lower(failure_diagnosis) NOT LIKE '%(rc=1)%'
-              AND lower(failure_diagnosis) NOT LIKE '%(rc=2)%'
-              AND lower(failure_diagnosis) NOT LIKE '%candidate_execution_timeout%'
-              AND lower(failure_diagnosis) NOT LIKE '%candidate execution timed out%'
-              AND lower(failure_diagnosis) NOT LIKE '%causal_leakage%'
-              AND lower(failure_diagnosis) NOT LIKE '%shape_violation%'
-              AND lower(failure_diagnosis) NOT LIKE '%param_budget_violation%'
-              AND lower(failure_diagnosis) NOT LIKE '%device_placement_violation%'
-            """
-        )
-        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+          )
+          AND lower(failure_diagnosis) NOT LIKE '%failed validation%'
+          AND lower(failure_diagnosis) NOT LIKE '%(rc=1)%'
+          AND lower(failure_diagnosis) NOT LIKE '%(rc=2)%'
+          AND lower(failure_diagnosis) NOT LIKE '%candidate_execution_timeout%'
+          AND lower(failure_diagnosis) NOT LIKE '%candidate execution timed out%'
+          AND lower(failure_diagnosis) NOT LIKE '%causal_leakage%'
+          AND lower(failure_diagnosis) NOT LIKE '%shape_violation%'
+          AND lower(failure_diagnosis) NOT LIKE '%param_budget_violation%'
+          AND lower(failure_diagnosis) NOT LIKE '%device_placement_violation%'
+        """
+    )
+    conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+
+
+def _ensure_empirical_columns(
+    conn: sqlite3.Connection,
+    *,
+    manage_transaction: bool = True,
+) -> None:
+    if not manage_transaction or conn.in_transaction:
+        _apply_empirical_migration_in_tx(conn)
+        return
+    prev_iso = conn.isolation_level
+    if prev_iso is not None:
+        conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _apply_empirical_migration_in_tx(conn)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        if prev_iso is not None:
+            conn.isolation_level = prev_iso
 
 
 def open_db(
@@ -243,14 +377,41 @@ def open_db(
 ) -> sqlite3.Connection:
     db_path = pathlib.Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.executescript(SCHEMA_SQL)
-    _ensure_empirical_columns(conn)
-    if isolation_level != "":
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
+
+        def _ensure_wal_mode() -> None:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+            cur_mode = str(row[0]).strip().lower() if row is not None else ""
+            if cur_mode != "wal":
+                conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+
+        _run_with_lock_retry(_ensure_wal_mode)
+
+        def _init_schema_and_migrate() -> None:
+            if _schema_ready(conn):
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not _schema_ready(conn):
+                    for stmt in _SCHEMA_DDL_STATEMENTS:
+                        conn.execute(stmt)
+                    _ensure_empirical_columns(conn, manage_transaction=False)
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        _run_with_lock_retry(_init_schema_and_migrate)
         conn.isolation_level = isolation_level
-    return conn
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _parse_awr_ready_file(path: pathlib.Path) -> dict[str, Any] | None:

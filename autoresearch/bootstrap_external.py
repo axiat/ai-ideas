@@ -40,15 +40,20 @@ EXTERNAL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def _git_list_paths(repo_dir: pathlib.Path, args: list[str]) -> list[str]:
+    out = _run_git(repo_dir, ["-c", "core.quotepath=false", *args]).stdout
+    return [entry for entry in out.split("\0") if entry]
+
+
 def _discover_untracked_overlays(
     repo_dir: pathlib.Path,
     prefixes: tuple[str, ...],
 ) -> list[str]:
-    untracked_raw = _run_git(
-        repo_dir, ["ls-files", "--others", "--exclude-standard"]
-    ).stdout.splitlines()
+    untracked_raw = _git_list_paths(
+        repo_dir, ["ls-files", "-z", "--others", "--exclude-standard"]
+    )
     found: list[str] = []
-    for rel in sorted(line.strip() for line in untracked_raw if line.strip()):
+    for rel in sorted(untracked_raw):
         if not rel.startswith(prefixes):
             continue
         if "__pycache__" in rel or rel.endswith((".pyc", ".pyo")):
@@ -86,11 +91,7 @@ def export_external_patches(
         repo_dir = source_root / spec["rel_path"]
         if not (repo_dir / ".git").exists():
             raise FileNotFoundError(f"Missing git repository: {repo_dir}")
-        staged = [
-            line.strip()
-            for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
-            if line.strip()
-        ]
+        staged = _git_list_paths(repo_dir, ["diff", "--cached", "--name-only", "-z"])
         if staged:
             raise RuntimeError(
                 f"{name}: dirty git index detected ({staged}); unstage with "
@@ -115,11 +116,9 @@ def export_external_patches(
             patch_filename = f"{name}.patch"
             staged_patches[patch_filename] = patch_text
 
-            mod_names = [
-                line.strip()
-                for line in _run_git(repo_dir, ["diff", "--name-only", base_commit, "--"]).stdout.splitlines()
-                if line.strip()
-            ]
+            mod_names = _git_list_paths(
+                repo_dir, ["diff", "--name-only", "-z", base_commit, "--"]
+            )
             patched_files = {
                 rel: _sha256_file(repo_dir / rel)
                 for rel in sorted(mod_names)
@@ -199,22 +198,16 @@ def verify_external_tree(
             repo_status["ok"] = False
             repo_status["mismatches"].append(f"patch digest mismatch for {patch_file}")
 
-        staged_files = [
-            line.strip()
-            for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
-            if line.strip()
-        ]
+        staged_files = _git_list_paths(repo_dir, ["diff", "--cached", "--name-only", "-z"])
         for staged_rel in sorted(staged_files):
             repo_status["ok"] = False
             repo_status["mismatches"].append(f"dirty git index: {staged_rel}")
 
-        actual_mod_names = {
-            line.strip()
-            for line in _run_git(
-                repo_dir, ["diff", "--name-only", rspec["base_commit"], "--"]
-            ).stdout.splitlines()
-            if line.strip()
-        }
+        actual_mod_names = set(
+            _git_list_paths(
+                repo_dir, ["diff", "--name-only", "-z", rspec["base_commit"], "--"]
+            )
+        )
         expected_mod_names = set(rspec.get("patched_files", {}))
         for unexported_mod in sorted(actual_mod_names - expected_mod_names):
             repo_status["ok"] = False
@@ -287,6 +280,15 @@ def apply_external_patches(
                 raise FileNotFoundError(
                     f"Missing {repo_dir}; re-run with --clone-missing to clone {rspec['upstream_url']}."
                 )
+            if repo_dir.exists() or repo_dir.is_symlink():
+                if not repo_dir.is_dir() or repo_dir.is_symlink():
+                    raise RuntimeError(
+                        f"{name}: clone target exists and is not an empty directory: {repo_dir}"
+                    )
+                if any(repo_dir.iterdir()):
+                    raise RuntimeError(
+                        f"{name}: clone target is a non-empty directory without .git: {repo_dir}"
+                    )
             continue
         head = _run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
         if head != rspec["base_commit"]:
@@ -294,21 +296,13 @@ def apply_external_patches(
                 f"{name}: HEAD {head} does not match pinned base_commit {rspec['base_commit']}"
             )
         if not reset_modified:
-            staged = [
-                line.strip()
-                for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
-                if line.strip()
-            ]
+            staged = _git_list_paths(repo_dir, ["diff", "--cached", "--name-only", "-z"])
             if staged:
                 raise RuntimeError(
                     f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
                 )
             patched_files_pre: dict[str, str] = rspec.get("patched_files", {})
-            dirty_tracked = {
-                line.strip()
-                for line in _run_git(repo_dir, ["diff", "--name-only"]).stdout.splitlines()
-                if line.strip()
-            }
+            dirty_tracked = set(_git_list_paths(repo_dir, ["diff", "--name-only", "-z"]))
             dirty_unrelated = sorted(dirty_tracked - set(patched_files_pre))
             if dirty_unrelated:
                 raise RuntimeError(
@@ -341,6 +335,11 @@ def apply_external_patches(
                     raise RuntimeError(
                         f"{name}: git apply --check failed: {check_cp.stderr.strip()}"
                     )
+            if not already_patched_pre and dirty_tracked:
+                raise RuntimeError(
+                    f"{name}: modified tracked file(s) detected ({sorted(dirty_tracked)}); "
+                    "revert or re-run with --reset-modified."
+                )
 
     for name, rspec in manifest.get("repos", {}).items():
         repo_dir = target_root / rspec["rel_path"]
@@ -379,18 +378,14 @@ def apply_external_patches(
                         if stray_fp.is_file() or stray_fp.is_symlink():
                             stray_fp.unlink()
         else:
-            staged = [
-                line.strip()
-                for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
-                if line.strip()
-            ]
+            staged = _git_list_paths(repo_dir, ["diff", "--cached", "--name-only", "-z"])
             if staged:
                 raise RuntimeError(
                     f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
                 )
 
         patched_files: dict[str, str] = rspec.get("patched_files", {})
-        already_patched = all(
+        already_patched = bool(patched_files) and all(
             (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
             for rel, sha in patched_files.items()
         )

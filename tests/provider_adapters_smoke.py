@@ -1399,6 +1399,164 @@ class PortableAgentSmoke(unittest.TestCase):
                 for key in vendor_keys:
                     self.assertNotIn(key, agy_env3)
 
+    def test_agy_worker_sh_relative_tmpdir_hup_int_child_pgid_and_launch_gap_signal(self):
+        import signal as sig_mod
+        import time as time_mod
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            mirror = root / "mirror"
+            mirror.mkdir()
+            launch_root = root / "launch"
+            launch_root.mkdir()
+            fake_home = root / "host_home"
+            (fake_home / ".gemini").mkdir(parents=True)
+            (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
+
+            # 1. Relative TMPDIR=./rel_tmp must canonicalize iso_home before cd "$repo" and clean up
+            caller_cwd = root / "caller_cwd"
+            rel_tmp = caller_cwd / "rel_tmp"
+            rel_tmp.mkdir(parents=True)
+            bin_dir = root / "bin_rel"
+            bin_dir.mkdir()
+            fake_agy = bin_dir / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib\n"
+                "home = os.environ['HOME']\n"
+                "print(json.dumps({'home': home, 'is_abs': os.path.isabs(home), 'oauth': (pathlib.Path(home) / '.gemini' / 'oauth_creds.json').is_symlink()}))\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            rel_env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                TMPDIR="./rel_tmp",
+                PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                AGY_REPO=str(mirror),
+                AGY_LAUNCH_ROOT=str(launch_root),
+                AGY_LAUNCH_GAP_SEC="0",
+            )
+            cp_rel = subprocess.run(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                cwd=str(caller_cwd),
+                env=rel_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_rel.returncode, 0, cp_rel.stderr)
+            rel_info = json.loads(cp_rel.stdout.strip())
+            self.assertTrue(rel_info["is_abs"], rel_info)
+            self.assertTrue(rel_info["oauth"], rel_info)
+            self.assertFalse(pathlib.Path(rel_info["home"]).exists())
+            self.assertEqual(list(rel_tmp.iterdir()), [])
+
+            # 2. HUP (129), INT (130), TERM (143) must reap BOTH agy AND grandchild tools + clean iso_home
+            for sig_val, expected_rc in (
+                (sig_mod.SIGHUP, 129),
+                (sig_mod.SIGINT, 130),
+                (sig_mod.SIGTERM, 143),
+            ):
+                tag = f"sig_{expected_rc}"
+                iso_m = root / f"{tag}_iso.txt"
+                pid_m = root / f"{tag}_pids.json"
+                sb_dir = root / f"bin_{tag}"
+                sb_dir.mkdir()
+                sb_agy = sb_dir / "agy"
+                sb_agy.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, pathlib, subprocess, sys, time\n"
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"pathlib.Path({str(iso_m)!r}).write_text(os.environ['HOME'], encoding='utf-8')\n"
+                    f"pathlib.Path({str(pid_m)!r}).write_text(json.dumps({{'child': os.getpid(), 'grandchild': gc.pid}}), encoding='utf-8')\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                sb_agy.chmod(0o755)
+                s_env = dict(
+                    os.environ,
+                    HOME=str(fake_home),
+                    PATH=f"{sb_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    AGY_REPO=str(mirror),
+                    AGY_LAUNCH_ROOT=str(launch_root),
+                    AGY_LAUNCH_GAP_SEC="0",
+                )
+                with subprocess.Popen(
+                    [str(ROOT / "agy-worker.sh"), "hello"],
+                    env=s_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        for _ in range(100):
+                            if iso_m.is_file() and pid_m.is_file():
+                                break
+                            time_mod.sleep(0.05)
+                        self.assertTrue(pid_m.is_file(), f"child did not start for {tag}")
+                        pids = json.loads(pid_m.read_text(encoding="utf-8"))
+                        iso_path = pathlib.Path(iso_m.read_text(encoding="utf-8").strip())
+                        proc.send_signal(sig_val)
+                        rc_out = proc.wait(timeout=8.0)
+                        self.assertEqual(rc_out, expected_rc, f"wrong exit code for {tag}")
+                        self.assertFalse(iso_path.exists(), f"iso_home leaked for {tag}")
+                        for role, p_num in pids.items():
+                            dead = False
+                            for _ in range(40):
+                                try:
+                                    os.kill(p_num, 0)
+                                    time_mod.sleep(0.05)
+                                except ProcessLookupError:
+                                    dead = True
+                                    break
+                            self.assertTrue(dead, f"{role} PID {p_num} orphaned on {tag}")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+
+            # 3. SIGTERM during long launch-gap sleep aborts immediately and clears launch lock
+            gap_root = root / "gap_launch"
+            (gap_root / "tmp").mkdir(parents=True)
+            (gap_root / "tmp" / "agy.last-launch").write_text(
+                f"{int(time_mod.time())}\n", encoding="utf-8"
+            )
+            gap_env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                AGY_REPO=str(mirror),
+                AGY_LAUNCH_ROOT=str(gap_root),
+                AGY_LAUNCH_GAP_SEC="60",
+            )
+            t0 = time_mod.monotonic()
+            with subprocess.Popen(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=gap_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as gap_proc:
+                try:
+                    lock_dir = gap_root / "tmp" / "agy.launch.lock"
+                    for _ in range(100):
+                        if lock_dir.is_dir():
+                            break
+                        time_mod.sleep(0.05)
+                    self.assertTrue(lock_dir.is_dir(), "launch lock never acquired")
+                    time_mod.sleep(0.15)
+                    gap_proc.send_signal(sig_mod.SIGTERM)
+                    gap_rc = gap_proc.wait(timeout=5.0)
+                    elapsed = time_mod.monotonic() - t0
+                    self.assertEqual(gap_rc, 143)
+                    self.assertLess(elapsed, 4.0, f"launch-gap sleep stalled teardown ({elapsed:.2f}s)")
+                    self.assertFalse(lock_dir.exists(), "launch lock leaked on SIGTERM during launch-gap sleep")
+                finally:
+                    if gap_proc.poll() is None:
+                        gap_proc.kill()
+                        gap_proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()
