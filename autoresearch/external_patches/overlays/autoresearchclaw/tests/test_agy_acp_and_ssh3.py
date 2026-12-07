@@ -5968,3 +5968,363 @@ def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
             c_stdio_none.close()
         assert acpx_invoked is False
         assert c_stdio_none._session_ready is False
+
+
+def test_r4_p1_colab_proxy_auth_redaction_sigterm_and_hf_uri_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 4 P1-5..P1-8 regressions for `colab_cli_sandbox.py`."""
+    import os
+    import signal
+    import subprocess
+    import urllib.request
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment import colab_cli_sandbox as colab_mod
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+        _select_proxy_from_env,
+        build_colab_cli_env,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    fake_bin = tmp_path / "fake_colab_r4"
+    fake_bin.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    def _clear_proxy_env(mp: pytest.MonkeyPatch) -> None:
+        for k in (
+            "COLAB_PROXY_URL",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ):
+            mp.delenv(k, raising=False)
+
+    # ------------------------------------------------------------------
+    # R4-P1-5: Proxy selection matches requests HTTPS + websocket-client
+    # ------------------------------------------------------------------
+    # (1) HTTP_PROXY-only MUST NOT count as HTTPS proxy (nor suppress auto_proxy)
+    with monkeypatch.context() as mp_http:
+        _clear_proxy_env(mp_http)
+        mp_http.setenv("HTTP_PROXY", "http://http-only.local:8080")
+        env_no_auto = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert _select_proxy_from_env(env_no_auto) == ""
+        ok_h, msg_h = ColabCliSandbox.check_colab_available(
+            ColabCliConfig(colab_binary=str(fake_bin), auto_proxy=False)
+        )
+        assert ok_h is True
+        assert "http-only.local" not in msg_h
+        assert "proxy=" not in msg_h
+
+        probe_calls = {"n": 0}
+
+        def _detect_local() -> str:
+            probe_calls["n"] += 1
+            return "http://127.0.0.1:7897"
+
+        mp_http.setattr(colab_mod, "_detect_local_proxy_if_needed", _detect_local)
+        env_auto = build_colab_cli_env(ColabCliConfig(auto_proxy=True))
+        assert probe_calls["n"] == 1, "HTTP_PROXY-only suppressed auto_proxy!"
+        assert _select_proxy_from_env(env_auto) == "http://127.0.0.1:7897"
+
+    # (2) Lowercase `https_proxy` > `HTTPS_PROXY` and `all_proxy` > `ALL_PROXY`
+    with monkeypatch.context() as mp_case:
+        _clear_proxy_env(mp_case)
+        mp_case.setenv("HTTPS_PROXY", "http://upper.local:8082")
+        mp_case.setenv("https_proxy", "http://lower.local:8081")
+        env_case = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert _select_proxy_from_env(env_case) == "http://lower.local:8081"
+        assert urllib.request.getproxies_environment().get("https") == "http://lower.local:8081"
+
+    with monkeypatch.context() as mp_all_case:
+        _clear_proxy_env(mp_all_case)
+        mp_all_case.setenv("ALL_PROXY", "http://upper-all.local:8084")
+        mp_all_case.setenv("all_proxy", "http://lower-all.local:8083")
+        env_all_case = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert _select_proxy_from_env(env_all_case) == "http://lower-all.local:8083"
+        assert env_all_case.get("https_proxy") == "http://lower-all.local:8083"
+        assert env_all_case.get("HTTPS_PROXY") == "http://lower-all.local:8083"
+
+    # (3) HTTP(S) `ALL_PROXY`-only mirrors into `HTTPS_PROXY`/`https_proxy` for websocket-client
+    with monkeypatch.context() as mp_all_http:
+        _clear_proxy_env(mp_all_http)
+        mp_all_http.setenv("HTTPS_PROXY", "   ")
+        mp_all_http.setenv("ALL_PROXY", "https://u:p@all-tls.local:8443")
+        env_all_http = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert env_all_http.get("https_proxy") == "https://u:p@all-tls.local:8443"
+        assert env_all_http.get("HTTPS_PROXY") == "https://u:p@all-tls.local:8443"
+        assert _select_proxy_from_env(env_all_http) == "https://u:p@all-tls.local:8443"
+
+    # ------------------------------------------------------------------
+    # R4-P1-6: `_AUTH_HEADER_RE` handles raw tokens + log fields, Digest
+    #          space-before-comma, mixed-quote repr() dicts, and token+param headers
+    # ------------------------------------------------------------------
+    auth_cases = [
+        (
+            "Authorization: sk-live_abc123.xyz status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            'Authorization: Digest username="Mufasa" , realm="test", response="6629fae49393a05397450978507c4ef1"',
+            "Authorization: Digest [REDACTED]",
+        ),
+        (
+            repr({"Authorization": "Token abc'def"}),
+            "{'Authorization': \"Token [REDACTED]\"}",
+        ),
+        (
+            repr({"Proxy-Authorization": "ApiKey sk_live_abc'123"}),
+            "{'Proxy-Authorization': \"ApiKey [REDACTED]\"}",
+        ),
+        (
+            repr({"Authorization": "Digest username='u', response='deadbeef1234'"}),
+            "{'Authorization': \"Digest [REDACTED]\"}",
+        ),
+        (
+            '{"Authorization": \'Token abc"def\'}',
+            '{"Authorization": \'Token [REDACTED]\'}',
+        ),
+        (
+            'Authorization: Token raw_tok, sig="top_secret_hmac"',
+            "Authorization: Token [REDACTED]",
+        ),
+        (
+            '{"Authorization": "sk-live_abc123.xyz extra_secret"}',
+            '{"Authorization": "[REDACTED]"}',
+        ),
+    ]
+    for raw_hdr, expected_hdr in auth_cases:
+        red1 = _redact_colab_secrets(raw_hdr)
+        red2 = _redact_colab_secrets(red1)
+        assert red1 == expected_hdr, f"Auth redaction failed: {raw_hdr!r} -> {red1!r}"
+        assert red2 == red1, f"Auth redaction not idempotent: {red1!r} -> {red2!r}"
+
+    # ------------------------------------------------------------------
+    # R4-P1-7: SIGTERM during invalidation/reconciliation blocking windows
+    #          never drops VM tracking or unlinks ephemeral state file early
+    # ------------------------------------------------------------------
+    proj_r4 = tmp_path / "proj_r4"
+    proj_r4.mkdir()
+    (proj_r4 / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    def _run_armed_sigterm(fn: object) -> None:
+        prev_h = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(
+                signal.SIGTERM,
+                lambda _s, _f: (_ for _ in ()).throw(SystemExit(143)),
+            )
+            with pytest.raises(SystemExit) as exc_s:
+                fn()  # type: ignore[operator]
+            assert exc_s.value.code == 143
+        finally:
+            signal.signal(signal.SIGTERM, prev_h)
+
+    # Window 1: SIGTERM during `_invalidate_dead_session()` stop call
+    sb_w1 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r4_sig1",
+    )
+    assert sb_w1._state_file is not None
+    sb_w1._state_file.write_text(json.dumps({"rc-sig1": {"endpoint": "m-s-sig1"}}), encoding="utf-8")
+    sb_w1._active_session = "rc-sig1"
+    sb_w1._owns_session = True
+    w1_stops: list[str] = []
+
+    def _w1_stop(target: str, **_kw: object) -> bool:
+        w1_stops.append(target)
+        if len(w1_stops) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return False
+
+    with monkeypatch.context() as mp_w1:
+        mp_w1.setattr(sb_w1, "_ensure_session", lambda: "rc-sig1")
+        mp_w1.setattr(
+            sb_w1,
+            "_upload_file",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "session 'rc-sig1' not found"),
+        )
+        mp_w1.setattr(sb_w1, "_stop_session_checked", _w1_stop)
+        mp_w1.setattr(
+            sb_w1,
+            "_run_colab",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        _run_armed_sigterm(lambda: sb_w1.run_project(proj_r4, entry_point="main.py", timeout_sec=10))
+    assert w1_stops == ["rc-sig1", "rc-sig1"]
+    assert "rc-sig1" in sb_w1._pending_stop_sessions
+    assert sb_w1._state_file.exists(), "Window 1 unlinked ephemeral state file while VM unstopped!"
+    sb_w1._pending_stop_sessions.clear()
+
+    # Window 2: SIGTERM during `_reconcile_timed_out_allocation()` `_list_session_entries()`
+    sb_w2 = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r4_sig2",
+    )
+    assert sb_w2._state_file is not None
+    sb_w2._state_file.write_text(json.dumps({"rc-sig2": {"endpoint": "m-s-sig2"}}), encoding="utf-8")
+    w2_stops: list[str] = []
+
+    def _w2_list(**_kw: object) -> list[tuple[str, str, str]]:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return [("rc-sig2", "m-s-sig2", "A100")]
+
+    def _w2_stop(target: str, **_kw: object) -> bool:
+        w2_stops.append(target)
+        return False
+
+    with monkeypatch.context() as mp_w2:
+        mp_w2.setattr(sb_w2, "_list_session_entries", _w2_list)
+        mp_w2.setattr(sb_w2, "_stop_session_checked", _w2_stop)
+
+        def _call_w2() -> None:
+            try:
+                sb_w2._reconcile_timed_out_allocation("rc-sig2", pre_entries=[])
+            finally:
+                sb_w2.close()
+
+        _run_armed_sigterm(_call_w2)
+    assert w2_stops == ["rc-sig2", "rc-sig2"]
+    assert "rc-sig2" in sb_w2._pending_stop_sessions
+    assert sb_w2._state_file.exists(), "Window 2 unlinked ephemeral state file while VM unstopped!"
+    sb_w2._pending_stop_sessions.clear()
+
+    # Window 3: SIGTERM during `_reconcile_timed_out_allocation()` owned_post stop
+    sb_w3 = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r4_sig3",
+    )
+    assert sb_w3._state_file is not None
+    sb_w3._state_file.write_text(json.dumps({"rc-sig3": {"endpoint": "m-s-sig3"}}), encoding="utf-8")
+    w3_stops: list[str] = []
+
+    def _w3_stop(target: str, **_kw: object) -> bool:
+        w3_stops.append(target)
+        if len(w3_stops) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return False
+
+    with monkeypatch.context() as mp_w3:
+        mp_w3.setattr(
+            sb_w3,
+            "_list_session_entries",
+            lambda **_kw: [("rc-sig3", "m-s-sig3", "A100")],
+        )
+        mp_w3.setattr(sb_w3, "_stop_session_checked", _w3_stop)
+
+        def _call_w3() -> None:
+            try:
+                sb_w3._reconcile_timed_out_allocation("rc-sig3", pre_entries=[])
+            finally:
+                sb_w3.close()
+
+        _run_armed_sigterm(_call_w3)
+    assert w3_stops == ["rc-sig3", "rc-sig3"]
+    assert "rc-sig3" in sb_w3._pending_stop_sessions
+    assert sb_w3._state_file.exists(), "Window 3 unlinked ephemeral state file while VM unstopped!"
+    sb_w3._pending_stop_sessions.clear()
+
+    # Window 4: SIGTERM during `_reconcile_timed_out_allocation()` raw_pre_list_ep stop
+    sb_w4 = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r4_sig4",
+    )
+    assert sb_w4._state_file is not None
+    sb_w4._state_file.write_text(json.dumps({"rc-sig4": {"endpoint": "m-s-sig4"}}), encoding="utf-8")
+    w4_stops: list[str] = []
+
+    def _w4_wipe_list(**_kw: object) -> list[tuple[str, str, str]]:
+        assert sb_w4._state_file is not None
+        sb_w4._state_file.write_text("{}", encoding="utf-8")
+        return [("?", "m-s-sig4", "A100")]
+
+    def _w4_stop(target: str, **_kw: object) -> bool:
+        w4_stops.append(target)
+        if len(w4_stops) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return False
+
+    with monkeypatch.context() as mp_w4:
+        mp_w4.setattr(sb_w4, "_list_session_entries", _w4_wipe_list)
+        mp_w4.setattr(sb_w4, "_stop_session_checked", _w4_stop)
+
+        def _call_w4() -> None:
+            try:
+                sb_w4._reconcile_timed_out_allocation("rc-sig4", pre_entries=[])
+            finally:
+                sb_w4.close()
+
+        _run_armed_sigterm(_call_w4)
+    assert w4_stops == ["m-s-sig4", "m-s-sig4"]
+    assert "m-s-sig4" in sb_w4._pending_stop_sessions
+    assert sb_w4._state_file.exists(), "Window 4 unlinked ephemeral state file while VM unstopped!"
+    sb_w4._pending_stop_sessions.clear()
+
+    # ------------------------------------------------------------------
+    # R4-P1-8: Colonless `_PROXY_CRED_RE` restricted to HTTP/SOCKS schemes;
+    #          preserves `hf://`, `git+ssh://`, `ssh://` and fixes `,`-vs-`@` typo
+    # ------------------------------------------------------------------
+    uri_stdout = (
+        "SUMMARY condition=hf://gpt2@main/config.json metric=accuracy mean=0.81 std=0.01\n"
+        "SUMMARY condition=hf://distilgpt2@main/config.json metric=accuracy mean=0.73 std=0.02\n"
+        "repo git+ssh://git@github.com/org/repo.git host ssh://ubuntu@host\n"
+        "csv http://example.com,alice@example.com http://user:p@ss@proxy:8080,bob@example.com\n"
+        "creds http://token@proxy:8080 https://u:pw@proxy:8080 socks5h://tok@proxy:1080 ftp://u:pw@host/file\n"
+    )
+    red_uri = _redact_colab_secrets(uri_stdout)
+    assert _redact_colab_secrets(red_uri) == red_uri
+    assert "hf://gpt2@main/config.json" in red_uri
+    assert "hf://distilgpt2@main/config.json" in red_uri
+    assert "git+ssh://git@github.com/org/repo.git" in red_uri
+    assert "ssh://ubuntu@host" in red_uri
+    assert "http://example.com,alice@example.com" in red_uri
+    assert "http://[REDACTED]@proxy:8080,bob@example.com" in red_uri
+    assert "http://[REDACTED]@proxy:8080" in red_uri
+    assert "https://[REDACTED]@proxy:8080" in red_uri
+    assert "socks5h://[REDACTED]@proxy:1080" in red_uri
+    assert "ftp://[REDACTED]@host/file" in red_uri
+    for secret in ("token@proxy", "u:pw", "tok@proxy", "p@ss"):
+        assert secret not in red_uri
+
+    parsed_hf = parse_metrics(red_uri)
+    assert parsed_hf.get("hf://gpt2@main/config.json/accuracy_mean") == pytest.approx(0.81)
+    assert parsed_hf.get("hf://distilgpt2@main/config.json/accuracy_mean") == pytest.approx(0.73)
+
+    # End-to-end ColabCliSandbox.run_project preserves distinct hf:// metrics
+    sb_hf = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), auto_proxy=False),
+        tmp_path / "w_r4_hf",
+    )
+    with monkeypatch.context() as mp_hf:
+        mp_hf.setattr(sb_hf, "_ensure_session", lambda: "rc-r4-hf")
+        mp_hf.setattr(
+            sb_hf,
+            "_upload_file",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        raw_hf_exec = (
+            "SUMMARY condition=hf://gpt2@main/config.json metric=accuracy mean=0.81 std=0.01\n"
+            "SUMMARY condition=hf://distilgpt2@main/config.json metric=accuracy mean=0.73 std=0.02\n"
+            "proxy http://secret_tok@proxy:8080\n"
+            '__RC_COLAB_META__:{"returncode": 0, "timed_out": false, "elapsed_sec": 0.1}\n'
+        )
+        mp_hf.setattr(
+            sb_hf,
+            "_run_colab",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, raw_hf_exec, ""),
+        )
+        res_hf = sb_hf.run_project(proj_r4, entry_point="main.py", timeout_sec=15)
+    assert res_hf.returncode == 0
+    assert "secret_tok" not in res_hf.stdout
+    assert res_hf.metrics.get("hf://gpt2@main/config.json/accuracy_mean") == pytest.approx(0.81)
+    assert res_hf.metrics.get("hf://distilgpt2@main/config.json/accuracy_mean") == pytest.approx(0.73)

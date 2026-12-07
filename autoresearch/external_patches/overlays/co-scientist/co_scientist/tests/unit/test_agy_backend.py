@@ -1415,3 +1415,235 @@ def test_round2_p1_6_and_p1_12_agy_parse_outcome_and_empty_home_cleanup(
             capture_dir=cap_stream,
         )
     assert not isinstance(err_stream_err_ev.value, CliRetryableError)
+
+
+def test_r4_p1_agy_parser_timeout_stream_allowlist_and_err_meta_merge(
+    tmp_path: Path,
+) -> None:
+    """Round 4 P1-1..P1-4 regressions for `agy.py` payload/error parsing & retry classification."""
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_json = tmp_path / "cap_r4_json"
+    cap_json.mkdir()
+    (cap_json / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+
+    cap_stream = tmp_path / "cap_r4_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # ------------------------------------------------------------------
+    # R4-P1-1: Reject non-result JSON logs & catch exit-0 deadline/print_timeout
+    #          on either stdout or stderr (whether response is empty or partial)
+    # ------------------------------------------------------------------
+    assert (
+        agy_mod._extract_agy_result_payload(
+            '{"level":"info"}\nAGY_ERROR: print_timeout: timed out\n'
+        )
+        is None
+    )
+    assert agy_mod._extract_agy_result_payload('{"level":"info"}\n') is None
+
+    for stdout_s, stderr_s in (
+        ('{"level":"info"}\nAGY_ERROR: print_timeout: timed out\n', ""),
+        (
+            '{"status":"SUCCESS","response":""}\n'
+            'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n',
+            "",
+        ),
+        (
+            '{"status":"SUCCESS","response":""}\n',
+            'AGY_ERROR: {"reason":"print_timeout","retryable":false}\n',
+        ),
+        (
+            '{"status":"SUCCESS","response":"Only the first half"}\n',
+            'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n',
+        ),
+        (
+            '{"status":"SUCCESS","response":"Only the first half"}\n'
+            "AGY_ERROR: print_timeout: timed out\n",
+            "",
+        ),
+    ):
+        with pytest.raises(CliBackendError) as err_p11:
+            provider.parse_outcome(
+                stdout=stdout_s,
+                stderr=stderr_s,
+                returncode=0,
+                capture_dir=cap_json,
+            )
+        assert not isinstance(err_p11.value, CliRetryableError)
+
+    # Benign AGY_ERROR WARNING on non-empty SUCCESS still succeeds
+    ok_warn = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"GOOD_FINAL"}\n',
+        stderr='AGY_ERROR: {"status":"WARNING","message":"print_timeout=580s","retryable":false}\n',
+        returncode=0,
+        capture_dir=cap_json,
+    )
+    assert ok_warn.text == "GOOD_FINAL"
+
+    # Non-result JSON log preceding a genuine result payload still extracts the real payload
+    ok_after_log = provider.parse_outcome(
+        stdout='{"level":"info","msg":"boot"}\n{"status":"SUCCESS","response":"AFTER_LOG"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_json,
+    )
+    assert ok_after_log.text == "AFTER_LOG"
+
+    # ------------------------------------------------------------------
+    # R4-P1-2: stream-json payload is None uses strict diagnostic allowlist
+    #          for BOTH print_timeout detection AND classify_failure()
+    # ------------------------------------------------------------------
+    # Real `step_update` prose mentioning print_timeout + stderr 503 -> retryable
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"event":"step_update","step_update":{"step_type":"agent_response","text":"discussing print_timeout"}}\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+
+    # Truncated JSON stream event mentioning print_timeout + stderr 503 -> retryable
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"event":"assistant","message":"discussing print_timeout',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+
+    # Assistant / step_update prose mentioning HTTP 503 + terminal stderr -> terminal
+    for stream_prose in (
+        '{"event":"assistant","message":"Explain why HTTP 503 happens"}\n',
+        '{"event":"step_update","step_update":{"step_type":"agent_response","text":"Explain HTTP 503"}}\n',
+        '{"event":"init","init":{"model":"gemini"}}\n{"event":"step_update","step_update":{"text":"HTTP 429"}}\n',
+    ):
+        with pytest.raises(CliBackendError) as err_stream_term:
+            provider.parse_outcome(
+                stdout=stream_prose,
+                stderr="invalid argument: bad schema\n",
+                returncode=1,
+                capture_dir=cap_stream,
+            )
+        assert not isinstance(err_stream_term.value, CliRetryableError)
+
+    # Explicit `event == "error"` and line-anchored `AGY_ERROR:` still honored in stream-json
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"event":"error","message":"HTTP 429 RESOURCE_EXHAUSTED"}\n',
+            stderr="minor startup warning\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    with pytest.raises(CliBackendError) as err_stream_agy:
+        provider.parse_outcome(
+            stdout='{"event":"step_update","step_update":{"text":"ok"}}\nAGY_ERROR: print_timeout: timed out\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_stream_agy.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # R4-P1-3: Ignore WARNING AGY_ERROR metadata, isolate conflicting error
+    #          identities, and preserve non-retryable print_timeout across streams
+    # ------------------------------------------------------------------
+    # (1) WARNING retryable=false followed by UNAVAILABLE 503 -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":503}}\n',
+            stderr=(
+                'AGY_ERROR: {"status":"WARNING","retryable":false}\n'
+                'AGY_ERROR: {"status":"UNAVAILABLE","code":503}\n'
+            ),
+            returncode=1,
+            capture_dir=cap_json,
+        )
+
+    # (2) WARNING retryable=true followed by INVALID_ARGUMENT 400 -> terminal CliBackendError
+    with pytest.raises(CliBackendError) as err_warn_400:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":400}}\n',
+            stderr=(
+                'AGY_ERROR: {"status":"WARNING","retryable":true}\n'
+                'AGY_ERROR: {"status":"INVALID_ARGUMENT","code":400}\n'
+            ),
+            returncode=1,
+            capture_dir=cap_json,
+        )
+    assert not isinstance(err_warn_400.value, CliRetryableError)
+
+    # (3) stderr rate_limit retryable=true MUST NOT bleed into distinct payload invalid_api_key
+    with pytest.raises(CliBackendError) as err_distinct_reason:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"reason":"invalid_api_key","message":"401 Unauthorized"}}\n',
+            stderr='AGY_ERROR: {"reason":"rate_limit","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap_json,
+        )
+    assert not isinstance(err_distinct_reason.value, CliRetryableError)
+
+    # (4) Cross-stream: stdout print_timeout retryable=false MUST NOT be overwritten by stderr rate_limit retryable=true
+    with pytest.raises(CliBackendError) as err_cross_pt:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"retryable":false,"reason":"print_timeout"}\n',
+            stderr='AGY_ERROR: {"retryable":true,"reason":"rate_limit"}\n',
+            returncode=1,
+            capture_dir=cap_json,
+        )
+    assert not isinstance(err_cross_pt.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # R4-P1-4: Preserve stdout AGY_ERROR (JSON, plain-text, and same-line)
+    #          in general failure classification & print_timeout detection
+    # ------------------------------------------------------------------
+    for stdout_r44 in (
+        '{"status":"ERROR"}\nAGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n',
+        '{"status":"ERROR"}\nAGY_ERROR: RESOURCE_EXHAUSTED: rate limit exceeded\n',
+        '{"status":"ERROR"}AGY_ERROR: RESOURCE_EXHAUSTED: rate limit exceeded\n',
+    ):
+        with pytest.raises(CliRetryableError) as err_r44:
+            provider.parse_outcome(
+                stdout=stdout_r44,
+                stderr="",
+                returncode=1,
+                capture_dir=cap_json,
+            )
+        assert "unknown agy error" not in str(err_r44.value)
+        assert "RESOURCE_EXHAUSTED" in str(err_r44.value)
+
+    # Same-line `}AGY_ERROR: print_timeout: timed out` raises terminal CliBackendError
+    with pytest.raises(CliBackendError) as err_same_line_pt:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","finished_reason":"deadline_exceeded","response":""}AGY_ERROR: print_timeout: timed out\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_json,
+        )
+    assert not isinstance(err_same_line_pt.value, CliRetryableError)
+
+    # Prose inside payload["response"] mentioning `AGY_ERROR: print_timeout` stays retryable
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "finished_reason": "deadline_exceeded",
+                    "response": "Docs explain AGY_ERROR: print_timeout handling.",
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_json,
+        )

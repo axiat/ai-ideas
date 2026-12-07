@@ -191,17 +191,23 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
 
 
 _PROXY_ENV_PRECEDENCE: tuple[str, ...] = (
-    "HTTPS_PROXY",
     "https_proxy",
-    "ALL_PROXY",
+    "HTTPS_PROXY",
     "all_proxy",
-    "HTTP_PROXY",
+    "ALL_PROXY",
+)
+_PROXY_ENV_SCRUB_KEYS: tuple[str, ...] = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
     "http_proxy",
+    "HTTP_PROXY",
 )
 
 
 def _select_proxy_from_env(env: Mapping[str, str]) -> str:
-    """Return highest-precedence non-blank proxy URL matching requests HTTPS precedence."""
+    """Return highest-precedence non-blank HTTPS proxy URL matching requests & websocket-client."""
     for key in _PROXY_ENV_PRECEDENCE:
         val = (env.get(key) or "").strip()
         if val:
@@ -250,12 +256,28 @@ def _defer_sigterm_exit() -> Iterator[None]:
                 raise SystemExit(143)
 
 
+_PROXY_URI_SCHEME = r"(?:https?|socks[45][ah]?)"
+_ANY_URI_SCHEME = r"[A-Za-z][A-Za-z0-9+.-]*"
 _PROXY_CRED_RE = re.compile(
-    r"((?<=')[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#'\"<>{}\[\]]+(?:@[^/\s,?#'\"<>{}\[\]]+)*@"
-    r"|((?<![A-Za-z0-9+.'-])[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#\"<>{}\[\]]+(?:@[^/\s,?#\"<>{}\[\]]+)*@"
+    r"((?<=')" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
+    r"(?:[^/\s,:@?#'\"<>{}\[\]]+:[^/\s@?#'\"<>{}\[\]]*|:[^/\s@?#'\"<>{}\[\]]+)"
+    r"(?:@[^/\s,@?#'\"<>{}\[\]]+)*@"
+    r"|((?<=')" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
+    r"[^/\s,:@?#'\"<>{}\[\]]+(?:@[^/\s,@?#'\"<>{}\[\]]+)*@"
+    r"|((?<![A-Za-z0-9+.'-])" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
+    r"(?:[^/\s,:@?#\"<>{}\[\]]+:[^/\s@?#\"<>{}\[\]]*|:[^/\s@?#\"<>{}\[\]]+)"
+    r"(?:@[^/\s,@?#\"<>{}\[\]]+)*@"
+    r"|((?<![A-Za-z0-9+.'-])" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
+    r"[^/\s,:@?#\"<>{}\[\]]+(?:@[^/\s,@?#\"<>{}\[\]]+)*@",
+    re.IGNORECASE,
+)
+_KNOWN_AUTH_SCHEMES = (
+    r"(?:Bearer|Basic|Digest|Token|ApiKey|Api-Key|AWS4-HMAC-SHA256|OAuth|"
+    r"Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|vapid|DPoP|"
+    r"Bot|MAC|Hawk|Signature|Key|Session)"
 )
 _AUTH_SCHEME_OPT = (
-    r"(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+))"
+    rf"(?:{_KNOWN_AUTH_SCHEMES}[ \t]+|(?!{_KNOWN_AUTH_SCHEMES}[ \t]+))"
 )
 _AUTH_PARAM_VAL = (
     r"(?:"
@@ -267,20 +289,25 @@ _AUTH_PARAM_VAL = (
 )
 _AUTH_PARAM = rf"[A-Za-z_][A-Za-z0-9_.-]*={_AUTH_PARAM_VAL}"
 _AUTH_HEADER_RE = re.compile(
-    rf'((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization"?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
+    rf'((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
-    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization'?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
+    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
     rf'|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
     r"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*"
-    r'(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+)(?!["\']|\\")))'
+    rf'(?:{_KNOWN_AUTH_SCHEMES}[ \t]+|(?!{_KNOWN_AUTH_SCHEMES}[ \t]+)(?!["\']|\\")))'
     r"(?!\[REDACTED\])"
     r"(?:"
     + _AUTH_PARAM
-    + r"(?:,[ \t]*"
+    + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
+    + r'|(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\'|[^&\s"\'<>)}\],;]+)'
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")+"
+    + r'|[A-Za-z][A-Za-z0-9_.-]*[ \t]+(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\')'
     + r'|"(?:[^"\\\r\n]|\\.)*"'
     + r"|'(?:[^'\\\r\n]|\\.)*'"
     + r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
@@ -363,7 +390,13 @@ def _is_likely_basic_credential_token(tok: str) -> bool:
 
 
 def _replace_proxy_cred(match: re.Match[str]) -> str:
-    prefix = match.group(1) or match.group(2) or ""
+    prefix = (
+        match.group(1)
+        or match.group(2)
+        or match.group(3)
+        or match.group(4)
+        or ""
+    )
     return f"{prefix}[REDACTED]@"
 
 
@@ -617,7 +650,7 @@ def _detect_local_proxy_if_needed() -> str:
 def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     """Construct child environment for `colab` CLI calls with proxy support."""
     env = os.environ.copy()
-    for key in _PROXY_ENV_PRECEDENCE:
+    for key in _PROXY_ENV_SCRUB_KEYS:
         if key in env:
             cleaned = env[key].strip()
             if cleaned:
@@ -629,6 +662,14 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[key] = explicit_proxy
         return env
+    has_https_proxy = bool(
+        (env.get("https_proxy") or env.get("HTTPS_PROXY") or "").strip()
+    )
+    if not has_https_proxy:
+        all_proxy_val = (env.get("all_proxy") or env.get("ALL_PROXY") or "").strip()
+        if all_proxy_val and all_proxy_val.lower().startswith(("http://", "https://")):
+            env["https_proxy"] = all_proxy_val
+            env["HTTPS_PROXY"] = all_proxy_val
     has_env_proxy = bool(_select_proxy_from_env(env))
     if not has_env_proxy and config.auto_proxy:
         detected = _detect_local_proxy_if_needed()
@@ -1503,6 +1544,12 @@ class ColabCliSandbox:
         if eff_ephem and isinstance(eff_state, Path):
             self._ephemeral_state_files_to_clean.add(eff_state)
 
+    def _clear_pending_stop(self, sess: str) -> None:
+        self._pending_stop_sessions = [
+            s for s in self._pending_stop_sessions if s != sess
+        ]
+        self._pending_stop_state_files.pop(sess, None)
+
     def _capture_session_endpoint(
         self,
         sess_name: str,
@@ -1705,26 +1752,28 @@ class ColabCliSandbox:
 
     def _invalidate_dead_session(self) -> None:
         """Clear cached warm-session state when the remote Colab VM has expired or disconnected."""
-        stale = self._active_session
-        was_owned = self._owns_session
-        self._active_session = None
-        self._owns_session = False
-        self._session_setup_done = False
-        self._allocated_hardware = ""
-        if stale and not was_owned:
-            self._invalidated_attached_sessions.add(stale)
-        elif stale and was_owned:
-            self._invalidated_owned_sessions.add(stale)
-        if stale and self._colab_bin and was_owned:
-            if not self.config.keep_alive:
-                if not self._stop_session_checked(stale, timeout_sec=30.0):
+        with _defer_sigterm_exit():
+            stale = self._active_session
+            was_owned = self._owns_session
+            self._active_session = None
+            self._owns_session = False
+            self._session_setup_done = False
+            self._allocated_hardware = ""
+            if stale and not was_owned:
+                self._invalidated_attached_sessions.add(stale)
+            elif stale and was_owned:
+                self._invalidated_owned_sessions.add(stale)
+            if stale and self._colab_bin and was_owned:
+                if not self.config.keep_alive:
                     self._record_pending_stop(stale)
-            try:
-                self._run_colab(["sessions"], timeout_sec=20.0)
-            except Exception:  # noqa: BLE001
-                pass
-        if stale and not was_owned and not self.config.keep_alive:
-            self._ensure_ephemeral_state_file()
+                    if self._stop_session_checked(stale, timeout_sec=30.0):
+                        self._clear_pending_stop(stale)
+                try:
+                    self._run_colab(["sessions"], timeout_sec=20.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            if stale and not was_owned and not self.config.keep_alive:
+                self._ensure_ephemeral_state_file()
 
     # ------------------------------------------------------------------
     # Internal session & execution plumbing
@@ -1877,6 +1926,20 @@ class ColabCliSandbox:
         Returns False iff `sess_name` is not safe to reuse (so callers must rotate `sess_name`
         before retrying to avoid overwriting an existing or unstopped stop handle).
         """
+        with _defer_sigterm_exit():
+            return self._reconcile_timed_out_allocation_unlocked(
+                sess_name,
+                pre_entries,
+                requested_hw=requested_hw,
+            )
+
+    def _reconcile_timed_out_allocation_unlocked(
+        self,
+        sess_name: str,
+        pre_entries: list[tuple[str, str, str]] | None,
+        *,
+        requested_hw: str = "",
+    ) -> bool:
         pre_has_sess = bool(
             pre_entries is not None
             and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
@@ -1977,9 +2040,10 @@ class ColabCliSandbox:
                 "Timed-out `colab new` left provably newly created session %s in store; stopping it...",
                 sess_name,
             )
+            self._record_pending_stop(sess_name)
             if not self._stop_session_checked(sess_name, timeout_sec=30.0):
-                self._record_pending_stop(sess_name)
                 return False
+            self._clear_pending_stop(sess_name)
             return True
 
         if ep_collisions:
@@ -2027,6 +2091,7 @@ class ColabCliSandbox:
                 raw_pre_list_ep,
                 stop_target,
             )
+            self._record_pending_stop(stop_target)
             stopped = (
                 self._stop_session_checked(sess_name, timeout_sec=30.0)
                 if still_mapped
@@ -2037,8 +2102,8 @@ class ColabCliSandbox:
                 )
             )
             if not stopped:
-                self._record_pending_stop(stop_target)
                 return False
+            self._clear_pending_stop(stop_target)
             return True
 
         if pre_entries is None:

@@ -6115,6 +6115,69 @@ def get_harness(): return MiniLm()
                     rep = cb_mod.colab_preflight_report(auto_proxy=False)
                 self.assertEqual(rep["proxy_url"], "socks5://[REDACTED]@proxy.example:1080")
 
+            # R4-P1-5 (colab_bridge): HTTP_PROXY-only reports empty HTTPS proxy;
+            # lowercase `https_proxy` wins over `HTTPS_PROXY`; HTTP `ALL_PROXY` mirrors cleanly
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_PROXY_URL": "",
+                        "HTTPS_PROXY": "",
+                        "https_proxy": "",
+                        "ALL_PROXY": "",
+                        "all_proxy": "",
+                        "HTTP_PROXY": "http://http-only.example:8080",
+                        "http_proxy": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(cb_mod, "discover_local_google_drives", return_value=[]),
+                mock.patch.object(cb_mod, "normalize_colab_drive_queue_dir", return_value=None),
+            ):
+                cb_mod.ensure_rc_importable()
+                from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+                with (
+                    mock.patch.object(
+                        ColabCliSandbox, "check_colab_available", return_value=(False, "mocked")
+                    ),
+                    mock.patch(
+                        "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                        return_value="/usr/bin/colab",
+                    ),
+                ):
+                    rep_http_only = cb_mod.colab_preflight_report(auto_proxy=False)
+                self.assertEqual(rep_http_only["proxy_url"], "")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_PROXY_URL": "",
+                        "HTTPS_PROXY": "http://upper.example:8082",
+                        "https_proxy": "http://lower.example:8081",
+                        "ALL_PROXY": "",
+                        "all_proxy": "",
+                        "HTTP_PROXY": "",
+                        "http_proxy": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(cb_mod, "discover_local_google_drives", return_value=[]),
+                mock.patch.object(cb_mod, "normalize_colab_drive_queue_dir", return_value=None),
+            ):
+                with (
+                    mock.patch.object(
+                        ColabCliSandbox, "check_colab_available", return_value=(False, "mocked")
+                    ),
+                    mock.patch(
+                        "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                        return_value="/usr/bin/colab",
+                    ),
+                ):
+                    rep_lower = cb_mod.colab_preflight_report(auto_proxy=False)
+                self.assertEqual(rep_lower["proxy_url"], "http://lower.example:8081")
+
             # ----------------------------------------------------------
             # R3-P1-4a: prepare_eval.run_sim_proxy_eval finally: defers first SIGTERM
             #           until server_proc killpg(SIGKILL) + wait finish, then exits 143
