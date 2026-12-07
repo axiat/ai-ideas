@@ -5422,3 +5422,60 @@ def test_round2_p1_3_4_5_11_12_colab_ssh_and_acp_regressions(
     assert not Path(created_proc_dirs[0]).exists(), "_ensure_stdio_proc leaked iso_home when rc_acp_cwd_ failed!"
     assert c_leak._stdio_agy_home is None
     assert c_leak._stdio_agy_cwd is None
+
+    # ------------------------------------------------------------------
+    # Review hardening: HOME="" + pwd failure never expands ~/bin/sh -> /bin/sh,
+    # BaseException during acpx warmup still closes created session,
+    # :pass@ / user:@ proxy redaction, Basic prose preservation, and idempotency
+    # ------------------------------------------------------------------
+    from researchclaw.llm import acp_client as acp_mod
+
+    with monkeypatch.context() as mp_nopwd:
+        mp_nopwd.setenv("HOME", "")
+        mp_nopwd.setattr(pwd, "getpwuid", lambda _uid: (_ for _ in ()).throw(KeyError("no uid")))
+        assert acp_mod._resolve_executable_path("~/bin/sh") is None
+
+    fake_acpx_c3 = tmp_path / "fake_acpx_c3"
+    fake_acpx_c3.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_acpx_c3.chmod(0o755)
+    fake_agent_c3 = tmp_path / "fake_agent_c3"
+    fake_agent_c3.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_agent_c3.chmod(0o755)
+    c3_calls: list[list[str]] = []
+
+    def _c3_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        c3_calls.append(list(cmd))
+        if "ensure" in cmd or "close" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        raise KeyboardInterrupt("SIGINT during warmup")
+
+    c_acpx_c3 = ACPClient(
+        ACPConfig(
+            agent=str(fake_agent_c3),
+            acpx_command=str(fake_acpx_c3),
+            transport="acpx",
+            cwd=str(tmp_path),
+            session_name="s-c3-warmup",
+        )
+    )
+    with monkeypatch.context() as mp_c3:
+        mp_c3.setattr(subprocess, "run", _c3_run)
+        with pytest.raises(KeyboardInterrupt):
+            c_acpx_c3.preflight()
+    assert any("close" in cmd for cmd in c3_calls)
+    assert not c_acpx_c3._session_ready
+
+    # Redaction: :pass@ and user:@ proxy creds, auth header Basic, prose Basic preservation, idempotency
+    edge_sample = (
+        "Authorization: Basic short; Proxy-Authorization: Basic dXNlcjpwYXNz==; "
+        "Basic dXNlcjpwYXNz; Bearer ya29.abc; Basic auth failed; basic check ok; "
+        "http://:secretpass@127.0.0.1:7897 http://secretuser:@127.0.0.1:7897"
+    )
+    red1 = _redact_colab_secrets(edge_sample)
+    red2 = _redact_colab_secrets(red1)
+    assert red1 == red2, f"_redact_colab_secrets is not idempotent: {red1!r} != {red2!r}"
+    assert "]]" not in red1
+    for secret in ("short", "dXNlcjpwYXNz", "ya29.abc", "secretpass", "secretuser"):
+        assert secret not in red1, f"Secret {secret!r} leaked in: {red1!r}"
+    assert "Basic auth failed; basic check ok" in red1
+    assert red1.count("http://[REDACTED]@127.0.0.1:7897") == 2

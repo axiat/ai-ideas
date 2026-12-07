@@ -1834,7 +1834,7 @@ index 768ad22..46c4468 100644
          parts.append(shlex.quote(cfg.docker_image))
          parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..612c390 100644
+index 20f0336..28daba5 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,23 @@ Key advantage: a single persistent session maintains context across all
@@ -1893,7 +1893,7 @@ index 20f0336..612c390 100644
  
  
  @dataclass
-@@ -43,20 +75,113 @@ class ACPConfig:
+@@ -43,20 +75,114 @@ class ACPConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800  # per-prompt timeout
      max_turns: int = 1  # turns allowed per prompt before acpx aborts the call
@@ -1930,9 +1930,10 @@ index 20f0336..612c390 100644
 +    if raw == "~" or raw.startswith(("~/", f"~{os.sep}")):
 +        if os.environ.get("HOME") == "":
 +            host_home = _resolve_host_home()
-+            if host_home is not None:
-+                suffix = raw[2:] if len(raw) > 1 else ""
-+                return str(host_home / suffix) if suffix else str(host_home)
++            if host_home is None:
++                return raw
++            suffix = raw[2:] if len(raw) > 1 else ""
++            return str(host_home / suffix) if suffix else str(host_home)
 +    return os.path.expanduser(raw)
 +
 +
@@ -2014,7 +2015,7 @@ index 20f0336..612c390 100644
  
  
  class ACPClient:
-@@ -73,8 +198,20 @@ class ACPClient:
+@@ -73,8 +199,20 @@ class ACPClient:
  
      def __init__(self, acp_config: ACPConfig) -> None:
          self.config = acp_config
@@ -2036,7 +2037,7 @@ index 20f0336..612c390 100644
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +223,34 @@ class ACPClient:
+@@ -86,13 +224,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -2075,7 +2076,7 @@ index 20f0336..612c390 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,37 +282,366 @@ class ACPClient:
+@@ -124,37 +283,366 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -2450,7 +2451,7 @@ index 20f0336..612c390 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -163,8 +650,9 @@ class ACPClient:
+@@ -163,8 +651,9 @@ class ACPClient:
          try:
              subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2461,7 +2462,7 @@ index 20f0336..612c390 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=15,
              )
-@@ -199,12 +687,455 @@ class ACPClient:
+@@ -199,12 +688,455 @@ class ACPClient:
          """Resolve the acpx binary path (cached)."""
          if self._acpx:
              return self._acpx
@@ -2743,40 +2744,40 @@ index 20f0336..612c390 100644
 +        except BaseException:
 +            self._cleanup_stdio_gemini_dir()
 +            raise
-+        q: queue.Queue[str | None] = queue.Queue()
-+        err_tail: deque[str] = deque(maxlen=50)
-+
-+        def _stdout_pump() -> None:
-+            assert proc.stdout is not None
-+            try:
-+                for line in proc.stdout:
-+                    q.put(line)
-+            except Exception:  # noqa: BLE001
-+                pass
-+            finally:
-+                q.put(None)
-+
-+        def _stderr_pump() -> None:
-+            assert proc.stderr is not None
-+            try:
-+                for line in proc.stderr:
-+                    stripped = line.rstrip("\r\n")
-+                    if stripped:
-+                        err_tail.append(stripped[-400:])
-+            except Exception:  # noqa: BLE001
-+                pass
-+
-+        t_out = threading.Thread(target=_stdout_pump, daemon=True)
-+        t_err = threading.Thread(target=_stderr_pump, daemon=True)
-+        t_out.start()
-+        t_err.start()
 +        self._stdio_proc = proc
-+        self._stdio_queue = q
-+        self._stdio_stderr_tail = err_tail
-+        self._stdio_stdout_thread = t_out
-+        self._stdio_stderr_thread = t_err
-+
 +        try:
++            q: queue.Queue[str | None] = queue.Queue()
++            err_tail: deque[str] = deque(maxlen=50)
++
++            def _stdout_pump() -> None:
++                assert proc.stdout is not None
++                try:
++                    for line in proc.stdout:
++                        q.put(line)
++                except Exception:  # noqa: BLE001
++                    pass
++                finally:
++                    q.put(None)
++
++            def _stderr_pump() -> None:
++                assert proc.stderr is not None
++                try:
++                    for line in proc.stderr:
++                        stripped = line.rstrip("\r\n")
++                        if stripped:
++                            err_tail.append(stripped[-400:])
++                except Exception:  # noqa: BLE001
++                    pass
++
++            t_out = threading.Thread(target=_stdout_pump, daemon=True)
++            t_err = threading.Thread(target=_stderr_pump, daemon=True)
++            self._stdio_queue = q
++            self._stdio_stderr_tail = err_tail
++            self._stdio_stdout_thread = t_out
++            self._stdio_stderr_thread = t_err
++            t_out.start()
++            t_err.start()
++
 +            self._stdio_rpc(
 +                "initialize",
 +                {
@@ -2917,7 +2918,7 @@ index 20f0336..612c390 100644
      def _ensure_session(self) -> None:
          """Find or create the named acpx session.
  
-@@ -215,15 +1146,19 @@ class ACPClient:
+@@ -215,15 +1147,19 @@ class ACPClient:
          """
          if self._session_ready:
              return
@@ -2938,7 +2939,7 @@ index 20f0336..612c390 100644
              capture_output=True, text=True, encoding="utf-8",
              errors="replace", timeout=30,
          )
-@@ -231,8 +1166,9 @@ class ACPClient:
+@@ -231,8 +1167,9 @@ class ACPClient:
              # Fall back to 'new'
              result = subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2949,7 +2950,18 @@ index 20f0336..612c390 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=30,
              )
-@@ -255,8 +1191,9 @@ class ACPClient:
+@@ -241,6 +1178,10 @@ class ACPClient:
+                     f"Failed to create ACP session: {result.stderr.strip()}"
+                 )
+ 
++        # Mark ready as soon as the session exists so BaseException during warm-up
++        # still closes the newly created session in `preflight()` / `close()`.
++        self._session_ready = True
++
+         # Warm-up: consume the agent's cold-start greeting and set
+         # text-only mode so it does not use tools or pollute responses.
+         _warmup = (
+@@ -255,15 +1196,15 @@ class ACPClient:
              subprocess.run(
                  [acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
                   "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2960,7 +2972,14 @@ index 20f0336..612c390 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=60,
              )
-@@ -317,6 +1254,7 @@ class ACPClient:
+         except Exception:  # noqa: BLE001
+             logger.debug("ACP warm-up prompt failed (non-fatal)")
+ 
+-        self._session_ready = True
+         logger.info("ACP session '%s' ready (%s)", self.config.session_name, self.config.agent)
+ 
+     # Linux MAX_ARG_STRLEN is 128 KB; Windows CreateProcess limit is ~32 KB
+@@ -317,6 +1258,7 @@ class ACPClient:
          # or OpenAlex API responses — subprocess.run() rejects \x00 because
          # the underlying C execve() treats it as a string terminator.
          prompt = prompt.replace("\x00", "")
@@ -2968,7 +2987,7 @@ index 20f0336..612c390 100644
  
          acpx = self._resolve_acpx()
          if not acpx:
-@@ -399,32 +1337,27 @@ class ACPClient:
+@@ -399,32 +1341,15 @@ class ACPClient:
          """Run an ACP subprocess with periodic heartbeat logging.
  
          Instead of a silent blocking ``subprocess.run``, this uses ``Popen``
@@ -2985,21 +3004,16 @@ index 20f0336..612c390 100644
          """
 -        timeout = self.config.timeout_sec
 -        heartbeat_interval = 30  # seconds
-+        timeout = max(0.05, float(self.config.timeout_sec))
-+        heartbeat_interval = 30.0  # seconds
- 
-         proc = subprocess.Popen(
-             cmd,
+-
+-        proc = subprocess.Popen(
+-            cmd,
 -            stdin=subprocess.PIPE if input_data else None,
-+            env=self._scrubbed_env(),
-+            stdin=subprocess.PIPE if input_data is not None else None,
-             stdout=subprocess.PIPE,
-             stderr=subprocess.PIPE,
-             encoding="utf-8",
-             errors="replace",
-+            start_new_session=True,
-         )
- 
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.PIPE,
+-            encoding="utf-8",
+-            errors="replace",
+-        )
+-
 -        # Write stdin data and close immediately so the process can read it.
 -        if input_data and proc.stdin:
 -            try:
@@ -3008,37 +3022,64 @@ index 20f0336..612c390 100644
 -            except OSError:
 -                pass
 -
++        timeout = max(0.05, float(self.config.timeout_sec))
++        heartbeat_interval = 30.0  # seconds
          stdout_chunks: list[str] = []
          stderr_chunks: list[str] = []
  
-@@ -435,34 +1368,95 @@ class ACPClient:
+@@ -435,34 +1360,113 @@ class ACPClient:
              except Exception:  # noqa: BLE001
                  pass
  
+-        t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks), daemon=True)
+-        t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks), daemon=True)
+-        t_out.start()
+-        t_err.start()
+-
+-        start = time.monotonic()
+-        while True:
 +        def _writer(stream: Any, payload: str) -> None:
-+            try:
+             try:
+-                proc.wait(timeout=heartbeat_interval)
+-                break  # process finished
+-            except subprocess.TimeoutExpired:
+-                elapsed = time.monotonic() - start
+-                if elapsed >= timeout:
+-                    proc.kill()
+-                    t_out.join(timeout=5)
+-                    t_err.join(timeout=5)
 +                if payload:
 +                    stream.write(payload)
 +                    stream.flush()
-+            except OSError:
++            except (OSError, ValueError):
 +                pass
 +            finally:
 +                try:
 +                    stream.close()
-+                except OSError:
++                except (OSError, ValueError):
 +                    pass
 +
-         t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks), daemon=True)
-         t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks), daemon=True)
--        t_out.start()
--        t_err.start()
++        t_out: threading.Thread | None = None
++        t_err: threading.Thread | None = None
 +        t_in: threading.Thread | None = None
 +        cleaned = False
++        proc = subprocess.Popen(
++            cmd,
++            env=self._scrubbed_env(),
++            stdin=subprocess.PIPE if input_data is not None else None,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            encoding="utf-8",
++            errors="replace",
++            start_new_session=True,
++        )
 +
 +        def _join_and_close(join_timeout: float) -> None:
++            join_deadline = time.monotonic() + max(0.0, join_timeout)
 +            for thread in (t_in, t_out, t_err):
 +                if thread is not None and thread.is_alive():
-+                    thread.join(timeout=join_timeout)
++                    rem = max(0.0, join_deadline - time.monotonic())
++                    thread.join(timeout=rem)
 +            for stream, thread in (
 +                (proc.stdin, t_in),
 +                (proc.stdout, t_out),
@@ -3049,19 +3090,14 @@ index 20f0336..612c390 100644
 +                        stream.close()
 +                    except Exception:  # noqa: BLE001
 +                        pass
- 
--        start = time.monotonic()
--        while True:
--            try:
--                proc.wait(timeout=heartbeat_interval)
--                break  # process finished
--            except subprocess.TimeoutExpired:
--                elapsed = time.monotonic() - start
--                if elapsed >= timeout:
--                    proc.kill()
--                    t_out.join(timeout=5)
--                    t_err.join(timeout=5)
++
 +        try:
++            t_out = threading.Thread(
++                target=_reader, args=(proc.stdout, stdout_chunks), daemon=True
++            )
++            t_err = threading.Thread(
++                target=_reader, args=(proc.stderr, stderr_chunks), daemon=True
++            )
 +            t_out.start()
 +            t_err.start()
 +            if input_data is not None and proc.stdin is not None:
@@ -3128,7 +3164,7 @@ index 20f0336..612c390 100644
  
          return subprocess.CompletedProcess(
              args=cmd,
-@@ -476,7 +1470,7 @@ class ACPClient:
+@@ -476,7 +1480,7 @@ class ACPClient:
          cmd = [
              acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
              "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -3137,7 +3173,7 @@ index 20f0336..612c390 100644
          ]
          try:
              result = self._run_acp_with_heartbeat(cmd, label="ACP prompt (cli)")
-@@ -496,7 +1490,7 @@ class ACPClient:
+@@ -496,7 +1500,7 @@ class ACPClient:
          cmd = [
              acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
              "--ttl", "0", "--cwd", self._abs_cwd(),

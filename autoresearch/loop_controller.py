@@ -110,11 +110,22 @@ def _normalize_db_path(path: pathlib.Path) -> pathlib.Path:
     return (exp.parent.resolve() / exp.name) if exp.name else exp.resolve()
 
 
+_SIGTERM_SCOPE_DEPTH = 0
+
+
 @contextlib.contextmanager
 def _scoped_sigterm_exit() -> Iterator[None]:
     """Install a scoped main-thread SIGTERM -> SystemExit(143) handler so `finally:` cleanup runs."""
+    global _SIGTERM_SCOPE_DEPTH
     if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
         yield
+        return
+    if _SIGTERM_SCOPE_DEPTH > 0:
+        _SIGTERM_SCOPE_DEPTH += 1
+        try:
+            yield
+        finally:
+            _SIGTERM_SCOPE_DEPTH -= 1
         return
     prev_handler = signal.getsignal(signal.SIGTERM)
     if prev_handler is signal.SIG_IGN:
@@ -122,12 +133,17 @@ def _scoped_sigterm_exit() -> Iterator[None]:
         return
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        # Mask re-entrant SIGTERM while `finally:` cleanup is unwinding so a second
+        # SIGTERM cannot abort Colab VM / ACP / co-scientist teardown mid-flight.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    _SIGTERM_SCOPE_DEPTH = 1
     try:
         yield
     finally:
+        _SIGTERM_SCOPE_DEPTH = 0
         signal.signal(signal.SIGTERM, prev_handler)
 
 

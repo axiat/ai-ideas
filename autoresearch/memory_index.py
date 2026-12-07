@@ -238,15 +238,20 @@ def _run_with_lock_retry(
     max_attempts: int = 25,
     base_delay: float = 0.015,
     max_delay: float = 0.25,
+    timeout_sec: float = 30.0,
 ) -> _T:
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
     for attempt in range(max_attempts):
         try:
             return fn()
         except sqlite3.OperationalError as exc:
             if not _is_sqlite_lock_error(exc) or attempt + 1 >= max_attempts:
                 raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
             delay = min(max_delay, base_delay * (1.5**attempt)) * random.uniform(0.5, 1.5)
-            time.sleep(delay)
+            time.sleep(min(delay, remaining))
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -375,8 +380,11 @@ def open_db(
     *,
     isolation_level: str | None = "",
 ) -> sqlite3.Connection:
+    is_memory = str(db_path) == ":memory:"
     db_path = pathlib.Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_memory:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    open_deadline = time.monotonic() + 30.0
     conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
@@ -389,7 +397,10 @@ def open_db(
                 conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
 
-        _run_with_lock_retry(_ensure_wal_mode)
+        _run_with_lock_retry(
+            _ensure_wal_mode,
+            timeout_sec=max(0.0, open_deadline - time.monotonic()),
+        )
 
         def _init_schema_and_migrate() -> None:
             if _schema_ready(conn):
@@ -406,7 +417,10 @@ def open_db(
                     conn.execute("ROLLBACK")
                 raise
 
-        _run_with_lock_retry(_init_schema_and_migrate)
+        _run_with_lock_retry(
+            _init_schema_and_migrate,
+            timeout_sec=max(0.0, open_deadline - time.monotonic()),
+        )
         conn.isolation_level = isolation_level
         return conn
     except BaseException:

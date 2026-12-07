@@ -165,7 +165,8 @@ def _extract_agy_result_payload(
                 _err_obj, end_pos = decoder.raw_decode(text, start)
                 start = text.find("{", end_pos)
             except json.JSONDecodeError:
-                start = text.find("{", start + 1)
+                next_nl = text.find("\n", start)
+                start = text.find("{", next_nl + 1) if next_nl != -1 else -1
             continue
         try:
             parsed, end_pos = decoder.raw_decode(text, start)
@@ -447,6 +448,7 @@ class AgyCliProvider(AgentCliProvider):
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
             is_print_timeout = _has_print_timeout_signal(
                 agy_err_reason=agy_err_reason,
+                raw_error=agy_err_meta,
                 stderr=stderr or "",
             )
             if explicitly_non_retryable or (

@@ -5976,6 +5976,87 @@ def get_harness(): return MiniLm()
             self.assertNotIn("alice", pref["proxy_url"])
             self.assertIn("http://[REDACTED]@127.0.0.1:7897", pref["proxy_url"])
 
+            # ----------------------------------------------------------
+            # Review hardening: lock retry wall-clock deadline + :memory: DB + double-SIGTERM
+            # ----------------------------------------------------------
+            from autoresearch import memory_index as mi_mod
+
+            mem_conn = mi_mod.open_db(pathlib.Path(":memory:"))
+            try:
+                self.assertEqual(
+                    int(mem_conn.execute("PRAGMA user_version").fetchone()[0]),
+                    mi_mod.SCHEMA_USER_VERSION,
+                )
+            finally:
+                mem_conn.close()
+
+            lock_attempts = {"n": 0}
+
+            def _slow_locked_op() -> None:
+                lock_attempts["n"] += 1
+                time.sleep(0.06)
+                raise sqlite3.OperationalError("database is locked")
+
+            t_lock_start = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError):
+                mi_mod._run_with_lock_retry(
+                    _slow_locked_op,
+                    max_attempts=25,
+                    base_delay=0.001,
+                    max_delay=0.001,
+                    timeout_sec=0.12,
+                )
+            self.assertLessEqual(lock_attempts["n"], 3)
+            self.assertLess(time.monotonic() - t_lock_start, 0.5)
+
+            # Double-SIGTERM during nested _with_scoped_sigterm_exit finally: teardown
+            # MUST NOT abort cleanup mid-flight (tested for both loop_controller and prepare_eval).
+            for mod_import in (
+                "from autoresearch.loop_controller import _with_scoped_sigterm_exit",
+                "from autoresearch.harnesses.robomme.prepare_eval import _with_scoped_sigterm_exit",
+            ):
+                dbl_script = (
+                    "import sys, time\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    f"{mod_import}\n"
+                    "@_with_scoped_sigterm_exit\n"
+                    "def inner():\n"
+                    "    try:\n"
+                    "        print('READY', flush=True)\n"
+                    "        time.sleep(10)\n"
+                    "    finally:\n"
+                    "        print('INNER_FINALLY_START', flush=True)\n"
+                    "        time.sleep(0.25)\n"
+                    "        print('INNER_FINALLY_DONE', flush=True)\n"
+                    "@_with_scoped_sigterm_exit\n"
+                    "def outer():\n"
+                    "    try:\n"
+                    "        inner()\n"
+                    "    finally:\n"
+                    "        print('OUTER_FINALLY_DONE', flush=True)\n"
+                    "outer()\n"
+                )
+                dbl_proc = subprocess.Popen(
+                    [sys.executable, "-c", dbl_script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    assert dbl_proc.stdout is not None
+                    self.assertEqual(dbl_proc.stdout.readline().strip(), "READY")
+                    dbl_proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(dbl_proc.stdout.readline().strip(), "INNER_FINALLY_START")
+                    dbl_proc.send_signal(signal.SIGTERM)
+                    rest_out, _rest_err = dbl_proc.communicate(timeout=5.0)
+                    self.assertEqual(dbl_proc.returncode, 143)
+                    self.assertIn("INNER_FINALLY_DONE", rest_out)
+                    self.assertIn("OUTER_FINALLY_DONE", rest_out)
+                finally:
+                    if dbl_proc.poll() is None:
+                        dbl_proc.kill()
+                        dbl_proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

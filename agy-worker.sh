@@ -169,6 +169,7 @@ cleanup() {
 }
 # shellcheck disable=SC2329
 on_signal() {
+  trap '' HUP INT TERM
   sig="$1"
   exit_code="$2"
   if [ -n "${sleep_pid:-}" ]; then
@@ -309,6 +310,16 @@ except FileNotFoundError:
 ${prompt}" &
 agy_pid=$!
 wait "$agy_pid" || rc=$?
+if kill -0 "-$agy_pid" 2>/dev/null; then
+  kill -TERM "-$agy_pid" 2>/dev/null || true
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    kill -0 "-$agy_pid" 2>/dev/null || break
+    sleep 0.1
+    _i=$((_i + 1))
+  done
+  kill -KILL "-$agy_pid" 2>/dev/null || true
+fi
 agy_pid=""
 cleanup
 exit "$rc"

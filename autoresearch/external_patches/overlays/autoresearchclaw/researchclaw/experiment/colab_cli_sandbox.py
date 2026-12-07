@@ -185,17 +185,25 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
 
 
 _PROXY_CRED_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#'\"<>)}\],:]+):([^/\s@?#'\"<>)}\],]+)@"
+    r"([A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?:[^/\s@?#'\"<>)}\],:]+:[^/\s@?#'\"<>)}\],]*|:[^/\s@?#'\"<>)}\],]+)@"
 )
 _COLAB_SECRET_RE = re.compile(
     r"("
     r"(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token[\"']?\s*[:=]\s*[\"']?"
     r"|(?<![A-Za-z0-9_-])x-goog-colab-token[\"']?\s*[:=]\s*[\"']?"
     r"|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)[\"']?\s*[:=]\s*[\"']?"
-    r"|(?<![A-Za-z0-9_-])(?:Bearer|Basic)\s+"
+    r"|(?<![A-Za-z0-9_-])Bearer\s+"
+    r"|(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?\s*[:=]\s*[\"']?Basic\s+"
     r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
-    r")([^&\s\"'<>)}\],;]+)",
+    r")(?!\[REDACTED\])([^&\s\"'<>)}\],;]+)",
     re.IGNORECASE,
+)
+_STANDALONE_BASIC_TOKEN_RE = re.compile(
+    r"((?<![A-Za-z0-9_-])Basic\s+)"
+    r"(?!\[REDACTED\])"
+    r"(?=[^&\s\"'<>)}\],;]*(?:[0-9A-Z=+/_]))"
+    r"([^&\s\"'<>)}\],;]+)"
 )
 
 
@@ -204,7 +212,8 @@ def _redact_colab_secrets(text: str | None) -> str:
     if not text:
         return ""
     redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
-    return _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    return _STANDALONE_BASIC_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
 
 
 def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
@@ -941,7 +950,13 @@ class ColabCliSandbox:
             )
         env = build_colab_cli_env(config)
         proxy_used = _redact_colab_secrets(
-            env.get("HTTPS_PROXY") or env.get("https_proxy") or ""
+            env.get("HTTPS_PROXY")
+            or env.get("https_proxy")
+            or env.get("HTTP_PROXY")
+            or env.get("http_proxy")
+            or env.get("ALL_PROXY")
+            or env.get("all_proxy")
+            or ""
         )
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None

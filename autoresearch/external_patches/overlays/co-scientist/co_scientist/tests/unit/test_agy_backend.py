@@ -1237,3 +1237,30 @@ def test_round2_p1_6_and_p1_12_agy_parse_outcome_and_empty_home_cleanup(
             agy_mod._create_isolated_agy_home()
     assert len(created_dirs) == 1
     assert not Path(created_dirs[0]).exists(), "_create_isolated_agy_home leaked temp dir on failure!"
+
+    # 9. Review hardening (P1-6): truncated AGY_ERROR with nested JSON at tail MUST NOT
+    #    be parsed as a valid result payload; and payload=None + AGY_ERROR print_timeout
+    #    message with empty stderr MUST classify as terminal CliBackendError (not retryable).
+    assert (
+        agy_mod._extract_agy_result_payload(
+            'AGY_ERROR: {"outer": "broken", "inner": {"a": 1}'
+        )
+        is None
+    )
+    with pytest.raises(CliBackendError) as err_trunc_rc0:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"outer": "broken", "inner": {"a": 1}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_trunc_rc0.value, CliRetryableError)
+
+    with pytest.raises(CliBackendError) as err_pt_meta:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"message": "print_timeout: request timed out"}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_pt_meta.value, CliRetryableError)

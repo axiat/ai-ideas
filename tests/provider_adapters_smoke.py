@@ -1557,6 +1557,52 @@ class PortableAgentSmoke(unittest.TestCase):
                         gap_proc.kill()
                         gap_proc.wait()
 
+            # 4. Normal / --print-timeout exit (e.g. rc=124) while a grandchild tool is still
+            #    alive MUST reap the process group and close inherited stdout/stderr pipes cleanly.
+            gc_exit_bin = root / "bin_gc_exit"
+            gc_exit_bin.mkdir()
+            gc_pid_marker = root / "gc_exit.pid"
+            gc_exit_agy = gc_exit_bin / "agy"
+            gc_exit_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, subprocess, sys\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(gc_pid_marker)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+                "sys.exit(124)\n",
+                encoding="utf-8",
+            )
+            gc_exit_agy.chmod(0o755)
+            gc_exit_env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                PATH=f"{gc_exit_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                AGY_REPO=str(mirror),
+                AGY_LAUNCH_ROOT=str(launch_root),
+                AGY_LAUNCH_GAP_SEC="0",
+            )
+            t_gc0 = time_mod.monotonic()
+            gc_cp = subprocess.run(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=gc_exit_env,
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+                check=False,
+            )
+            self.assertEqual(gc_cp.returncode, 124)
+            self.assertLess(time_mod.monotonic() - t_gc0, 5.0)
+            self.assertTrue(gc_pid_marker.is_file())
+            gc_pid_val = int(gc_pid_marker.read_text(encoding="utf-8").strip())
+            gc_dead = False
+            for _ in range(40):
+                try:
+                    os.kill(gc_pid_val, 0)
+                    time_mod.sleep(0.05)
+                except ProcessLookupError:
+                    gc_dead = True
+                    break
+            self.assertTrue(gc_dead, f"Grandchild PID {gc_pid_val} leaked after agy exit 124")
+
 
 if __name__ == "__main__":
     unittest.main()

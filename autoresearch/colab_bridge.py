@@ -351,6 +351,9 @@ def colab_preflight_report(
         cli_env.get("HTTPS_PROXY")
         or cli_env.get("https_proxy")
         or cli_env.get("HTTP_PROXY")
+        or cli_env.get("http_proxy")
+        or cli_env.get("ALL_PROXY")
+        or cli_env.get("all_proxy")
         or ""
     )
     cli_ok, cli_detail = ColabCliSandbox.check_colab_available(cfg)

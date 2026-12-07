@@ -50,11 +50,22 @@ MAX_CPU_FW_BW_MS = 600.0
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+_SIGTERM_SCOPE_DEPTH = 0
+
+
 @contextlib.contextmanager
 def _scoped_sigterm_exit() -> Iterator[None]:
     """Convert SIGTERM to SystemExit(143) on the main thread so `finally:` cleanup runs."""
+    global _SIGTERM_SCOPE_DEPTH
     if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
         yield
+        return
+    if _SIGTERM_SCOPE_DEPTH > 0:
+        _SIGTERM_SCOPE_DEPTH += 1
+        try:
+            yield
+        finally:
+            _SIGTERM_SCOPE_DEPTH -= 1
         return
     prev_handler = signal.getsignal(signal.SIGTERM)
     if prev_handler is signal.SIG_IGN:
@@ -62,12 +73,17 @@ def _scoped_sigterm_exit() -> Iterator[None]:
         return
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        # Mask re-entrant SIGTERM while `finally:` cleanup is unwinding so a second
+        # SIGTERM cannot abort serve_policy.py process-group teardown mid-flight.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    _SIGTERM_SCOPE_DEPTH = 1
     try:
         yield
     finally:
+        _SIGTERM_SCOPE_DEPTH = 0
         signal.signal(signal.SIGTERM, prev_handler)
 
 
@@ -982,7 +998,6 @@ print(json.dumps({{"proxy_sr": sr, "infer_ms": ims, "episodes": len(outcomes), "
         return sim_res
     finally:
         srv_log.close()
-        import signal
         try:
             os.killpg(server_proc.pid, signal.SIGTERM)
         except ProcessLookupError:
