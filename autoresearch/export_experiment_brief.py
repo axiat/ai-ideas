@@ -73,7 +73,11 @@ def _query_match_score(query: str, text: str) -> int:
     hay = (text or "").lower()
     if q in hay:
         return 100
-    tokens = [tok for tok in re.findall(r"[a-z0-9_+-]+", q) if len(tok) >= 2]
+    tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9_+-]+|[\u4e00-\u9fff]+", q)
+        if len(tok) >= 2
+    ]
     if not tokens:
         return 1 if q in hay else 0
     matched = sum(1 for tok in tokens if tok in hay)
@@ -198,29 +202,27 @@ def export_from_coscientist(
 
     h_fields = _brief_harness_fields(plugin, backend)
     eff_err_cap = _normalize_err_cap(max_error_retries)
-    tested_hyp_ids: list[str] = []
+    tested_hyp_set: set[str] = set()
     if only_untested and pathlib.Path(compact_db).is_file():
         mconn = open_db(compact_db)
         try:
             err_sql_cap = eff_err_cap if eff_err_cap is not None else 0
-            tested_hyp_ids = sorted(
-                {
-                    str(r["item_id"]).removeprefix("cosci:")
-                    for r in mconn.execute(
-                        """
-                        SELECT item_id
-                        FROM empirical_runs
-                        WHERE item_id LIKE 'cosci:%'
-                          AND domain = ?
-                        GROUP BY item_id
-                        HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
-                            OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
-                        """,
-                        (plugin.name, err_sql_cap, err_sql_cap),
-                    )
-                    if r["item_id"]
-                }
-            )
+            tested_hyp_set = {
+                str(r["item_id"]).removeprefix("cosci:")
+                for r in mconn.execute(
+                    """
+                    SELECT item_id
+                    FROM empirical_runs
+                    WHERE item_id LIKE 'cosci:%'
+                      AND domain = ?
+                    GROUP BY item_id
+                    HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
+                        OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
+                    """,
+                    (plugin.name, err_sql_cap, err_sql_cap),
+                )
+                if r["item_id"]
+            }
         finally:
             mconn.close()
 
@@ -233,12 +235,8 @@ def export_from_coscientist(
         if session_id:
             where += " AND h.session_id = ?"
             params.append(session_id)
-        if only_untested and tested_hyp_ids:
-            placeholders = ",".join("?" for _ in tested_hyp_ids)
-            where += f" AND h.id NOT IN ({placeholders})"
-            params.extend(tested_hyp_ids)
-        # Stream rows ordered by Elo without a premature SQL LIMIT so multi-domain DBs
-        # or `--query` filters never starve matching hypotheses behind unrelated rows.
+        # Stream rows ordered by Elo without a premature SQL LIMIT or large NOT IN list
+        # so multi-domain DBs, >999 tested items, or `--query` filters never starve/fail.
         sql = f"""
             SELECT h.id, h.session_id, h.created_at, h.strategy, h.title, h.summary,
                    h.full_text, h.artifact_path, h.elo, h.matches_played, h.state,
@@ -256,6 +254,8 @@ def export_from_coscientist(
         target_limit = max(1, int(limit))
         matched_rows: list[tuple[int, int, sqlite3.Row]] = []
         for idx, r in enumerate(cur):
+            if only_untested and str(r["id"]) in tested_hyp_set:
+                continue
             if session_id is None and not _hypothesis_matches_plugin(
                 plugin,
                 research_goal=str(r["research_goal"] or ""),

@@ -533,13 +533,14 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
         + "\n"
     )
     timeout_stderr = 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n'
-    with pytest.raises(CliBackendError, match="timed out"):
+    with pytest.raises(CliBackendError, match="timed out") as pt_exc:
         provider.parse_outcome(
             stdout=timeout_stdout,
             stderr=timeout_stderr,
             returncode=0,
             capture_dir=cap_stream,
         )
+    assert not isinstance(pt_exc.value, CliRetryableError)
 
     # 1b. print_timeout with partial non-empty response MUST still reject as terminal CliBackendError
     # and preserve AGY_ERROR / DEADLINE_EXCEEDED stderr diagnostics!
@@ -556,13 +557,14 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
         )
         + "\n"
     )
-    with pytest.raises(CliBackendError, match="DEADLINE_EXCEEDED"):
+    with pytest.raises(CliBackendError, match="DEADLINE_EXCEEDED") as pt_partial_exc:
         provider.parse_outcome(
             stdout=partial_timeout_stdout,
             stderr=timeout_stderr,
             returncode=0,
             capture_dir=cap_stream,
         )
+    assert not isinstance(pt_partial_exc.value, CliRetryableError)
 
     # 2. Non-empty payload.error must be rejected even when status=SUCCESS and RC=0
     err_stdout = (
@@ -794,7 +796,10 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
 async def test_agy_isolated_home_print_timeout_headroom_and_openalex_redaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     import httpx
+
     from co_scientist.llm.retry import CliBackendError
     from co_scientist.tools.builtins.openalex import OpenAlexSearchTool
 
@@ -854,7 +859,7 @@ print(json.dumps({{"status": "SUCCESS", "response": "ISO_OK"}}))
     assert inv.argv[pt_idx + 1] == "580s"
     iso_home = Path(inv.env["HOME"])
     assert iso_home.is_dir() and iso_home != fake_host_home
-    stdout, stderr, rc = await provider._spawn(inv)
+    _stdout, _stderr, rc = await provider._spawn(inv)
     assert rc == 0
     assert not iso_home.exists(), "Isolated HOME must be removed after _spawn()"
     seen = json.loads(seen_home_file.read_text(encoding="utf-8"))
@@ -863,14 +868,58 @@ print(json.dumps({{"status": "SUCCESS", "response": "ISO_OK"}}))
     assert seen["has_hooks_json"] is False
     assert seen["has_plugins"] is False
 
-    # 2. Explicitly non-retryable AGY_ERROR raises terminal CliBackendError even on payload=None
-    with pytest.raises(CliBackendError):
+    # 2. Explicitly non-retryable AGY_ERROR raises terminal CliBackendError (NOT CliRetryableError)
+    #    even on payload=None or payload.error containing "print_timeout: timed out", and does NOT retry 6x!
+    from co_scientist.llm.retry import CliRetryableError
+
+    with pytest.raises(CliBackendError) as err_nopayload:
         provider.parse_outcome(
             stdout="",
             stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n',
             returncode=1,
             capture_dir=cap_dir,
         )
+    assert not isinstance(err_nopayload.value, CliRetryableError)
+
+    with pytest.raises(CliBackendError) as err_payload_pt:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":"print_timeout: timed out after 580s"}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_dir,
+        )
+    assert not isinstance(err_payload_pt.value, CliRetryableError)
+
+    # Small timeout_seconds (<= 30s) still leaves headroom so --print-timeout < timeout_seconds
+    cfg_small = Config()
+    cfg_small.llm.provider = "agy_cli"
+    cfg_small.llm.agy_cli.binary = str(fake_bin)
+    cfg_small.llm.agy_cli.timeout_seconds = 25
+    prov_small = AgyCliProvider(cfg_small, db=None, budget=budget)
+    inv_small = prov_small.build_invocation(spec, ctx, cap_dir)
+    small_pt = int(inv_small.argv[inv_small.argv.index("--print-timeout") + 1].rstrip("s"))
+    shutil.rmtree(inv_small.env["HOME"], ignore_errors=True)
+    assert 1 <= small_pt < 25, f"expected --print-timeout < 25s, got {small_pt}s"
+
+    # End-to-end retry guard: _run_with_retry MUST abort on attempt 1 (never 6x) on print_timeout
+    spawn_calls = {"n": 0}
+
+    async def _fake_timeout_spawn(inv_obj: object) -> tuple[str, str, int]:
+        spawn_calls["n"] += 1
+        iso_h = getattr(inv_obj, "env", {}).get("HOME", "")
+        if iso_h:
+            shutil.rmtree(iso_h, ignore_errors=True)
+        return (
+            "",
+            'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n',
+            1,
+        )
+
+    monkeypatch.setattr(provider, "_spawn", _fake_timeout_spawn)
+    with pytest.raises(CliBackendError) as retry_exc:
+        await provider._run_with_retry(spec, ctx, tmp_path / "retry_cap")
+    assert not isinstance(retry_exc.value, CliRetryableError)
+    assert spawn_calls["n"] == 1, f"print_timeout retried {spawn_calls['n']} times!"
 
     # 3. OpenAlex tool redacts OPENALEX_API_KEY on both HTTPStatusError and generic RequestError
     secret_key = "SUPER_SECRET_OPENALEX_KEY_999"

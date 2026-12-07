@@ -1689,7 +1689,9 @@ run_external_stage() {
   agy_effort_eff=${AGY_EFFORT:-}
   if [ "${HUNT_PROVIDER:-codex}" = agy ]; then
     [ -n "$agy_model_eff" ] || agy_model_eff=${HUNT_MODEL:-}
-    [ -n "$agy_effort_eff" ] || agy_effort_eff=${HUNT_REASONING_EFFORT:-}
+    if [ -z "${AGY_MODEL:-}" ]; then
+      [ -n "$agy_effort_eff" ] || agy_effort_eff=${HUNT_REASONING_EFFORT:-}
+    fi
   fi
   if (
     cd "$mirror" \

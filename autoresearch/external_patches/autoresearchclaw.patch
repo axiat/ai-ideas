@@ -1,5 +1,5 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..0001cf7 100644
+index 04bd730..f8da68a 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
 @@ -101,6 +101,7 @@ EXPERIMENT_MODES = {
@@ -109,6 +109,15 @@ index 04bd730..0001cf7 100644
      return ExperimentConfig(
          mode=data.get("mode", "simulated"),
          time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
+@@ -1376,7 +1420,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+             user=ssh_data.get("user", ""),
+             port=_safe_int(ssh_data.get("port"), 22),
+             key_path=ssh_data.get("key_path", ""),
+-            gpu_ids=tuple(int(g) for g in ssh_data.get("gpu_ids", ())),
++            gpu_ids=tuple(int(g) for g in (ssh_data.get("gpu_ids") or ())),
+             remote_workdir=ssh_data.get(
+                 "remote_workdir", "/tmp/researchclaw_experiments"
+             ),
 @@ -1394,12 +1438,130 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
@@ -116,7 +125,7 @@ index 04bd730..0001cf7 100644
 +            isolate_network=bool(ssh_data.get("isolate_network", True)),
 +            override_home=bool(ssh_data.get("override_home", True)),
 +            env_vars=tuple(
-+                (str(k), str(v))
++                (str(k), "" if v is None else str(v))
 +                for k, v in (ssh_data.get("env_vars") or {}).items()
 +                if str(k).strip()
 +            ),
@@ -180,7 +189,7 @@ index 04bd730..0001cf7 100644
 +                    )
 +                )
 +            ),
-+            tpu=str(colab_cli_data.get("tpu", "") or ""),
++            tpu=str(colab_cli_data.get("tpu", "") or "").strip(),
 +            high_mem=bool(colab_cli_data.get("high_mem", True)),
 +            reuse_session=bool(colab_cli_data.get("reuse_session", True)),
 +            session_name=str(colab_cli_data.get("session_name", "") or ""),
@@ -235,7 +244,7 @@ index 04bd730..0001cf7 100644
 +            timeout_sec=_safe_int(colab_cli_data.get("timeout_sec"), 1200),
 +            idle_timeout_sec=_safe_float(colab_cli_data.get("idle_timeout_sec"), 0.0),
 +            env_vars=tuple(
-+                (str(k), str(v))
++                (str(k), "" if v is None else str(v))
 +                for k, v in (colab_cli_data.get("env_vars") or {}).items()
 +                if str(k).strip()
 +            ),
@@ -1508,7 +1517,7 @@ index 08073bf..c22e306 100644
          return ColabDriveSandbox(colab_cfg, workdir)
  
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
-index 768ad22..75e0835 100644
+index 768ad22..9af11e7 100644
 --- a/researchclaw/experiment/ssh_sandbox.py
 +++ b/researchclaw/experiment/ssh_sandbox.py
 @@ -250,7 +250,26 @@ class SshRemoteSandbox:
@@ -1539,20 +1548,25 @@ index 768ad22..75e0835 100644
          self._ssh_run(f"rm -rf {remote_dir_q}", timeout_sec=15)
  
          return SandboxResult(
-@@ -278,36 +297,43 @@ class SshRemoteSandbox:
+@@ -278,36 +297,49 @@ class SshRemoteSandbox:
          arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
          arg_suffix = f" {arg_text}" if arg_text else ""
          _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-+        merged_env: dict[str, str] = dict(getattr(cfg, "env_vars", ()) or ())
++        merged_env: dict[str, str] = {
++            k: str(v)
++            for k, v in (getattr(cfg, "env_vars", ()) or ())
++            if v is not None
++        }
 +        if env_overrides:
-+            merged_env.update(env_overrides)
++            for k, v in env_overrides.items():
++                if v is not None:
++                    merged_env[k] = str(v)
          env_parts = [
--            f"{name}={shlex.quote(value)}"
+             f"{name}={shlex.quote(value)}"
 -            for name, value in sorted((env_overrides or {}).items())
 -            if value and _SAFE_ENV_NAME.match(name)
-+            f"{name}={shlex.quote(str(value))}"
 +            for name, value in sorted(merged_env.items())
-+            if value is not None and _SAFE_ENV_NAME.match(name)
++            if _SAFE_ENV_NAME.match(name)
          ]
          env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
  
@@ -1587,32 +1601,47 @@ index 768ad22..75e0835 100644
              f"cd {rd} && "
 -            f"if command -v unshare >/dev/null 2>&1; then "
 -            f"HOME={rd} "
--            f"{gpu_env}"
--            f"{env_prefix}"
++            f"{home_prefix}"
+             f"{gpu_env}"
+             f"{env_prefix}"
 -            f"unshare --net {py} -u {ep}{arg_suffix}; "
 -            f"else "
 -            f"echo 'WARNING: unshare not available, running without network isolation' >&2; "
 -            f"HOME={rd} "
-+            f"{home_prefix}"
-             f"{gpu_env}"
-             f"{env_prefix}"
+-            f"{gpu_env}"
+-            f"{env_prefix}"
 -            f"{py} -u {ep}{arg_suffix}; "
 -            f"fi"
 +            f"{py} -u {ep}{arg_suffix}"
          )
  
      def _build_docker_exec_cmd(
-@@ -352,7 +378,7 @@ class SshRemoteSandbox:
-         _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-         if env_overrides:
-             for name, value in sorted(env_overrides.items()):
--                if not value or not _SAFE_ENV.match(name):
-+                if value is None or not _SAFE_ENV.match(name):
-                     continue
-                 parts.extend(["-e", shlex.quote(f"{name}={value}")])
+@@ -350,11 +382,19 @@ class SshRemoteSandbox:
+             parts.extend(["--gpus", "all"])
  
+         _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++        docker_env: dict[str, str] = {
++            k: str(v)
++            for k, v in (getattr(cfg, "env_vars", ()) or ())
++            if v is not None
++        }
+         if env_overrides:
+-            for name, value in sorted(env_overrides.items()):
+-                if not value or not _SAFE_ENV.match(name):
+-                    continue
+-                parts.extend(["-e", shlex.quote(f"{name}={value}")])
++            for name, value in env_overrides.items():
++                if value is not None:
++                    docker_env[name] = str(value)
++        for name, value in sorted(docker_env.items()):
++            if not _SAFE_ENV.match(name):
++                continue
++            parts.extend(["-e", shlex.quote(f"{name}={value}")])
+ 
+         parts.append(shlex.quote(cfg.docker_image))
+         parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..0f6c0cc 100644
+index 20f0336..01ffeae 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,22 @@ Key advantage: a single persistent session maintains context across all
@@ -1836,7 +1865,7 @@ index 20f0336..0f6c0cc 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -153,8 +282,202 @@ class ACPClient:
+@@ -153,8 +282,204 @@ class ACPClient:
          except Exception as exc:  # noqa: BLE001
              return False, f"ACP session init failed: {exc}"
  
@@ -1934,23 +1963,25 @@ index 20f0336..0f6c0cc 100644
 +                skip_next = False
 +                continue
 +            low = tok.lower()
-+            if low in ("--dangerously-skip-permissions", "--no-sandbox", "--sandbox=false", "--sandbox=0"):
-+                continue
-+            if low in ("--include-default-customizations", "-include-default-customizations"):
-+                if idx + 1 < len(flag_args) and not flag_args[idx + 1].startswith("-"):
-+                    skip_next = True
-+                continue
-+            if low.startswith(
-+                ("--include-default-customizations=", "-include-default-customizations=")
++            norm_flag = low.lstrip("-").split("=", 1)[0].replace("_", "-")
++            has_eq = "=" in low
++            if low.startswith("-") and norm_flag in (
++                "dangerously-skip-permissions",
++                "approve-all",
++                "no-sandbox",
++                "sandbox",
++                "include-default-customizations",
 +            ):
++                if (
++                    not has_eq
++                    and idx + 1 < len(flag_args)
++                    and flag_args[idx + 1].lower() in ("true", "false", "1", "0")
++                ):
++                    skip_next = True
 +                continue
 +            cleaned.append(tok)
 +
-+        has_sandbox = any(
-+            a.lower() in ("--sandbox", "--sandbox=true", "--sandbox=1") for a in cleaned
-+        )
-+        if not has_sandbox:
-+            cleaned.append("--sandbox")
++        cleaned.append("--sandbox")
 +        cleaned.append("--include-default-customizations=false")
 +        if iso_gemini is not None:
 +            cleaned.extend(["--gemini-dir", iso_gemini])
@@ -2040,7 +2071,7 @@ index 20f0336..0f6c0cc 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -165,6 +488,7 @@ class ACPClient:
+@@ -165,6 +490,7 @@ class ACPClient:
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
                   self.config.agent, "sessions", "close",
                   self.config.session_name],
@@ -2048,7 +2079,7 @@ index 20f0336..0f6c0cc 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=15,
              )
-@@ -205,6 +529,430 @@ class ACPClient:
+@@ -205,6 +531,430 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -2253,7 +2284,7 @@ index 20f0336..0f6c0cc 100644
 +        if not agent_bin:
 +            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
 +
-+        is_agy = os.path.basename(agent_bin) == "agy"
++        is_agy = self._is_agy_agent() or os.path.basename(agent_bin) == "agy"
 +        extra_env: dict[str, str] = {}
 +        if is_agy:
 +            iso_home, iso_gemini = self._create_isolated_agy_home()
@@ -2479,7 +2510,7 @@ index 20f0336..0f6c0cc 100644
      def _ensure_session(self) -> None:
          """Find or create the named acpx session.
  
-@@ -215,15 +963,18 @@ class ACPClient:
+@@ -215,15 +965,18 @@ class ACPClient:
          """
          if self._session_ready:
              return
@@ -2498,7 +2529,7 @@ index 20f0336..0f6c0cc 100644
              capture_output=True, text=True, encoding="utf-8",
              errors="replace", timeout=30,
          )
-@@ -233,6 +984,7 @@ class ACPClient:
+@@ -233,6 +986,7 @@ class ACPClient:
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
                   self.config.agent, "sessions", "new",
                   "--name", self.config.session_name],
@@ -2506,7 +2537,7 @@ index 20f0336..0f6c0cc 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=30,
              )
-@@ -257,6 +1009,7 @@ class ACPClient:
+@@ -257,6 +1011,7 @@ class ACPClient:
                   "--ttl", "0", "--cwd", self._abs_cwd(),
                   self.config.agent, "-s", self.config.session_name,
                   _warmup],
@@ -2514,7 +2545,7 @@ index 20f0336..0f6c0cc 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=60,
              )
-@@ -317,6 +1070,7 @@ class ACPClient:
+@@ -317,6 +1072,7 @@ class ACPClient:
          # or OpenAlex API responses — subprocess.run() rejects \x00 because
          # the underlying C execve() treats it as a string terminator.
          prompt = prompt.replace("\x00", "")
@@ -2522,7 +2553,7 @@ index 20f0336..0f6c0cc 100644
  
          acpx = self._resolve_acpx()
          if not acpx:
-@@ -410,6 +1164,7 @@ class ACPClient:
+@@ -410,6 +1166,7 @@ class ACPClient:
  
          proc = subprocess.Popen(
              cmd,

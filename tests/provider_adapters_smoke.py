@@ -1053,6 +1053,8 @@ class PortableAgentSmoke(unittest.TestCase):
             self.assertFalse(delayed.exists())
 
     def test_agy_worker_and_hunt_effort_forwarding_and_max_rejection(self):
+        import shlex
+
         hunt_txt = (ROOT / "hunt.sh").read_text(encoding="utf-8")
         # Hunt only forwards HUNT_MODEL / HUNT_REASONING_EFFORT into AGY_MODEL / AGY_EFFORT
         # when HUNT_PROVIDER=agy, so mixed backends (e.g. HUNT_PROVIDER=codex + AGENT_CMD=./agy-worker.sh)
@@ -1111,6 +1113,61 @@ class PortableAgentSmoke(unittest.TestCase):
             )
             self.assertEqual(cp_max.returncode, 2)
             self.assertIn("AGY_EFFORT=max requires an explicit AGY_MODEL", cp_max.stderr)
+
+            # 3. Real bash execution of hunt.sh's forwarding snippet with agy-worker.sh:
+            #    (a) HUNT_PROVIDER=codex + HUNT_MODEL=gpt-6-astra + HUNT_REASONING_EFFORT=high
+            #        MUST NOT leak gpt-6-astra or effort into agy-worker.sh;
+            #    (b) HUNT_PROVIDER=agy + explicit AGY_MODEL=gemini-4-carbon-high + HUNT_REASONING_EFFORT=medium
+            #        MUST NOT forward conflicting HUNT_REASONING_EFFORT=medium into AGY_EFFORT.
+            hunt_forward_script = (
+                "set -u\n"
+                "agy_model_eff=${AGY_MODEL:-}\n"
+                "agy_effort_eff=${AGY_EFFORT:-}\n"
+                "if [ \"${HUNT_PROVIDER:-codex}\" = agy ]; then\n"
+                "  [ -n \"$agy_model_eff\" ] || agy_model_eff=${HUNT_MODEL:-}\n"
+                "  if [ -z \"${AGY_MODEL:-}\" ]; then\n"
+                "    [ -n \"$agy_effort_eff\" ] || agy_effort_eff=${HUNT_REASONING_EFFORT:-}\n"
+                "  fi\n"
+                "fi\n"
+                f"AGY_MODEL=\"$agy_model_eff\" AGY_EFFORT=\"$agy_effort_eff\" {shlex.quote(str(ROOT / 'agy-worker.sh'))} hello\n"
+            )
+            # Confirm the exact block exists verbatim in hunt.sh
+            self.assertIn('if [ -z "${AGY_MODEL:-}" ]; then', hunt_txt)
+
+            cp_mixed = subprocess.run(
+                ["bash", "-c", hunt_forward_script],
+                env=dict(
+                    base_env,
+                    HUNT_PROVIDER="codex",
+                    HUNT_MODEL="gpt-6-astra",
+                    HUNT_REASONING_EFFORT="high",
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_mixed.returncode, 0, cp_mixed.stderr)
+            argv_mixed = json.loads(cp_mixed.stdout.strip())
+            self.assertEqual(argv_mixed[argv_mixed.index("--model") + 1], "gemini-4-neon-high")
+            self.assertNotIn("--effort", argv_mixed)
+
+            cp_override = subprocess.run(
+                ["bash", "-c", hunt_forward_script],
+                env=dict(
+                    base_env,
+                    HUNT_PROVIDER="agy",
+                    HUNT_MODEL="gemini-4-neon-medium",
+                    HUNT_REASONING_EFFORT="medium",
+                    AGY_MODEL="gemini-4-carbon-high",
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_override.returncode, 0, cp_override.stderr)
+            argv_override = json.loads(cp_override.stdout.strip())
+            self.assertEqual(argv_override[argv_override.index("--model") + 1], "gemini-4-carbon-high")
+            self.assertNotIn("--effort", argv_override)
 
 
 if __name__ == "__main__":

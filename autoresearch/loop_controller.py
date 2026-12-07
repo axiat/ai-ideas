@@ -736,11 +736,12 @@ def _build_cosci_config_with_data_dir(
     replaced_key = False
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
+        header = stripped.split("#", 1)[0].strip()
+        if header.startswith("[") and header.endswith("]"):
             if in_storage and not replaced_key:
                 out_lines.append(f"data_dir = {encoded_dir}")
                 replaced_key = True
-            in_storage = stripped == "[storage]"
+            in_storage = header == "[storage]"
             if in_storage:
                 found_storage = True
             out_lines.append(line)

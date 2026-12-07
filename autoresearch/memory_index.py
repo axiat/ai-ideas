@@ -591,10 +591,6 @@ def record_empirical_outcome(
         effective_item_id = item_id or f"emp:{run_id}"
         dec_upper = (stage15_decision or "").strip().upper()
         is_infra_error = dec_upper == "ERROR"
-        existing_row = conn.execute(
-            "SELECT item_id, source, theme, title, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
-            (effective_item_id,),
-        ).fetchone()
         gain_part = f" gain={memory_gain_pct}%" if memory_gain_pct is not None else ""
         emp_tag = (
             f"mode={eval_mode} {eff_metric_key}={eff_primary_val}"
@@ -602,6 +598,10 @@ def record_empirical_outcome(
         )
         default_reason = f"evaluated on {target_repo} ({eval_mode})"
         with conn:
+            existing_row = conn.execute(
+                "SELECT item_id, source, theme, title, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
+                (effective_item_id,),
+            ).fetchone()
             if not is_infra_error:
                 new_verdict = (
                     "empirical-pass" if dec_upper == "PROCEED" else "empirical-tested"

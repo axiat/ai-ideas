@@ -19,7 +19,7 @@ RC_DIR = ROOT / "external" / "autoresearchclaw"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-_WHOAMI_EMAIL_CACHE: dict[tuple[str, str], str] = {}
+_WHOAMI_EMAIL_CACHE: dict[tuple[str, str, bool, bool | None], str] = {}
 
 
 def _is_email_hint(raw: str) -> bool:
@@ -72,7 +72,7 @@ def query_colab_whoami_email(
     public_api: bool | None = None,
 ) -> str:
     """Return cached `colab whoami` email when non-interactively signed in, else `""`."""
-    cache_key = (auth.strip().lower(), proxy_url.strip())
+    cache_key = (auth.strip().lower(), proxy_url.strip(), bool(auto_proxy), public_api)
     if cache_key in _WHOAMI_EMAIL_CACHE:
         return _WHOAMI_EMAIL_CACHE[cache_key]
     email = ""
@@ -338,7 +338,9 @@ def colab_preflight_report(
     )
     auth_email = str(whoami.get("email") or "").strip()
     if auth_email:
-        _WHOAMI_EMAIL_CACHE[(auth.strip().lower(), proxy_url.strip())] = auth_email
+        _WHOAMI_EMAIL_CACHE[
+            (auth.strip().lower(), proxy_url.strip(), bool(auto_proxy), public_api)
+        ] = auth_email
     usage = (
         ColabCliSandbox.query_usage(cfg)
         if cli_ok

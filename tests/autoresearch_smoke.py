@@ -4360,6 +4360,19 @@ def get_harness(): return MiniLm()
                 "        x = torch.cat([vis, states], dim=-1)\n"
                 "        fut = vis.mean(dim=1, keepdim=True).expand_as(vis)\n"
                 "        return (self.base(x) + self.leak(fut)).view(b, t, 20, 8)\n"
+                "class DoubleZeroSaddleLeaky(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.base = nn.Linear(2056, 160)\n"
+                "        self.gate = nn.Parameter(torch.zeros(1))\n"
+                "        self.leak = nn.Linear(2048, 160)\n"
+                "        nn.init.zeros_(self.leak.weight)\n"
+                "        nn.init.zeros_(self.leak.bias)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        b, t, _ = vis.shape\n"
+                "        x = torch.cat([vis, states], dim=-1)\n"
+                "        fut = vis.mean(dim=1, keepdim=True).expand_as(vis)\n"
+                "        return (self.base(x) + self.gate * self.leak(fut)).view(b, t, 20, 8)\n"
                 "class BatchNormLeaky(nn.Module):\n"
                 "    def __init__(self):\n"
                 "        super().__init__()\n"
@@ -4381,15 +4394,25 @@ def get_harness(): return MiniLm()
                 "        b, t, _ = vis.shape\n"
                 "        h = self.drop(torch.relu(self.proj(torch.cat([vis, states], dim=-1))))\n"
                 "        return self.head(h).view(b, t, 20, 8)\n"
-                "for bad in (ZeroInitLeaky, BatchNormLeaky):\n"
+                "class ValidPositiveScaleCausal(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.proj = nn.Linear(2056, 160)\n"
+                "        self.scale = nn.Parameter(torch.tensor(0.01))\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        b, t, _ = vis.shape\n"
+                "        x = torch.cat([vis, states], dim=-1)\n"
+                "        return (self.proj(x) / torch.sqrt(self.scale)).view(b, t, 20, 8)\n"
+                "for bad in (ZeroInitLeaky, DoubleZeroSaddleLeaky, BatchNormLeaky):\n"
                 "    try:\n"
                 "        prepare_eval.verify_candidate_invariants(bad)\n"
                 "    except RuntimeError as exc:\n"
                 "        assert 'CAUSAL_LEAKAGE' in str(exc) or 'STREAMING_PREFIX' in str(exc), str(exc)\n"
                 "    else:\n"
                 "        raise AssertionError(f'{bad.__name__} bypassed causality check')\n"
-                "rep = prepare_eval.verify_candidate_invariants(CausalWithDropout)\n"
-                "assert rep['meta_device_verified'] is True\n"
+                "for good in (CausalWithDropout, ValidPositiveScaleCausal):\n"
+                "    rep = prepare_eval.verify_candidate_invariants(good)\n"
+                "    assert rep['meta_device_verified'] is True\n"
                 "print('P1_9_OK')\n"
             )
             cp_p19 = subprocess.run([str(py_env), "-c", p19_probe], capture_output=True, text=True, check=False)
@@ -4398,13 +4421,14 @@ def get_harness(): return MiniLm()
             elif "No module named 'torch'" not in cp_p19.stderr:
                 self.fail(f"P1-9 causality probe failed: {cp_p19.stdout}\n{cp_p19.stderr}")
 
-            # 6. P1-10: query_gpu_free_mb respects CUDA_VISIBLE_DEVICES
-            with (
-                mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False),
-                mock.patch.object(prepare_eval.subprocess, "run") as m_smi,
-            ):
-                self.assertEqual(prepare_eval.query_gpu_free_mb(), (0, 0, "none"))
-                m_smi.assert_not_called()
+            # 6. P1-10: query_gpu_free_mb respects CUDA_VISIBLE_DEVICES (including case-insensitive None)
+            for masked_val in ("", "-1", "None", "NoDevFiles"):
+                with (
+                    mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": masked_val}, clear=False),
+                    mock.patch.object(prepare_eval.subprocess, "run") as m_smi,
+                ):
+                    self.assertEqual(prepare_eval.query_gpu_free_mb(), (0, 0, "none"))
+                    m_smi.assert_not_called()
             with (
                 mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}, clear=False),
                 mock.patch.object(
@@ -4417,11 +4441,143 @@ def get_harness(): return MiniLm()
                 called_cmd = m_smi2.call_args[0][0]
                 self.assertIn("--id=2", called_cmd)
 
-            # 7. P1-11: run_sim_proxy has bounded reset loop, SIGKILL process-group cleanup, dynamic ckpt label
+            # 7. P1-11: dynamic execution of run_sim_proxy client loop (exact 20th-retry reset boundary,
+            #    bounded reset timeout, fail-fast add_buffer, dynamic ckpt label, and SIGKILL pg cleanup)
             pe_src = (ROOT / "autoresearch" / "harnesses" / "robomme" / "prepare_eval.py").read_text(encoding="utf-8")
             self.assertNotIn("ckpt79999\t", pe_src)
             self.assertIn("os.killpg(server_proc.pid, signal.SIGKILL)", pe_src)
-            self.assertNotIn('while isinstance(resp, dict) and not resp.get("reset_finished", True):', pe_src)
+
+            sim_stubs = root / "sim_stubs"
+            (sim_stubs / "openpi_client").mkdir(parents=True)
+            (sim_stubs / "openpi_client" / "__init__.py").write_text("", encoding="utf-8")
+            (sim_stubs / "openpi_client" / "websocket_client_policy.py").write_text(
+                "import os\n"
+                "class MMEVLAWebsocketClientPolicy:\n"
+                "    def __init__(self, host, port):\n"
+                "        self.reset_calls = 0\n"
+                "        self.fail_resets = int(os.environ.get('SIM_FAIL_RESETS', '0'))\n"
+                "        self.fail_add = os.environ.get('SIM_FAIL_ADD', '0') == '1'\n"
+                "    def reset(self):\n"
+                "        self.reset_calls += 1\n"
+                "        if self.reset_calls <= self.fail_resets:\n"
+                "            return {'reset_finished': False}\n"
+                "        return {'reset_finished': True}\n"
+                "    def add_buffer(self, _buf):\n"
+                "        return {'add_buffer_finished': not self.fail_add}\n"
+                "    def infer(self, _obs):\n"
+                "        return {'actions': [[0.0] * 8] * 16}\n",
+                encoding="utf-8",
+            )
+            (sim_stubs / "env_runner.py").write_text(
+                "class EnvRunner:\n"
+                "    def __init__(self, task, videos, max_steps=10):\n"
+                "        self.num_episodes = 1\n"
+                "    def make_env(self, ep): pass\n"
+                "    def get_init_obs(self):\n"
+                "        return {'images': [0], 'wrist_images': [0], 'states': [0], 'task_goal': 'g'}\n"
+                "    def step(self, act):\n"
+                "        return (0, 0, 0), True, 'success'\n"
+                "    def close_env(self): pass\n",
+                encoding="utf-8",
+            )
+            (sim_stubs / "utils.py").write_text(
+                "from collections import deque\n"
+                "class EpisodeState:\n"
+                "    def __init__(self):\n"
+                "        self.image_buffer, self.wrist_image_buffer, self.state_buffer = [], [], []\n"
+                "        self.exec_start_idx = 0\n"
+                "        self.action_plan = deque()\n"
+                "        self.count = 0\n"
+                "    def get_current_obs(self): return 0, 0, 0\n"
+                "    def clear_buffers(self): pass\n"
+                "    def add_observation(self, *a): pass\n"
+                "def pack_buffer(*a): return {}\n",
+                encoding="utf-8",
+            )
+            stub_srv_py = root / "stub_server.py"
+            stub_srv_py.write_text(
+                "import os, signal, sys, time\n"
+                "if os.environ.get('SIM_IGNORE_SIGTERM') == '1':\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print('Creating server', flush=True)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+
+            def _run_mocked_sim(out_sub: pathlib.Path, ckpt_dir: pathlib.Path, env_extra: dict[str, str]) -> dict[str, Any]:
+                out_sub.mkdir(parents=True, exist_ok=True)
+                orig_popen = prepare_eval.subprocess.Popen
+                orig_run = prepare_eval.subprocess.run
+                spawned_pids: list[int] = []
+
+                def _fake_popen(cmd: list[str], **kw: Any) -> Any:
+                    if any("serve_policy.py" in str(a) for a in cmd):
+                        kw["cwd"] = str(root)
+                        srv_env = dict(kw.get("env") or os.environ)
+                        srv_env.update(env_extra)
+                        kw["env"] = srv_env
+                        p = orig_popen([sys.executable, str(stub_srv_py)], **kw)
+                        spawned_pids.append(p.pid)
+                        return p
+                    return orig_popen(cmd, **kw)
+
+                def _fake_run(cmd: list[str], **kw: Any) -> Any:
+                    code_str = cmd[2]
+                    # Speed up 0.25s sleeps in test and inject our stub modules ahead of sys.path
+                    code_str = code_str.replace("time.sleep(0.25)", "time.sleep(0.001)")
+                    code_str = f"import sys; sys.path.insert(0, {str(sim_stubs)!r})\n" + code_str
+                    run_env = os.environ.copy()
+                    run_env.update(env_extra)
+                    return orig_run([sys.executable, "-c", code_str], env=run_env, **kw)
+
+                with (
+                    mock.patch.object(prepare_eval, "query_gpu_free_mb", return_value=(20_000, 24_000, "GPU")),
+                    mock.patch.object(prepare_eval, "check_offscreen_render_variance", return_value=(True, 10.0, "ok")),
+                    mock.patch.object(prepare_eval.subprocess, "Popen", side_effect=_fake_popen),
+                    mock.patch.object(prepare_eval.subprocess, "run", side_effect=_fake_run),
+                    mock.patch.object(prepare_eval.time, "sleep", return_value=None),
+                ):
+                    try:
+                        return prepare_eval.run_sim_proxy(
+                            output_dir=out_sub,
+                            checkpoint_dir=ckpt_dir,
+                            tasks=("PatternLock",),
+                            episodes_per_task=1,
+                            max_steps=5,
+                        )
+                    finally:
+                        self.assertEqual(len(spawned_pids), 1)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(spawned_pids[0], 0)
+
+            # 20 failed resets then True on the 21st call (20th retry) MUST succeed, write ckpt40000,
+            # and SIGKILL a SIGTERM-ignoring server process group in finally.
+            sim_parent = root / "sim_runs"
+            sim_ok = _run_mocked_sim(
+                sim_parent / "run_ok",
+                root / "ckpts" / "40000",
+                {"SIM_FAIL_RESETS": "20", "SIM_FAIL_ADD": "0", "SIM_IGNORE_SIGTERM": "1"},
+            )
+            self.assertEqual(sim_ok["proxy_sr"], 1.0)
+            tsv_txt = (sim_parent / "results.tsv").read_text(encoding="utf-8")
+            self.assertIn("\tckpt40000\t", tsv_txt)
+            self.assertNotIn("ckpt79999", tsv_txt)
+
+            # 21 failed resets MUST fail fast with RuntimeError (no infinite loop)
+            with self.assertRaisesRegex(RuntimeError, "websocket reset did not finish"):
+                _run_mocked_sim(
+                    sim_parent / "run_rst_fail",
+                    root / "ckpts" / "40000",
+                    {"SIM_FAIL_RESETS": "21", "SIM_FAIL_ADD": "0"},
+                )
+
+            # Failed add_buffer MUST fail fast with RuntimeError
+            with self.assertRaisesRegex(RuntimeError, "websocket add_buffer did not finish"):
+                _run_mocked_sim(
+                    sim_parent / "run_add_fail",
+                    root / "ckpts" / "40000",
+                    {"SIM_FAIL_RESETS": "0", "SIM_FAIL_ADD": "1"},
+                )
 
             # 8. P1-13: load_harness accepts Path & picks subclass over imported RobommeHarnessPlugin
             sub_dir = root / "sub_harness"
@@ -4457,6 +4613,24 @@ def get_harness(): return MiniLm()
             used_cfg = pathlib.Path(captured_cmds[0][captured_cmds[0].index("--config") + 1])
             self.assertFalse(used_cfg.exists(), "Temporary override TOML must be cleaned up")
             self.assertIn(str(cosci_db.parent.resolve()), seen_cfg_text[0])
+
+            # _build_cosci_config_with_data_dir handles inline comments on [storage] header without duplicate tables
+            import tomllib
+
+            commented_toml = root / "commented.toml"
+            commented_toml.write_text('[storage] # local sqlite\ndata_dir = "./old"\n', encoding="utf-8")
+            out_toml = lc_mod._build_cosci_config_with_data_dir(commented_toml, root / "new_data")
+            try:
+                parsed_toml = tomllib.loads(out_toml.read_text(encoding="utf-8"))
+                self.assertEqual(parsed_toml["storage"]["data_dir"], str((root / "new_data").resolve()))
+            finally:
+                out_toml.unlink(missing_ok=True)
+
+            # CJK multi-term query matching in export_experiment_brief
+            self.assertGreater(
+                eeb_mod._query_match_score("三维记忆 视觉编码", "面向动态场景的三维记忆与视觉编码机制"),
+                0,
+            )
 
             # P1-13: export_robomme_proxy_slice atomic scp leaves no partial dest on scp failure
             atomic_dest = root / "atomic.tar.gz"

@@ -216,7 +216,11 @@ class AgyCliProvider(AgentCliProvider):
         raw_timeout = int(
             getattr(self._resolve_backend_cfg(self._cfg), "timeout_seconds", 600)
         )
-        print_timeout_sec = max(30, raw_timeout - 20)
+        print_timeout_sec = (
+            raw_timeout - 20
+            if raw_timeout > 40
+            else max(1, raw_timeout - max(1, raw_timeout // 5))
+        )
         forced_tool = _forced_single_tool(spec)
         mode_meta: dict[str, Any] = {"mode": "text"}
         schema_path: Path | None = None
@@ -406,7 +410,13 @@ class AgyCliProvider(AgentCliProvider):
             else:
                 detail = _extract_error_excerpt(primary, 800)
             err_msg = f"agy failed (status={status}, exit={returncode}): {detail}"
-            if explicitly_non_retryable:
+            if explicitly_non_retryable or (
+                not explicitly_retryable
+                and (
+                    agy_err_reason == "print_timeout"
+                    or "print_timeout" in primary.lower()
+                )
+            ):
                 raise CliBackendError(err_msg)
             raise classify_failure(err_msg)
 

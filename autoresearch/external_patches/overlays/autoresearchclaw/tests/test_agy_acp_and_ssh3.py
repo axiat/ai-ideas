@@ -4331,14 +4331,27 @@ print("Email: recovered@example.com")
     w_ok = ColabCliSandbox.query_whoami(w_cfg, use_cache=True)
     assert w_ok["ok"] is True and w_ok["email"] == "recovered@example.com"
 
-    # --- P1-16: acp_client custom args hardening + agy/acpx guard ---
+    # --- P1-16: acp_client custom args hardening (incl. Go single-dash/=/underscore variants) + agy/acpx guard ---
     enforced = ACPClient._enforce_agy_isolation_args(
-        ["acp", "--stdio", "--dangerously-skip-permissions", "--no-sandbox", "--include-default-customizations=true"],
+        [
+            "acp",
+            "--stdio",
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions=true",
+            "-dangerously-skip-permissions",
+            "--dangerously_skip_permissions",
+            "--approve-all",
+            "--no-sandbox",
+            "-sandbox=false",
+            "--sandbox",
+            "false",
+            "--include-default-customizations=true",
+        ],
         iso_gemini="/tmp/iso_g",
     )
-    assert "--dangerously-skip-permissions" not in enforced
-    assert "--no-sandbox" not in enforced
-    assert "--sandbox" in enforced
+    assert all("dangerously" not in tok and "approve-all" not in tok and "no-sandbox" not in tok for tok in enforced)
+    assert "-sandbox=false" not in enforced and "false" not in enforced
+    assert enforced.count("--sandbox") == 1
     assert "--include-default-customizations=false" in enforced
     assert "--gemini-dir" in enforced and "/tmp/iso_g" in enforced
 
@@ -4347,3 +4360,86 @@ print("Email: recovered@example.com")
     assert ok_acpx is False and "cannot use transport='acpx'" in msg_acpx
     with pytest.raises(RuntimeError, match="cannot use transport='acpx'"):
         acpx_agy._ensure_session()
+
+    # --- Review round fixes: IOPub pipe capture, word-boundary HTTP status codes, default store reconcile, ssh/colab null YAML ---
+    import io
+
+    # 1. _build_inline_subproc_source forwards child stdout/stderr into redirected sys.stdout/sys.stderr (Jupyter IOPub)
+    inline_src = ColabCliSandbox._build_inline_subproc_source(
+        "['bash', '-lc', 'echo IOPUB_OUT_OK; echo IOPUB_ERR_BOOM >&2; exit 2']",
+        exit_marker="__RC_SETUP_EXIT__",
+        remote_timeout_sec=30,
+    )
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    orig_out, orig_err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = out_buf, err_buf
+    try:
+        with pytest.raises(SystemExit) as sys_ex:
+            exec(compile(inline_src, "<inline_subproc>", "exec"), {})
+        assert sys_ex.value.code == 2
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+    assert "IOPUB_OUT_OK" in out_buf.getvalue()
+    assert "__RC_SETUP_EXIT__:2" in out_buf.getvalue()
+    assert "IOPUB_ERR_BOOM" in err_buf.getvalue()
+
+    # 2. Word-boundary status matching avoids false positives on hex session IDs (rc-400dead1, rc-503a1b2c, rc-42900001)
+    assert ccs_mod._is_capacity_error("not authenticated for session 'rc-400dead1'") is False
+    assert ccs_mod._is_capacity_error("400 client error: bad request") is True
+    assert ccs_mod._is_high_mem_retry_error("auth failed on rc-502beef1") is False
+    assert ccs_mod._is_high_mem_retry_error("backend returned http 502 while allocating") is True
+    assert ccs_mod._is_transient_upload_error("permission denied on rc-42900001") is False
+    assert ccs_mod._is_transient_upload_error("http error 429: too many requests") is True
+    assert ccs_mod._is_new_reconcile_error("invalid token for rc-503a1b2c") is False
+    assert ccs_mod._is_new_reconcile_error("backend returned http 503 while allocating") is True
+
+    # 3. _state_file_has_session(None, ...) checks default ~/.config/colab-cli/sessions.json
+    default_store = fake_home / ".config" / "colab-cli" / "sessions.json"
+    default_store.parent.mkdir(parents=True, exist_ok=True)
+    default_store.write_text(json.dumps({"rc-def-store": {"endpoint": "ep-1"}}), encoding="utf-8")
+    assert ccs_mod._state_file_has_session(None, "rc-def-store") is True
+    assert ccs_mod._state_file_has_session(None, "rc-absent") is False
+
+    # 4. config.py handles ssh_remote.gpu_ids: null and null env_vars across ssh_remote & colab_cli
+    cfg_yaml_ssh = tmp_path / "rc_ssh_nulls.yaml"
+    cfg_yaml_ssh.write_text(
+        """
+project: {name: test, mode: docs-first}
+research: {topic: test}
+runtime: {timezone: UTC}
+notifications: {channel: none}
+knowledge_base: {root: ./kb}
+llm: {provider: acp, acp: {agent: agy}}
+experiment:
+  mode: ssh_remote
+  ssh_remote:
+    host: dummy
+    gpu_ids: null
+    env_vars:
+      CUDA_VISIBLE_DEVICES: null
+  colab_cli:
+    env_vars:
+      CUDA_VISIBLE_DEVICES: null
+""",
+        encoding="utf-8",
+    )
+    rc_ssh_null = RCConfig.load(cfg_yaml_ssh, project_root=tmp_path, check_paths=False)
+    assert rc_ssh_null.experiment.ssh_remote.gpu_ids == ()
+    assert ("CUDA_VISIBLE_DEVICES", "") in rc_ssh_null.experiment.ssh_remote.env_vars
+    assert ("CUDA_VISIBLE_DEVICES", "") in rc_ssh_null.experiment.colab_cli.env_vars
+
+    # 5. ssh_sandbox bare mode keeps gpu_ids when override value is None; docker mode includes cfg.env_vars
+    sb_ssh_cfg = SshRemoteSandbox(
+        SshRemoteConfig(
+            host="dummy",
+            gpu_ids=(1,),
+            env_vars=(("XLA_PYTHON_CLIENT_PREALLOCATE", "false"),),
+        ),
+        tmp_path / "w_ssh2",
+    )
+    cmd_none_override = sb_ssh_cfg._build_bare_exec_cmd(
+        "/tmp/r", entry_point="main.py", env_overrides={"CUDA_VISIBLE_DEVICES": None}  # type: ignore[dict-item]
+    )
+    assert "CUDA_VISIBLE_DEVICES=1" in cmd_none_override
+    cmd_docker_env = sb_ssh_cfg._build_docker_exec_cmd("/tmp/r", entry_point="main.py")
+    assert "XLA_PYTHON_CLIENT_PREALLOCATE=false" in cmd_docker_env

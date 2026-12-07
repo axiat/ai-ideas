@@ -267,7 +267,8 @@ def apply_external_patches(
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     results: dict[str, Any] = {}
 
-    # Verify all tracked patch and overlay SHA-256 digests BEFORE mutating any external repository.
+    # Verify all tracked patch/overlay SHA-256 digests and existing repo preconditions
+    # BEFORE mutating any external repository.
     for name, rspec in manifest.get("repos", {}).items():
         patch_file = (patch_root / rspec["patch_file"]).resolve()
         if not patch_file.is_file() or _sha256_file(patch_file) != rspec["patch_sha256"]:
@@ -279,6 +280,28 @@ def apply_external_patches(
             if not src_fp.is_file() or _sha256_file(src_fp) != expected_sha:
                 raise RuntimeError(
                     f"{name}: tracked overlay missing/corrupt before apply ({src_fp})"
+                )
+        repo_dir = target_root / rspec["rel_path"]
+        if not (repo_dir / ".git").exists():
+            if not clone_missing:
+                raise FileNotFoundError(
+                    f"Missing {repo_dir}; re-run with --clone-missing to clone {rspec['upstream_url']}."
+                )
+            continue
+        head = _run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
+        if head != rspec["base_commit"]:
+            raise RuntimeError(
+                f"{name}: HEAD {head} does not match pinned base_commit {rspec['base_commit']}"
+            )
+        if not reset_modified:
+            staged = [
+                line.strip()
+                for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
+                if line.strip()
+            ]
+            if staged:
+                raise RuntimeError(
+                    f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
                 )
 
     for name, rspec in manifest.get("repos", {}).items():

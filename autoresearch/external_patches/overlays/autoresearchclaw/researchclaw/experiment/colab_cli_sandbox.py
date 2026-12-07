@@ -54,11 +54,11 @@ _CAPACITY_ERR_TOKENS = (
     "toomanyassignments",
     "precondition failed",
     "rejected accelerator",
-    "412",
-    "400",
-    "502",
-    "503",
-    "504",
+    "http 412",
+    "http 400",
+    "http 502",
+    "http 503",
+    "http 504",
     "bad request",
     "unavailable",
     "quota",
@@ -67,17 +67,19 @@ _CAPACITY_ERR_TOKENS = (
     "timed out",
     "timeout",
 )
+_CAPACITY_STATUS_RE = re.compile(r"(?<![\w.,-])(?:400|412|502|503|504)(?![\w-])")
 _HIGH_MEM_RETRY_ERR_TOKENS = (
-    "400",
+    "http 400",
     "bad request",
     "rejected accelerator",
-    "502",
-    "503",
-    "504",
+    "http 502",
+    "http 503",
+    "http 504",
     "omit --high-mem",
     "timed out",
     "timeout",
 )
+_HIGH_MEM_RETRY_STATUS_RE = re.compile(r"(?<![\w.,-])(?:400|502|503|504)(?![\w-])")
 _AUTH_PROMPT_TOKENS = (
     "to authorize colab-cli",
     "enter the authorization code",
@@ -85,10 +87,10 @@ _AUTH_PROMPT_TOKENS = (
     "eoferror",
 )
 _TRANSIENT_UPLOAD_TOKENS = (
-    "502",
-    "503",
-    "504",
-    "429",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
     "connection reset",
     "connection aborted",
     "connection broken",
@@ -102,6 +104,7 @@ _TRANSIENT_UPLOAD_TOKENS = (
     "service unavailable",
     "gateway timeout",
 )
+_TRANSIENT_UPLOAD_STATUS_RE = re.compile(r"(?<![\w.,-])(?:429|502|503|504)(?![\w-])")
 _SESSION_LOST_UPLOAD_TOKENS = (
     "appears to be lost",
     "no active sessions",
@@ -115,13 +118,14 @@ _SESSION_LOST_UPLOAD_TOKENS = (
 _NEW_RECONCILE_TOKENS = (
     "timed out",
     "timeout",
-    "502",
-    "503",
-    "504",
+    "http 502",
+    "http 503",
+    "http 504",
     "bad gateway",
     "service unavailable",
     "gateway timeout",
 )
+_NEW_RECONCILE_STATUS_RE = re.compile(r"(?<![\w.,-])(?:502|503|504)(?![\w-])")
 _SESSION_LOST_EXEC_TOKENS = (
     "appears to be lost",
     "401 client error",
@@ -244,13 +248,42 @@ def _combine_colab_diag(stdout: str | None, stderr: str | None, *, max_chars: in
     return combined
 
 
+def _is_capacity_error(diag_lower: str) -> bool:
+    return any(tok in diag_lower for tok in _CAPACITY_ERR_TOKENS) or bool(
+        _CAPACITY_STATUS_RE.search(diag_lower)
+    )
+
+
+def _is_high_mem_retry_error(diag_lower: str) -> bool:
+    return any(tok in diag_lower for tok in _HIGH_MEM_RETRY_ERR_TOKENS) or bool(
+        _HIGH_MEM_RETRY_STATUS_RE.search(diag_lower)
+    )
+
+
+def _is_transient_upload_error(diag_lower: str) -> bool:
+    return any(tok in diag_lower for tok in _TRANSIENT_UPLOAD_TOKENS) or bool(
+        _TRANSIENT_UPLOAD_STATUS_RE.search(diag_lower)
+    )
+
+
+def _is_new_reconcile_error(diag_lower: str) -> bool:
+    return any(tok in diag_lower for tok in _NEW_RECONCILE_TOKENS) or bool(
+        _NEW_RECONCILE_STATUS_RE.search(diag_lower)
+    )
+
+
 def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
-    if state_file is None or not sess_name:
+    if not sess_name:
         return False
+    target = (
+        state_file
+        if state_file is not None
+        else (Path.home() / ".config" / "colab-cli" / "sessions.json")
+    )
     try:
-        if not state_file.is_file():
+        if not target.is_file():
             return False
-        data = json.loads(state_file.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return False
     if not isinstance(data, dict):
@@ -1799,9 +1832,7 @@ class ColabCliSandbox:
                     pre_entries is not None
                     and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
                 )
-                should_reconcile = any(
-                    tok in lower_attempt for tok in _NEW_RECONCILE_TOKENS
-                ) or (
+                should_reconcile = _is_new_reconcile_error(lower_attempt) or (
                     not pre_has_sess
                     and _state_file_has_session(self._state_file, sess_name)
                 )
@@ -1820,7 +1851,7 @@ class ColabCliSandbox:
                 if (
                     shape_idx == 0
                     and len(shape_attempts) > 1
-                    and any(tok in lower_attempt for tok in _HIGH_MEM_RETRY_ERR_TOKENS)
+                    and _is_high_mem_retry_error(lower_attempt)
                 ):
                     logger.warning(
                         "Colab %s=%s rejected --high-mem (%s); retrying %s without --high-mem...",
@@ -1833,7 +1864,7 @@ class ColabCliSandbox:
                 break
 
             lower = last_detail.lower()
-            is_capacity = any(tok in lower for tok in _CAPACITY_ERR_TOKENS)
+            is_capacity = _is_capacity_error(lower)
             if not is_capacity or idx >= len(candidates) - 1:
                 break
             logger.warning(
@@ -1906,7 +1937,7 @@ class ColabCliSandbox:
                 diag
             ):
                 return cp
-            is_transient = any(tok in diag for tok in _TRANSIENT_UPLOAD_TOKENS)
+            is_transient = _is_transient_upload_error(diag)
             if is_transient and attempt < len(_UPLOAD_RETRY_BACKOFF_SEC):
                 delay = _UPLOAD_RETRY_BACKOFF_SEC[attempt]
                 logger.warning(
@@ -2051,6 +2082,83 @@ class ColabCliSandbox:
         except Exception:  # noqa: BLE001
             pass
 
+    @staticmethod
+    def _build_inline_subproc_source(
+        cmd_expr: str,
+        *,
+        exit_marker: str,
+        remote_timeout_sec: int,
+    ) -> str:
+        """Build inline Python that runs a child process in its own session and pumps pipes to IOPub."""
+        return (
+            "import os, signal, subprocess, sys, threading\n"
+            f"_cmd = {cmd_expr}\n"
+            "proc = subprocess.Popen(\n"
+            "    _cmd,\n"
+            "    stdout=subprocess.PIPE,\n"
+            "    stderr=subprocess.PIPE,\n"
+            "    text=True,\n"
+            "    encoding='utf-8',\n"
+            "    errors='replace',\n"
+            "    bufsize=1,\n"
+            "    start_new_session=True,\n"
+            ")\n"
+            "def _pump(src, dst):\n"
+            "    try:\n"
+            "        for ln in src:\n"
+            "            dst.write(ln)\n"
+            "            dst.flush()\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        try:\n"
+            "            src.close()\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout), daemon=True)\n"
+            "t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr), daemon=True)\n"
+            "t_out.start()\n"
+            "t_err.start()\n"
+            "try:\n"
+            f"    rc = proc.wait(timeout={max(30, int(remote_timeout_sec))})\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    rc = -1\n"
+            "    try:\n"
+            "        os.killpg(proc.pid, signal.SIGTERM)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        proc.wait(timeout=5)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        os.killpg(proc.pid, signal.SIGKILL)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        proc.wait(timeout=5)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            f"    sys.stderr.write('Remote bootstrap subprocess timed out after {max(30, int(remote_timeout_sec))}s\\n')\n"
+            "    sys.stderr.flush()\n"
+            "t_out.join(timeout=5)\n"
+            "t_err.join(timeout=5)\n"
+            f"sys.stdout.write(f'\\n{exit_marker}:{{rc}}\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(1 if rc < 0 else rc)\n"
+        )
+
+    def _recover_kernel_after_bootstrap_timeout(self, sess_name: str) -> None:
+        if self._owns_session and not self.config.keep_alive:
+            self.close()
+            return
+        try:
+            cp_rk = self._run_colab(["restart-kernel", "-s", sess_name], timeout_sec=30.0)
+            if cp_rk.returncode != 0:
+                self._invalidate_dead_session()
+        except Exception:  # noqa: BLE001
+            self._invalidate_dead_session()
+
     def _run_session_bootstrap_once(self, sess_name: str) -> None:
         if self._session_setup_done:
             return
@@ -2093,12 +2201,10 @@ class ColabCliSandbox:
             pkg_list = [str(p) for p in self.config.packages if str(p).strip()]
             if pkg_list:
                 pkg_timeout = max(300.0, float(self.config.timeout_sec))
-                pkg_code = (
-                    "import subprocess, sys\n"
-                    f"pkgs = {pkg_list!r}\n"
-                    "cp = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *pkgs], text=True)\n"
-                    "print(f'\\n__RC_PKG_EXIT__:{cp.returncode}', flush=True)\n"
-                    "sys.exit(cp.returncode)\n"
+                pkg_code = self._build_inline_subproc_source(
+                    f"[sys.executable, '-m', 'pip', 'install', '-q', *{pkg_list!r}]",
+                    exit_marker="__RC_PKG_EXIT__",
+                    remote_timeout_sec=max(60, int(pkg_timeout) - 30),
                 )
                 try:
                     cp_pkg = self._exec_inline_python(
@@ -2107,13 +2213,16 @@ class ColabCliSandbox:
                         timeout_sec=pkg_timeout,
                     )
                 except subprocess.TimeoutExpired as exc:
+                    self._recover_kernel_after_bootstrap_timeout(sess_name)
+                    err_s = _decode_timeout_stream(exc.stderr).strip()
+                    suffix = f"\n{err_s[-300:]}" if err_s else ""
                     raise RuntimeError(
-                        f"Colab package install failed on {sess_name} (timed out after {pkg_timeout:.0f}s): {exc}"
+                        f"Colab package install failed on {sess_name} (timed out after {pkg_timeout:.0f}s): {exc}{suffix}"
                     ) from exc
-                pkg_exit_match = re.search(
+                pkg_exit_matches = re.findall(
                     r"(?m)^__RC_PKG_EXIT__:(-?\d+)\r?$", cp_pkg.stdout
                 )
-                pkg_rc = int(pkg_exit_match.group(1)) if pkg_exit_match else None
+                pkg_rc = int(pkg_exit_matches[-1]) if pkg_exit_matches else None
                 pkg_diag = f"{cp_pkg.stdout}\n{cp_pkg.stderr}"
                 pkg_diag_lower = pkg_diag.lower()
                 pkg_failed = cp_pkg.returncode != 0 or pkg_rc != 0
@@ -2135,23 +2244,28 @@ class ColabCliSandbox:
                     raise RuntimeError(msg)
         if self.config.setup_script.strip():
             setup_timeout = max(300.0, float(self.config.timeout_sec))
+            setup_code = self._build_inline_subproc_source(
+                f"['bash', '-lc', {self.config.setup_script!r}]",
+                exit_marker="__RC_SETUP_EXIT__",
+                remote_timeout_sec=max(60, int(setup_timeout) - 30),
+            )
             try:
                 cp_set = self._exec_inline_python(
                     sess_name,
-                    "import subprocess, sys\n"
-                    f"cp = subprocess.run(['bash', '-lc', {self.config.setup_script!r}], text=True)\n"
-                    "print(f'\\n__RC_SETUP_EXIT__:{cp.returncode}', flush=True)\n"
-                    "sys.exit(cp.returncode)\n",
+                    setup_code,
                     timeout_sec=setup_timeout,
                 )
             except subprocess.TimeoutExpired as exc:
+                self._recover_kernel_after_bootstrap_timeout(sess_name)
+                err_s = _decode_timeout_stream(exc.stderr).strip()
+                suffix = f"\n{err_s[-300:]}" if err_s else ""
                 raise RuntimeError(
-                    f"Colab setup_script failed on {sess_name} (timed out after {setup_timeout:.0f}s): {exc}"
+                    f"Colab setup_script failed on {sess_name} (timed out after {setup_timeout:.0f}s): {exc}{suffix}"
                 ) from exc
-            set_exit_match = re.search(
+            set_exit_matches = re.findall(
                 r"(?m)^__RC_SETUP_EXIT__:(-?\d+)\r?$", cp_set.stdout
             )
-            set_rc = int(set_exit_match.group(1)) if set_exit_match else None
+            set_rc = int(set_exit_matches[-1]) if set_exit_matches else None
             if cp_set.returncode != 0 or set_rc != 0:
                 set_diag = f"{cp_set.stdout}\n{cp_set.stderr}"
                 detail = _combine_colab_diag(

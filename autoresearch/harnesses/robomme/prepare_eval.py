@@ -101,7 +101,7 @@ def query_gpu_free_mb() -> tuple[int, int, str]:
     cmd = ["nvidia-smi"]
     if cvd_raw is not None:
         cvd_tokens = [tok.strip() for tok in cvd_raw.split(",") if tok.strip()]
-        if not cvd_tokens or cvd_tokens[0] in ("-1", "NoDevFiles", "none", "NONE"):
+        if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "nodevfiles", "none"):
             return 0, 0, "none"
         cmd.append(f"--id={cvd_tokens[0]}")
     cmd.extend(
@@ -432,15 +432,18 @@ def verify_candidate_invariants(
 
     max_pert_diff, max_trunc_diff = _check_causality(net, stage_label="init")
 
-    # Post-step + non-zero parameter perturbation causality check: catches zero-initialized
-    # non-causal gates/projections (`ZeroInitLeaky`) and BatchNorm/train-mode leakage after
-    # parameter updates without causing false positives on legitimately causal modules.
+    # Post-step + zero-weight nudge causality check: catches zero-initialized
+    # non-causal gates/projections/slices (`ZeroInitLeaky`) and BatchNorm/train-mode
+    # leakage after parameter updates without corrupting valid non-zero constrained
+    # parameters (e.g. small positive temperatures/scales).
     torch.manual_seed(7)
     net_probe = cls_fn()
     with torch.no_grad():
         for param in net_probe.parameters():
             if param.is_floating_point():
-                param.add_(torch.randn_like(param) * 0.02)
+                zero_mask = param.abs() < 1e-8
+                if bool(zero_mask.any().item()):
+                    param[zero_mask] = torch.randn_like(param)[zero_mask] * 0.02
     net_probe.train()
     probe_opt = torch.optim.AdamW(net_probe.parameters(), lr=1e-2)
     probe_target = torch.randn(bsz, seq_len, 20, 8, dtype=torch.float32)
@@ -816,12 +819,13 @@ for task in tasks:
     runner = EnvRunner(task, {str(output_dir / 'videos')!r}, max_steps=max_steps)
     task_outcomes = []
     for ep in range(min(eps, runner.num_episodes)):
-        resp = client.reset()
-        for _rst_try in range(20):
+        resp = None
+        for _rst_try in range(21):
+            resp = client.reset()
             if not (isinstance(resp, dict) and not resp.get("reset_finished", True)):
                 break
-            time.sleep(0.25)
-            resp = client.reset()
+            if _rst_try < 20:
+                time.sleep(0.25)
         else:
             raise RuntimeError(f"websocket reset did not finish: {{resp!r}}")
         runner.make_env(ep)
