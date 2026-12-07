@@ -261,14 +261,14 @@ _ANY_URI_SCHEME = r"[A-Za-z][A-Za-z0-9+.-]*"
 _PROXY_CRED_RE = re.compile(
     r"((?<=')" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
     r"(?:[^/\s,:@?#'\"<>{}\[\]]+:[^/\s@?#'\"<>{}\[\]]*|:[^/\s@?#'\"<>{}\[\]]+)"
-    r"(?:@[^/\s,@?#'\"<>{}\[\]]+)*@"
+    r"(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
     r"|((?<=')" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"[^/\s,:@?#'\"<>{}\[\]]+(?:@[^/\s,@?#'\"<>{}\[\]]+)*@"
+    r"[^/\s,:@?#'\"<>{}\[\]]+(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
     r"|((?<![A-Za-z0-9+.'-])" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
     r"(?:[^/\s,:@?#\"<>{}\[\]]+:[^/\s@?#\"<>{}\[\]]*|:[^/\s@?#\"<>{}\[\]]+)"
-    r"(?:@[^/\s,@?#\"<>{}\[\]]+)*@"
+    r"(?:@[^/\s,@?#\"<>{}\[\]]*)*@"
     r"|((?<![A-Za-z0-9+.'-])" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"[^/\s,:@?#\"<>{}\[\]]+(?:@[^/\s,@?#\"<>{}\[\]]+)*@",
+    r"[^/\s,:@?#\"<>{}\[\]]+(?:@[^/\s,@?#\"<>{}\[\]]*)*@",
     re.IGNORECASE,
 )
 _KNOWN_AUTH_SCHEMES = (
@@ -303,11 +303,14 @@ _AUTH_HEADER_RE = re.compile(
     + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
-    + r'|(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\'|[^&\s"\'<>)}\],;]+)'
+    + r'|(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\'|[^&\s"\'<>)}\],;]+(?:;[^&\s"\'<>)}\],;]+)*)'
     + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")+"
     + r'|[A-Za-z][A-Za-z0-9_.-]*[ \t]+(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\')'
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")*"
     + r'|"(?:[^"\\\r\n]|\\.)*"'
     + r"|'(?:[^'\\\r\n]|\\.)*'"
     + r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
@@ -2371,14 +2374,17 @@ class ColabCliSandbox:
                                 self._session_endpoints[sess_name] = ep
                             self._record_pending_stop(sess_name)
                     elif not pre_has_sess:
+                        reconcile_done = False
                         try:
-                            self._reconcile_timed_out_allocation(
-                                sess_name,
-                                pre_entries,
-                                requested_hw=hw_val or "CPU",
-                            )
+                            with _defer_sigterm_exit():
+                                self._reconcile_timed_out_allocation_unlocked(
+                                    sess_name,
+                                    pre_entries,
+                                    requested_hw=hw_val or "CPU",
+                                )
+                                reconcile_done = True
                         except BaseException:
-                            if not refuse_unverified_named:
+                            if not reconcile_done and not refuse_unverified_named:
                                 ep = _read_session_endpoint_from_state_file(
                                     self._state_file, sess_name
                                 )

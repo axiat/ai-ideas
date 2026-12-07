@@ -6328,3 +6328,78 @@ def test_r4_p1_colab_proxy_auth_redaction_sigterm_and_hf_uri_metrics(
     assert "secret_tok" not in res_hf.stdout
     assert res_hf.metrics.get("hf://gpt2@main/config.json/accuracy_mean") == pytest.approx(0.81)
     assert res_hf.metrics.get("hf://distilgpt2@main/config.json/accuracy_mean") == pytest.approx(0.73)
+
+    # ------------------------------------------------------------------
+    # Review hardening (R4-P1-6..R4-P1-8): double-SIGTERM pre-existing VM safety,
+    # semicolon/custom-scheme mixed auth redaction, and consecutive `@@` passwords
+    # ------------------------------------------------------------------
+    for raw_extra, expected_extra in (
+        (
+            'Authorization: Token raw_tok;extra=1, sig="top_secret_hmac"',
+            "Authorization: Token [REDACTED]",
+        ),
+        (
+            'Authorization: Custom "my secret", sig="top_secret"',
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "http://user:p@@ss@proxy:8080,bob@example.com",
+            "http://[REDACTED]@proxy:8080,bob@example.com",
+        ),
+    ):
+        red_ex = _redact_colab_secrets(raw_extra)
+        assert red_ex == expected_extra, f"Unexpected redaction: {raw_extra!r} -> {red_ex!r}"
+        assert _redact_colab_secrets(red_ex) == red_ex
+
+    # Double-SIGTERM during `_ensure_session` reconciliation of a pre-existing endpoint
+    # MUST NOT queue or stop the pre-existing user VM!
+    sb_w5 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            session_name="",
+            keep_alive=False,
+            auto_proxy=False,
+            reuse_session=False,
+        ),
+        tmp_path / "w_r4_sig5",
+    )
+    sb_w5._use_default_store = True
+    sb_w5._state_file = None
+    sb_w5._ephemeral_state_file = False
+    w5_stops: list[list[str]] = []
+    w5_calls = {"n": 0}
+
+    def _w5_run_colab(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        w5_calls["n"] += 1
+        if sub_args[0] == "sessions":
+            if w5_calls["n"] == 1:
+                return subprocess.CompletedProcess(
+                    sub_args, 0, "manual-vm  m-existing  A100\n", ""
+                )
+            os.kill(os.getpid(), signal.SIGTERM)
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                "manual-vm  m-existing  A100\nrc-sig5-coll  m-existing  A100\n",
+                "",
+            )
+        if sub_args[0] == "new":
+            raise SystemExit(143)
+        if sub_args[0] == "stop":
+            w5_stops.append(list(sub_args))
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    with monkeypatch.context() as mp_w5:
+        mp_w5.setattr(sb_w5, "_run_colab", _w5_run_colab)
+        mp_w5.setattr(sb_w5, "_fresh_session_name", lambda exclude=frozenset(): "rc-sig5-coll")
+
+        def _call_w5() -> None:
+            try:
+                sb_w5._ensure_session()
+            finally:
+                sb_w5.close()
+
+        _run_armed_sigterm(_call_w5)
+    assert sb_w5._pending_stop_sessions == []
+    assert w5_stops == [], f"Double-SIGTERM wrongly stopped pre-existing VM: {w5_stops}"
