@@ -6907,3 +6907,93 @@ def test_r5_p1_colab_proxy_injection_redaction_sigterm_windows_and_rebound_stop(
             sb_stale._session_endpoints.get("rc-reuse") is None
         ), f"Stale attempt-1 endpoint survived into attempt 2: {sb_stale._session_endpoints}"
         sb_stale.close()
+
+    # ------------------------------------------------------------------
+    # Review hardening (Round 6): malformed-bracket proxy URLs, invalid ports,
+    # empty-host ALL_PROXY, digit-comma / `@`+comma / IPv6 / CSV free-text proxies,
+    # unknown-scheme single-k=v / spaced-`=` / multi-token / slash / colon auth headers,
+    # double-encoded auth header JSON validity, and triple-encoded JSON secrets
+    # ------------------------------------------------------------------
+    assert (
+        _redact_proxy_url("https://user:p]a[ss@proxy.test:8443")
+        == "https://[REDACTED]@proxy.test:8443"
+    )
+    assert (
+        _redact_proxy_url("https://user:SECRET@[::1]:bad")
+        == "https://[REDACTED]@[::1]:bad"
+    )
+    with monkeypatch.context() as mp_p7:
+        _clear_proxy_env(mp_p7)
+        mp_p7.setenv("ALL_PROXY", "http://")
+        env_empty_http = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert "HTTPS_PROXY" not in env_empty_http
+        assert "https_proxy" not in env_empty_http
+        mp_p7.delenv("ALL_PROXY", raising=False)
+        mp_p7.setenv("COLAB_PROXY_URL", "https://user:p]a[ss@proxy.test:8443")
+        with pytest.raises(ValueError) as exc_brk:
+            build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert "p]a[ss" not in str(exc_brk.value) and "[REDACTED]" in str(exc_brk.value)
+        mp_p7.setenv("COLAB_PROXY_URL", "http://proxy.test:notaport")
+        with pytest.raises(ValueError):
+            build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+
+    extra_redaction_cases = [
+        ("http://user:123,abc@proxy.test:8080", "http://[REDACTED]@proxy.test:8080"),
+        ("http://user:123,abc@proxy.test", "http://[REDACTED]@proxy.test"),
+        ("http://user:p@ss,word@proxy.test:8080", "http://[REDACTED]@proxy.test:8080"),
+        ("http://u,1:123,SECRET@proxy.test:8080", "http://[REDACTED]@proxy.test:8080"),
+        (
+            "http://u1:SEC1@proxy1:8080,http://u2:SEC2@proxy2:8080",
+            "http://[REDACTED]@proxy1:8080,http://[REDACTED]@proxy2:8080",
+        ),
+        ("http://u:SEC_V6@[::1]:8080", "http://[REDACTED]@[::1]:8080"),
+        ("Authorization: XCustom token=DEMO_SECRET", "Authorization: [REDACTED]"),
+        ('Authorization: XCustom response="DEMO_SECRET"', "Authorization: [REDACTED]"),
+        ('Authorization: XCustom key = "DEMO_SECRET"', "Authorization: [REDACTED]"),
+        ("Authorization: PrivateToken abc=def==", "Authorization: [REDACTED]"),
+        ("Authorization: PrivateToken sig=DEMO_SECRET_XYZ", "Authorization: [REDACTED]"),
+        ("Authorization: PrivateToken DEMO_PART1 DEMO_PART2", "Authorization: [REDACTED]"),
+        ("Authorization: X-Custom/1.0 DEMO_SECRET", "Authorization: [REDACTED]"),
+        ("Authorization: PrivateToken user:DEMO_PASS", "Authorization: [REDACTED]"),
+        (
+            "Authorization: PrivateToken DEMO_SEC status=401 Proxy-Authorization: Basic dXNlcjpwYXNz==",
+            "Authorization: [REDACTED] status=401 Proxy-Authorization: Basic [REDACTED]",
+        ),
+        (
+            "Authorization: PrivateToken DEMO_SEC http://proxy:8080",
+            "Authorization: [REDACTED] http://proxy:8080",
+        ),
+        (
+            "Authorization: PrivateToken DEMO_SEC X-Request-Id: 123",
+            "Authorization: [REDACTED] X-Request-Id: 123",
+        ),
+        (
+            json.dumps(json.dumps({"header": "Authorization: Bearer DEMO_SECRET"})),
+            json.dumps(json.dumps({"header": "Authorization: Bearer [REDACTED]"})),
+        ),
+        (
+            json.dumps(json.dumps({"header": "Authorization: PrivateToken DEMO_SECRET"})),
+            json.dumps(json.dumps({"header": "Authorization: [REDACTED]"})),
+        ),
+        (
+            json.dumps(
+                json.dumps(
+                    {"header": "Authorization: Digest username=demo, response=DEMO_SECRET"}
+                )
+            ),
+            json.dumps(json.dumps({"header": "Authorization: Digest [REDACTED]"})),
+        ),
+        (
+            json.dumps(json.dumps(json.dumps({"refresh_token": "DEMO_TRIPLE"}))),
+            json.dumps(json.dumps(json.dumps({"refresh_token": "[REDACTED]"}))),
+        ),
+        (
+            json.dumps(json.dumps({"proxy": "http://u:DEMO_P@proxy.test:8080"})),
+            json.dumps(json.dumps({"proxy": "http://[REDACTED]@proxy.test:8080"})),
+        ),
+    ]
+    for raw_s, exp_s in extra_redaction_cases:
+        red1 = _redact_colab_secrets(raw_s)
+        red2 = _redact_colab_secrets(red1)
+        assert red1 == exp_s, f"Unexpected redaction: {raw_s!r} -> {red1!r} (expected {exp_s!r})"
+        assert red2 == red1, f"Not idempotent: {red1!r} -> {red2!r}"

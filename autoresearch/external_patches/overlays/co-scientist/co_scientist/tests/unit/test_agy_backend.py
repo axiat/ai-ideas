@@ -2138,3 +2138,161 @@ def test_r5_p1_agy_exit0_errors_chronological_framing_structured_classification_
             capture_dir=cap_txt,
         )
     assert not isinstance(err_6c.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # Review hardening (Round 6): bare AGY_ERROR:\n, multiline truncated JSON,
+    # truncated AGY_ERROR before real AGY_ERROR, chronological payload vs after_text,
+    # plain-string / nested payload["error"], stream event conflict & generic status,
+    # and structured logs with `"level"` + `"status"`.
+    # ------------------------------------------------------------------
+    # Bare `AGY_ERROR:\n` must NOT swallow JSON on the next line
+    out_bare_nl = provider.parse_outcome(
+        stdout='AGY_ERROR:\n{"status":"SUCCESS","response":"VALID_BARE_OK"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert out_bare_nl.text == "VALID_BARE_OK"
+    out_bare_log = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"VALID_OK"}\nAGY_ERROR:\n{"level":"info","msg":"done"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert out_bare_log.text == "VALID_OK"
+
+    # Multiline truncated JSON must neither leak prose `print_timeout` nor expose nested array objects
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{\n  "status": "SUCCESS",\n  "response": "documenting print_timeout\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{\n  "status": "SUCCESS",\n  "response": "see AGY_ERROR: print_timeout\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as err_trunc_arr:
+        provider.parse_outcome(
+            stdout='{\n  "items": [\n    {"status": "SUCCESS", "response": "FAKE_INNER"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_trunc_arr.value, CliRetryableError)
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{\n  "status": "SUCCESS",\n  "response": "partial\nAGY_ERROR: {"status":"UNAVAILABLE","code":503}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # Truncated/invalid `{...` AGY_ERROR must NOT swallow a subsequent real AGY_ERROR
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=(
+                '{"status":"SUCCESS","response":"VALID_OK"}\n'
+                'AGY_ERROR: {"partial": 1\n'
+                'AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n'
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as err_inv_brace:
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {not json} HTTP 503\nAGY_ERROR: {"status":"INVALID_ARGUMENT","code":400}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_inv_brace.value, CliRetryableError)
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {not json} rate limit\n{"status":"SUCCESS","response":"PARTIAL"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+
+    # Chronological payload -> after_text order, plain-string & nested payload["error"]
+    for bad_case in (
+        (
+            cap_txt,
+            '{"status":"ERROR","error":{"status":"UNAVAILABLE","code":503,"retryable":true}}\n'
+            'AGY_ERROR: {"status":"INVALID_ARGUMENT","code":400,"retryable":false}\n',
+            "",
+        ),
+        (
+            cap_txt,
+            '{"status":"ERROR","error":"HTTP 401 UNAUTHENTICATED"}\n',
+            "attempt 1 failed with HTTP 503\n",
+        ),
+        (
+            cap_txt,
+            '{"status":"ERROR","error":"INVALID_ARGUMENT: bad schema"}\n',
+            'AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n',
+        ),
+        (
+            cap_txt,
+            '{"status":"ERROR","error":{"detail":{"status":"INVALID_ARGUMENT","code":400}}}\n',
+            "attempt 1 failed with HTTP 503\n",
+        ),
+        (
+            cap_txt,
+            '{"status":"ERROR","error":{"status":"ERROR","message":"HTTP 401 UNAUTHENTICATED"}}\n',
+            "attempt 1 failed with HTTP 503\n",
+        ),
+        (
+            cap_stream,
+            '{"event":"error","code":503,"retryable":true,"error":{"status":"INVALID_ARGUMENT","code":400}}\n',
+            "",
+        ),
+        (
+            cap_stream,
+            '{"event":"error","code":429,"retryable":true}\n{"event":"error","message":"HTTP 401 UNAUTHENTICATED"}\n',
+            "",
+        ),
+        (
+            cap_stream,
+            '{"event":"error","code":429,"retryable":true}\n{"event":"error","status":"ERROR","message":"HTTP 401 UNAUTHENTICATED"}\n',
+            "",
+        ),
+        (
+            cap_txt,
+            '{"event":"error","message":"HTTP 503","retryable":false}\n',
+            "",
+        ),
+    ):
+        cap_c, out_c, err_c = bad_case
+        with pytest.raises(CliBackendError) as err_term_c:
+            provider.parse_outcome(
+                stdout=out_c, stderr=err_c, returncode=1, capture_dir=cap_c
+            )
+        assert not isinstance(err_term_c.value, CliRetryableError), f"Expected terminal for {out_c!r}"
+
+    # Structured log lines with `"level"` + `"status"` must NOT override or impersonate agy payloads
+    for trailing_log in (
+        '{"level":"info","status":"ok","msg":"shutdown"}\n',
+        '{"level":"info","status":"done","message":"finished"}\n',
+    ):
+        out_tr = provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"REAL"}\n' + trailing_log,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+        assert out_tr.text == "REAL"
+    with pytest.raises(CliBackendError) as err_lvl_only:
+        provider.parse_outcome(
+            stdout='{"level":"info","status":"SUCCESS","msg":"logger init"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_lvl_only.value, CliRetryableError)

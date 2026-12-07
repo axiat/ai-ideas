@@ -6221,6 +6221,29 @@ def get_harness(): return MiniLm()
                 )
                 self.assertNotIn("CANARY_CB", rep_bad_scheme["colab_cli_detail"])
                 self.assertIn("only 'http://'", rep_bad_scheme["colab_cli_detail"])
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"COLAB_PROXY_URL": "https://user:p]a[ss@proxy.example:8443"},
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        ColabCliSandbox, "check_colab_available", return_value=(False, "mocked")
+                    ),
+                    mock.patch(
+                        "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                        return_value="/usr/bin/colab",
+                    ),
+                ):
+                    rep_ws_env = cb_mod.colab_preflight_report(
+                        proxy_url="   ",
+                        auto_proxy=False,
+                    )
+                self.assertFalse(rep_ws_env["colab_cli_ready"])
+                self.assertEqual(
+                    rep_ws_env["proxy_url"], "https://[REDACTED]@proxy.example:8443"
+                )
+                self.assertNotIn("p]a[ss", rep_ws_env["colab_cli_detail"])
 
             # ----------------------------------------------------------
             # R3-P1-4a: prepare_eval.run_sim_proxy_eval finally: defers first SIGTERM

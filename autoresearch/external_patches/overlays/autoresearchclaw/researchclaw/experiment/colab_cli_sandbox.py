@@ -256,19 +256,36 @@ def _defer_sigterm_exit() -> Iterator[None]:
                 raise SystemExit(143)
 
 
-_PROXY_URI_SCHEME = r"(?:https?|socks[45][ah]?)"
+_PROXY_URI_SCHEMES: frozenset[str] = frozenset(
+    {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+)
 _ANY_URI_SCHEME = r"[A-Za-z][A-Za-z0-9+.-]*"
+_HOST_LIKE_RE = re.compile(
+    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$"
+)
+_HOSTPORT_RE = re.compile(
+    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+):[0-9]{1,5}$"
+)
+_DOTTED_HOSTPORT_RE = re.compile(
+    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost):[0-9]{1,5}$"
+)
+_EMAIL_LIKE_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_NEXT_URI_COMMA_LA = rf"(?!,{_ANY_URI_SCHEME}://)"
 _PROXY_CRED_RE = re.compile(
-    r"((?<=')" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"(?:[^/\s:@?#'\"<>{}\[\]]+:(?![0-9]+,)[^/\s@?#'\"<>{}\[\]]*|:(?![0-9]+,)[^/\s@?#'\"<>{}\[\]]+)"
-    r"(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
-    r"|((?<=')" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"[^/\s,:@?#'\"<>{}\[\]]+(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
-    r"|((?<![A-Za-z0-9+.'-])" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"(?:[^/\s:@?#\"<>{}\[\]]+:(?![0-9]+,)[^/\s@?#\"<>{}\[\]]*|:(?![0-9]+,)[^/\s@?#\"<>{}\[\]]+)"
-    r"(?:@[^/\s,@?#\"<>{}\[\]]*)*@"
-    r"|((?<![A-Za-z0-9+.'-])" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"[^/\s,:@?#\"<>{}\[\]]+(?:@[^/\s,@?#\"<>{}\[\]]*)*@",
+    r"(?:(?<=')("
+    + _ANY_URI_SCHEME
+    + r")(://)("
+    + r"[^/\s?#'\"\\<>{}\[\]]+@(?:(?:"
+    + _NEXT_URI_COMMA_LA
+    + r"(?:[^/\s?#'\"\\<>{}\[\]]|\[[0-9A-Fa-f:.]+\]))*)"
+    + r"))"
+    + r"|(?:(?<![A-Za-z0-9+.'-])("
+    + _ANY_URI_SCHEME
+    + r")(://)("
+    + r"[^/\s?#\"\\<>{}\[\]]+@(?:(?:"
+    + _NEXT_URI_COMMA_LA
+    + r"(?:[^/\s?#\"\\<>{}\[\]]|\[[0-9A-Fa-f:.]+\]))*)"
+    + r"))",
     re.IGNORECASE,
 )
 _KNOWN_AUTH_SCHEMES = (
@@ -279,19 +296,27 @@ _KNOWN_AUTH_SCHEMES = (
 _AUTH_SCHEME_OPT = (
     rf"(?:{_KNOWN_AUTH_SCHEMES}[ \t]+|(?!{_KNOWN_AUTH_SCHEMES}[ \t]+))"
 )
+_BENIGN_LOG_KEYS = (
+    r"(?:status|status_code|http_status|code|rc|method|host|path|url|err|error|"
+    r"msg|message|level|latency|latency_ms|elapsed|duration|duration_ms|timeout|"
+    r"attempt|retry|retries|request_id|req_id|trace_id|span_id|pid|ts|time|"
+    r"timestamp|ip|addr|port|bytes|size|len|endpoint|service|worker|env|stage|"
+    r"step|phase|node|pod|region|zone)"
+)
+_AUTH_UNQUOTED_TOK = r"[^&\s\"'\\<>)}\],;]+(?:;[^&\s\"'\\<>)}\],;]+)*"
 _AUTH_PARAM_VAL = (
     r"(?:"
     r'\\"(?:[^"\\\r\n]|\\.)*\\"'
     r'|"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
-    r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
+    rf"|{_AUTH_UNQUOTED_TOK}"
     r")"
 )
 _AUTH_PARAM = rf"[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*{_AUTH_PARAM_VAL}"
 _AUTH_SINGLE_TOKEN = (
     r'(?:"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
-    r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*)"
+    rf"|{_AUTH_UNQUOTED_TOK})"
 )
 _AUTH_VAL_KNOWN = (
     r"(?:"
@@ -308,25 +333,26 @@ _AUTH_VAL_KNOWN = (
     + _AUTH_SINGLE_TOKEN
     + r")"
 )
+_AUTH_UNKNOWN_CONT = (
+    r"(?:"
+    r'"(?:[^"\\\r\n]|\\.)*"'
+    r"|'(?:[^'\\\r\n]|\\.)*'"
+    r"|(?!\[REDACTED\])"
+    r"(?![A-Za-z][A-Za-z0-9_-]*[ \t]*:(?:[ \t]|$))"
+    rf"(?!{_ANY_URI_SCHEME}://)"
+    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]*(?=[\s\"'\\<>)}}\],;]|$))"
+    rf"(?:{_AUTH_PARAM}|{_AUTH_UNQUOTED_TOK})"
+    r")"
+)
 _AUTH_VAL_UNKNOWN = (
     r"(?:"
     + _AUTH_PARAM
     + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
-    + r"|[A-Za-z][A-Za-z0-9_.-]*[ \t]+"
-    + _AUTH_PARAM
-    + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
-    + r")+"
-    + r'|[A-Za-z][A-Za-z0-9_.-]*[ \t]+(?:'
-    + r'"(?:[^"\\\r\n]|\\.)*"'
-    + r"|'(?:[^'\\\r\n]|\\.)*'"
-    + r"|(?!\[REDACTED\])(?!(?:Proxy-)?Authorization[ \t]*[:=])"
-    + r"(?![A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[^=\s])"
-    + r"[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
-    + r")"
-    + r"(?:[ \t]*,[ \t]*"
+    + r"|[A-Za-z0-9_][A-Za-z0-9_./-]*(?:[ \t]+"
+    + _AUTH_UNKNOWN_CONT
+    + r")+(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
     + r"|"
@@ -355,9 +381,9 @@ _AUTH_HEADER_RE = re.compile(
 )
 _COLAB_SECRET_RE = re.compile(
     r"("
-    r'(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
-    r'|(?<![A-Za-z0-9_-])x-goog-colab-token(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
-    r'|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
+    r'(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
+    r'|(?<![A-Za-z0-9_-])x-goog-colab-token(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
+    r'|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)(?:\\+"|["\'])?\s*[:=]\s*(?:\\+"|["\'])?'
     r"|(?<![A-Za-z0-9_-])Bearer\s+"
     r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
     r")(?!\[REDACTED\])([^&\s\"'\\<>)}\],;]+)",
@@ -429,14 +455,58 @@ def _is_likely_basic_credential_token(tok: str) -> bool:
 
 
 def _replace_proxy_cred(match: re.Match[str]) -> str:
-    prefix = (
-        match.group(1)
-        or match.group(2)
-        or match.group(3)
-        or match.group(4)
-        or ""
-    )
-    return f"{prefix}[REDACTED]@"
+    scheme = match.group(1) or match.group(4) or ""
+    sep = match.group(2) or match.group(5) or "://"
+    authority = match.group(3) or match.group(6) or ""
+    if not authority or "@" not in authority:
+        return match.group(0)
+    # Trim trailing CSV entries (e.g. `,alice@example.test` or `,bob@example.com`)
+    # when the segment after an `@` before `,` is already a valid host[:port].
+    tail = ""
+    for at_idx, ch in enumerate(authority):
+        if ch != "@":
+            continue
+        rest_after_at = authority[at_idx + 1 :]
+        comma_pos = rest_after_at.find(",")
+        if comma_pos <= 0:
+            continue
+        cand_host = rest_after_at[:comma_pos]
+        after_comma = rest_after_at[comma_pos + 1 :]
+        if (
+            _HOST_LIKE_RE.match(cand_host) or _HOSTPORT_RE.match(cand_host)
+        ) and (
+            "@" not in after_comma
+            or _EMAIL_LIKE_RE.match(after_comma.split(",", 1)[0])
+        ):
+            cut = at_idx + 1 + comma_pos
+            tail = authority[cut:]
+            authority = authority[:cut]
+            break
+    userinfo, _at, hostport = authority.rpartition("@")
+    if not userinfo or userinfo == "[REDACTED]":
+        return match.group(0)
+    if ":" in userinfo:
+        # Preserve benign CSV `http://example.test:8080,alice@example.test`
+        # (valid `host:port` followed by `,email@domain` with no `:port` or `/`).
+        if "," in userinfo and ":" not in hostport:
+            left_hp, _comma, right_local = userinfo.partition(",")
+            if (
+                _DOTTED_HOSTPORT_RE.match(left_hp)
+                and "," not in right_local
+                and ":" not in right_local
+                and _EMAIL_LIKE_RE.match(f"{right_local}@{hostport}")
+                and not (
+                    match.end() < len(match.string)
+                    and match.string[match.end()] == "/"
+                )
+            ):
+                return match.group(0)
+        return f"{scheme}{sep}[REDACTED]@{hostport}{tail}"
+    # Colonless `token@host`: restrict to HTTP(S)/SOCKS schemes and disallow commas
+    # so `hf://gpt2@main`, `ssh://ubuntu@host`, and `https://one.invalid,owner@example.invalid` stay intact.
+    if scheme.lower() in _PROXY_URI_SCHEMES and "," not in userinfo:
+        return f"{scheme}{sep}[REDACTED]@{hostport}{tail}"
+    return match.group(0)
 
 
 def _replace_auth_header(match: re.Match[str]) -> str:
@@ -465,6 +535,24 @@ def _redact_proxy_url(url: str | None) -> str:
     try:
         parts = urllib.parse.urlsplit(raw)
     except ValueError:
+        # Fallback for malformed brackets/ports (e.g. `https://user:p]a[ss@proxy:8443`):
+        # scrub authority userinfo manually before general secret redaction.
+        scheme_sep = raw.find("://")
+        if scheme_sep > 0:
+            after_scheme = raw[scheme_sep + 3 :]
+            auth_end = len(after_scheme)
+            for delim in ("/", "?", "#"):
+                idx = after_scheme.find(delim)
+                if idx != -1 and idx < auth_end:
+                    auth_end = idx
+            authority = after_scheme[:auth_end]
+            if "@" in authority:
+                _userinfo, _sep, hostport = authority.rpartition("@")
+                rebuilt = (
+                    f"{raw[: scheme_sep + 3]}[REDACTED]@{hostport}"
+                    f"{after_scheme[auth_end:]}"
+                )
+                return _redact_colab_secrets(rebuilt)
         return _redact_colab_secrets(raw)
     if parts.scheme and parts.netloc and "@" in parts.netloc:
         _userinfo, _sep, hostport = parts.netloc.rpartition("@")
@@ -722,6 +810,18 @@ def _detect_local_proxy_if_needed() -> str:
     return ""
 
 
+def _is_valid_http_proxy_url(raw: str) -> bool:
+    """Return True iff *raw* is a structurally valid `http://` proxy URL with host and valid port."""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return False
+        _ = parsed.port
+        return True
+    except ValueError:
+        return False
+
+
 def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     """Construct child environment for `colab` CLI calls with proxy support."""
     env = os.environ.copy()
@@ -732,16 +832,11 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
                 env[key] = cleaned
             else:
                 env.pop(key, None)
-    explicit_proxy = (config.proxy_url or env.get("COLAB_PROXY_URL", "")).strip()
+    explicit_proxy = (config.proxy_url or "").strip() or (
+        env.get("COLAB_PROXY_URL") or ""
+    ).strip()
     if explicit_proxy:
-        try:
-            parsed_proxy = urllib.parse.urlsplit(explicit_proxy)
-            proxy_scheme = parsed_proxy.scheme.lower()
-            proxy_host = parsed_proxy.hostname
-        except ValueError:
-            proxy_scheme = ""
-            proxy_host = None
-        if proxy_scheme != "http" or not proxy_host:
+        if not _is_valid_http_proxy_url(explicit_proxy):
             safe_url = _redact_proxy_url(explicit_proxy)
             raise ValueError(
                 f"Unsupported Colab CLI proxy_url {safe_url!r}: only 'http://' proxy URLs "
@@ -757,7 +852,7 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     )
     if not has_https_proxy:
         all_proxy_val = (env.get("all_proxy") or env.get("ALL_PROXY") or "").strip()
-        if all_proxy_val and all_proxy_val.lower().startswith("http://"):
+        if all_proxy_val and _is_valid_http_proxy_url(all_proxy_val):
             env["https_proxy"] = all_proxy_val
             env["HTTPS_PROXY"] = all_proxy_val
     has_env_proxy = bool(_select_proxy_from_env(env))
@@ -1492,6 +1587,7 @@ class ColabCliSandbox:
         session_name: str,
         *,
         fallback_endpoint: str | None = None,
+        _allow_endpoint_fallback: bool = True,
     ) -> bool:
         """Stop an explicitly named Colab session in the active session store.
 
@@ -1521,7 +1617,7 @@ class ColabCliSandbox:
             owned_ep=owned_ep,
             state_file_path=state_fp,
             is_ephemeral_store=False,
-            allow_endpoint_fallback=True,
+            allow_endpoint_fallback=_allow_endpoint_fallback,
         )
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "stop", "-s", target]
         manual_cmd = shlex.join(cmd)
@@ -1570,7 +1666,9 @@ class ColabCliSandbox:
                 target,
                 fb_ep,
             )
-            return cls.stop_named_session(config, fb_ep, fallback_endpoint=None)
+            return cls.stop_named_session(
+                config, fb_ep, fallback_endpoint=None, _allow_endpoint_fallback=False
+            )
         if _is_session_already_gone(target, diag_lower):
             logger.info("Colab session %s already absent during stop (%s)", target, diag[-160:])
             return True
@@ -2504,69 +2602,72 @@ class ColabCliSandbox:
 
                 registered_active = False
                 reconciled_attempt = False
+                timed_out_attempt = False
                 lower_attempt = ""
+                cp_new: subprocess.CompletedProcess[str] | None = None
                 try:
-                    cp_new = self._run_colab(new_args, timeout_sec=180)
-                    if cp_new.returncode == 0:
+                    try:
+                        cp_new = self._run_colab(new_args, timeout_sec=180)
+                    except subprocess.TimeoutExpired:
                         with _defer_sigterm_exit():
-                            self._active_session = sess_name
-                            self._owns_session = True
-                            registered_active = True
-                            if sess_name not in self._provisioned_sessions:
-                                self._provisioned_sessions.append(sess_name)
-                            self._allocated_hardware = hw_val or "CPU"
-                            self._capture_session_endpoint(
-                                sess_name, query_cli_fallback=True
-                            )
-                            logger.info(
-                                "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
+                            reusable = self._reconcile_timed_out_allocation(
                                 sess_name,
-                                self._allocated_hardware,
-                                use_high_mem,
+                                pre_entries,
+                                requested_hw=hw_val or "CPU",
                             )
-                    else:
-                        with _defer_sigterm_exit():
-                            last_detail = _combine_colab_diag(
-                                cp_new.stdout, cp_new.stderr, max_chars=800
-                            )
-                            lower_attempt = last_detail.lower()
-                            pre_has_sess = bool(
-                                pre_entries is not None
-                                and any(
-                                    sess_name in (name, ep)
-                                    for name, ep, _hw in pre_entries
-                                )
-                            )
-                            should_reconcile = _is_new_reconcile_error(
-                                lower_attempt
-                            ) or (
-                                not pre_has_sess
-                                and _state_file_has_session(self._state_file, sess_name)
-                            )
-                            if should_reconcile:
-                                reusable = self._reconcile_timed_out_allocation(
-                                    sess_name,
-                                    pre_entries,
-                                    requested_hw=hw_val or "CPU",
-                                )
-                                if not reusable:
-                                    sess_name = self._fresh_session_name()
+                            if not reusable:
+                                sess_name = self._fresh_session_name()
                             reconciled_attempt = True
-                except subprocess.TimeoutExpired:
-                    with _defer_sigterm_exit():
-                        reusable = self._reconcile_timed_out_allocation(
-                            sess_name,
-                            pre_entries,
-                            requested_hw=hw_val or "CPU",
-                        )
-                        if not reusable:
-                            sess_name = self._fresh_session_name()
-                    last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
-                    shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
-                    errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
-                    if shape_idx == 0 and len(shape_attempts) > 1:
-                        continue
-                    break
+                            timed_out_attempt = True
+                    if not timed_out_attempt:
+                        assert cp_new is not None
+                        if cp_new.returncode == 0:
+                            with _defer_sigterm_exit():
+                                self._active_session = sess_name
+                                self._owns_session = True
+                                registered_active = True
+                                if sess_name not in self._provisioned_sessions:
+                                    self._provisioned_sessions.append(sess_name)
+                                self._allocated_hardware = hw_val or "CPU"
+                                self._capture_session_endpoint(
+                                    sess_name, query_cli_fallback=True
+                                )
+                                logger.info(
+                                    "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
+                                    sess_name,
+                                    self._allocated_hardware,
+                                    use_high_mem,
+                                )
+                        else:
+                            with _defer_sigterm_exit():
+                                last_detail = _combine_colab_diag(
+                                    cp_new.stdout, cp_new.stderr, max_chars=800
+                                )
+                                lower_attempt = last_detail.lower()
+                                pre_has_sess = bool(
+                                    pre_entries is not None
+                                    and any(
+                                        sess_name in (name, ep)
+                                        for name, ep, _hw in pre_entries
+                                    )
+                                )
+                                should_reconcile = _is_new_reconcile_error(
+                                    lower_attempt
+                                ) or (
+                                    not pre_has_sess
+                                    and _state_file_has_session(
+                                        self._state_file, sess_name
+                                    )
+                                )
+                                if should_reconcile:
+                                    reusable = self._reconcile_timed_out_allocation(
+                                        sess_name,
+                                        pre_entries,
+                                        requested_hw=hw_val or "CPU",
+                                    )
+                                    if not reusable:
+                                        sess_name = self._fresh_session_name()
+                                reconciled_attempt = True
                 except BaseException:
                     with _defer_sigterm_exit():
                         if not registered_active and not reconciled_attempt:
@@ -2619,6 +2720,15 @@ class ColabCliSandbox:
                                             self._record_pending_stop(sess_name)
                     raise
 
+                if timed_out_attempt:
+                    last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
+                    shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
+                    errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
+                    if shape_idx == 0 and len(shape_attempts) > 1:
+                        continue
+                    break
+
+                assert cp_new is not None
                 if cp_new.returncode == 0:
                     if (
                         self.config.keep_alive

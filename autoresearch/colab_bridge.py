@@ -351,7 +351,7 @@ def colab_preflight_report(
         cli_env = build_colab_cli_env(cfg)
     except ValueError as exc:
         active_proxy = _redact_proxy_url(
-            cfg.proxy_url or os.environ.get("COLAB_PROXY_URL", "")
+            (cfg.proxy_url or "").strip() or os.environ.get("COLAB_PROXY_URL", "")
         )
         cli_ok, cli_detail = False, str(exc)
     else:
