@@ -303,6 +303,17 @@ def apply_external_patches(
                 raise RuntimeError(
                     f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
                 )
+            patched_files_pre: dict[str, str] = rspec.get("patched_files", {})
+            already_patched_pre = all(
+                (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
+                for rel, sha in patched_files_pre.items()
+            )
+            if not already_patched_pre and patch_file.stat().st_size > 0:
+                check_cp = _run_git(repo_dir, ["apply", "--check", str(patch_file)], check=False)
+                if check_cp.returncode != 0:
+                    raise RuntimeError(
+                        f"{name}: git apply --check failed: {check_cp.stderr.strip()}"
+                    )
 
     for name, rspec in manifest.get("repos", {}).items():
         repo_dir = target_root / rspec["rel_path"]

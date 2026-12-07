@@ -1426,6 +1426,14 @@ _AGY_ISOLATED_AUTH_FILES = (
     "google_accounts.json",
     "installation_id",
 )
+_AGY_SCRUBBED_API_KEYS = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CODEX_API_KEY",
+    "OPENALEX_API_KEY",
+)
 
 
 def _create_isolated_agy_home(mirror, host_home):
@@ -1476,7 +1484,15 @@ def _provider_environment(mirror, environment_delta, *, provider=None):
             raise PortableAgentError("unsafe_environment")
         environment[name] = value
     if provider == "agy":
-        iso_home = _create_isolated_agy_home(mirror, environment.get("HOME"))
+        for key in _AGY_SCRUBBED_API_KEYS:
+            environment.pop(key, None)
+        host_home = environment.get("HOME")
+        if not host_home:
+            try:
+                host_home = str(pathlib.Path.home())
+            except RuntimeError:
+                host_home = None
+        iso_home = _create_isolated_agy_home(mirror, host_home)
         environment["HOME"] = str(iso_home)
     temporary = pathlib.Path(mirror) / ".tmp"
     try:

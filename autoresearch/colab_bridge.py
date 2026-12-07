@@ -35,6 +35,25 @@ def _is_email_hint(raw: str) -> bool:
     return bool(local_part and domain and "@" not in domain)
 
 
+def _drive_hint_matches(mount_path: pathlib.Path, hint: str) -> bool:
+    """Match normalized lowercase *hint* against a Drive mount's account key.
+
+    Full email hints (`local@domain`) require exact equality so `ann@example.org`
+    cannot match `joann@example.org`; `local@` matches prefix, `@domain` matches
+    suffix, and non-email partial hints use substring matching.
+    """
+    key = _drive_account_match_key(mount_path)
+    if _is_email_hint(hint):
+        return key == hint
+    if "@" in hint:
+        if hint.count("@") == 1 and hint.endswith("@") and len(hint) > 1:
+            return key.startswith(hint)
+        if hint.count("@") == 1 and hint.startswith("@") and len(hint) > 1:
+            return key.endswith(hint)
+        return key == hint
+    return hint in key
+
+
 def _drive_account_match_key(mount_path: pathlib.Path) -> str:
     """Extract account directory label (e.g. `GoogleDrive-user@gmail.com`) without ancestor paths."""
     for part in (mount_path.name, mount_path.parent.name):
@@ -144,7 +163,8 @@ def discover_local_google_drives(
             hint = who_email
 
     if hint and found:
-        prioritized = [p for p in found if hint in _drive_account_match_key(p)]
+        prioritized = [p for p in found if _drive_hint_matches(p, hint)]
+        others = [p for p in found if not _drive_hint_matches(p, hint)]
         if strict_hint:
             if prioritized:
                 return prioritized
@@ -152,7 +172,6 @@ def discover_local_google_drives(
                 p.parent.name.lower().startswith("googledrive-") for p in found
             )
             return [] if has_named_accounts else found
-        others = [p for p in found if hint not in _drive_account_match_key(p)]
         return prioritized + others
     return found
 

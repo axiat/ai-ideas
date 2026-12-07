@@ -87,10 +87,10 @@ def _query_match_score(query: str, text: str) -> int:
 
 def resolve_default_cosci_db() -> pathlib.Path:
     if DEFAULT_COSCI_DB.is_file():
-        return DEFAULT_COSCI_DB
+        return DEFAULT_COSCI_DB.resolve()
     if LEGACY_COSCI_DB.is_file():
-        return LEGACY_COSCI_DB
-    return DEFAULT_COSCI_DB
+        return LEGACY_COSCI_DB.resolve()
+    return DEFAULT_COSCI_DB.resolve()
 
 
 def cosci_db_from_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
@@ -110,13 +110,13 @@ def resolve_cosci_db_for_harness(harness: HarnessPlugin | str = "robomme") -> pa
     plugin = load_harness(harness)
     cfg_path = plugin.coscientist_config_path()
     if cfg_path.is_file():
-        configured = cosci_db_from_config(cfg_path)
+        configured = cosci_db_from_config(cfg_path).expanduser().resolve()
         if configured.is_file():
             return configured
         if configured == DEFAULT_COSCI_DB.resolve() and LEGACY_COSCI_DB.is_file():
-            return LEGACY_COSCI_DB
+            return LEGACY_COSCI_DB.resolve()
         return configured
-    return resolve_default_cosci_db()
+    return resolve_default_cosci_db().expanduser().resolve()
 
 
 def _load_cosci_artifact_record(data_dir: pathlib.Path, artifact_path: str) -> dict[str, Any]:
@@ -193,9 +193,9 @@ def export_from_coscientist(
 ) -> list[dict[str, Any]]:
     plugin = load_harness(harness)
     eff_cosci_db = (
-        pathlib.Path(cosci_db)
+        pathlib.Path(cosci_db).expanduser().resolve()
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin)
+        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
     )
     if not eff_cosci_db.is_file():
         return []

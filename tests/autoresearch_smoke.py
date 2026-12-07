@@ -2562,7 +2562,7 @@ def get_harness(): return MiniLm()
                     run_ideate(
                         "Test Ctrl-C cleanup",
                         harness=synth_plugin,
-                        cosci_db=cosci_db,
+                        cosci_db=root / "co_scientist.db",
                         compact_db=synth_mem,
                     )
             self.assertTrue(any(pgid == 424242 for pgid, _ in killed_pgs), killed_pgs)
@@ -4739,6 +4739,536 @@ def get_harness(): return MiniLm()
                 self.assertTrue(app_res["ok"])
                 self.assertFalse((target_repo / "co_scientist" / "stray.py").exists())
                 self.assertEqual((target_repo / "co_scientist" / "b.py").read_text(encoding="utf-8"), "y = 1\n")
+
+    def test_p1_1_3_7_8_12_13_14_regressions(self) -> None:
+        """Targeted regressions for P1-1, P1-3 (run_cycle), P1-7, P1-8, P1-12, P1-13, and P1-14."""
+        import shutil
+        import signal
+        import threading
+        import tomllib
+        from unittest import mock
+
+        import autoresearch.bootstrap_external as be_mod
+        import autoresearch.colab_bridge as cb_mod
+        import autoresearch.export_experiment_brief as eeb_mod
+        import autoresearch.loop_controller as lc_mod
+        import autoresearch.memory_index as mi_mod
+        from autoresearch.harnesses import load_harness
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # ----------------------------------------------------------
+            # P1-1: cosci_db tilde expansion, filename validation, and
+            #       LEGACY_COSCI_DB config override when cosci_db=None
+            # ----------------------------------------------------------
+            fake_home = root / "tilde_home"
+            tilde_dir = fake_home / "cosci_data"
+            tilde_dir.mkdir(parents=True)
+            tilde_db = tilde_dir / "co_scientist.db"
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cc = sqlite3.connect(str(tilde_db))
+            cc.executescript(schema_sql)
+            cc.execute(
+                "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                "VALUES ('s_tilde', '2026-12-07T00:00:00Z', '2026-12-07T00:00:01Z', 'done', 'RoboMME VLA memory', '{}', '{}', 1000, 1.0)"
+            )
+            cc.execute(
+                "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                "VALUES ('h_tilde', 's_tilde', '2026-12-07T00:00:02Z', 'generation', 'literature', '[]', 'Tilde VLA', 'RoboMME summary', 'Body', '', 1300.0, 2, 'in_tournament')"
+            )
+            cc.commit()
+            cc.close()
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                self.assertEqual(
+                    lc_mod._list_cosci_sessions(pathlib.Path("~/cosci_data/co_scientist.db")),
+                    ["s_tilde"],
+                )
+                tilde_briefs = eeb_mod.export_from_coscientist(
+                    cosci_db=pathlib.Path("~/cosci_data/co_scientist.db"),
+                    harness="robomme",
+                    only_untested=False,
+                )
+                self.assertEqual([b["item_id"] for b in tilde_briefs], ["cosci:h_tilde"])
+
+            # Non-co_scientist.db filename rejected in run_ideate
+            with self.assertRaisesRegex(ValueError, "co_scientist.db"):
+                lc_mod.run_ideate(
+                    "goal",
+                    harness="robomme",
+                    cosci_db=root / "wrong_name.sqlite3",
+                )
+
+            # When cosci_db=None and LEGACY_COSCI_DB exists (while DEFAULT_COSCI_DB does not),
+            # run_ideate MUST override [storage].data_dir to LEGACY_COSCI_DB.parent!
+            legacy_dir = root / "legacy_cosci"
+            legacy_dir.mkdir()
+            legacy_db = legacy_dir / "co_scientist.db"
+            shutil.copy2(tilde_db, legacy_db)
+            missing_default_db = root / "missing_default" / "co_scientist.db"
+            base_cfg_toml = root / "base_cosci.toml"
+            base_cfg_toml.write_text(
+                f'[storage]\ndata_dir = "{missing_default_db.parent.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            seen_override_data_dirs: list[str] = []
+
+            class _FakeIdeatePopen:
+                pid = -1
+
+                def __init__(self, cmd: list[str], **_kw: Any) -> None:
+                    cfg_p = pathlib.Path(cmd[cmd.index("--config") + 1])
+                    parsed = tomllib.loads(cfg_p.read_text(encoding="utf-8"))
+                    seen_override_data_dirs.append(parsed["storage"]["data_dir"])
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+                def poll(self) -> int | None:
+                    return 0
+
+            robo_plugin = load_harness("robomme")
+            with (
+                mock.patch.object(eeb_mod, "DEFAULT_COSCI_DB", missing_default_db),
+                mock.patch.object(eeb_mod, "LEGACY_COSCI_DB", legacy_db),
+                mock.patch.object(robo_plugin, "coscientist_config_path", return_value=base_cfg_toml),
+                mock.patch.object(lc_mod.subprocess, "Popen", side_effect=_FakeIdeatePopen),
+            ):
+                out_leg = lc_mod.run_ideate(
+                    "RoboMME VLA memory",
+                    harness=robo_plugin,
+                    cosci_db=None,
+                    compact_db=root / "empty_compact.sqlite3",
+                )
+            self.assertEqual(seen_override_data_dirs, [str(legacy_dir.resolve())])
+            self.assertEqual([b["item_id"] for b in out_leg], ["cosci:h_tilde"])
+
+            # ----------------------------------------------------------
+            # P1-3 (run_cycle): Pruned round-shared keep_alive=True VM is
+            #       stopped via tracked backend endpoint on round cleanup
+            # ----------------------------------------------------------
+            pdir = root / "p1_3_dom"
+            pdir.mkdir()
+            (pdir / "cand.py").write_text("VAL = 1.0\n", encoding="utf-8")
+            (pdir / "cosci.toml").write_text(
+                f'[storage]\ndata_dir = "{root.as_posix()}"\n', encoding="utf-8"
+            )
+            (pdir / "rc.yaml").write_text(
+                "project:\n  name: p13\n  mode: full-auto\n"
+                "research:\n  topic: p13\n"
+                "runtime:\n  timezone: UTC\n"
+                "notifications:\n  channel: console\n"
+                "knowledge_base:\n  backend: markdown\n  root: tmp/rc_kb\n"
+                "llm:\n  provider: acp\n  primary_model: gemini-4-neon-high\n"
+                "  acp:\n    agent: agy\n    transport: stdio\n"
+                "experiment:\n  mode: colab_cli\n  colab_cli:\n    colab_binary: colab\n    auto_proxy: false\n",
+                encoding="utf-8",
+            )
+            (pdir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.base import HarnessPlugin, IterationVerdict, OutcomeVerdict\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "class P13Dom(HarnessPlugin):\n"
+                "    name = 'p13_dom'\n"
+                "    default_theme = 'P13'\n"
+                "    default_goal = 'P13 goal'\n"
+                "    default_query = 'p13'\n"
+                "    awr_theme_keywords = ('P13',)\n"
+                "    editable_filename = 'cand.py'\n"
+                "    primary_metric = 'score'\n"
+                "    metric_direction = 'maximize'\n"
+                "    def baseline_candidate_path(self): return HERE / 'cand.py'\n"
+                "    def coscientist_config_path(self): return HERE / 'cosci.toml'\n"
+                "    def researchclaw_config_path(self, backend='local'): return HERE / 'rc.yaml'\n"
+                "    def target_harness_label(self, backend='local'): return 'p13_dom'\n"
+                "    def target_repo_label(self, backend='local'): return 'p13_dom'\n"
+                "    def build_synthesis_prompt(self, b, c, f): return 'synth'\n"
+                "    def validate_candidate_code(self, c): return True, 'ok'\n"
+                "    def stage_iteration_project(self, d, **kw):\n"
+                "        d.mkdir(parents=True, exist_ok=True)\n"
+                "        (d / 'main.py').write_text('print(\"score: 0.9\")\\n', encoding='utf-8')\n"
+                "        return {'entry_point': 'main.py'}\n"
+                "    def is_better_score(self, a, b): return a > b\n"
+                "    def score_iteration(self, i, m): return IterationVerdict(ok=True, primary_score=m['score'])\n"
+                "    def decide_outcome(self, m): return OutcomeVerdict(decision='PROCEED', diagnosis='ok', primary_score=m['score'])\n"
+                "def get_harness(): return P13Dom()\n",
+                encoding="utf-8",
+            )
+            p13_plugin = load_harness(pdir)
+            p13_srv = root / "p13_srv.json"
+            p13_srv.write_text(
+                json.dumps({"live": [], "stop_calls": [], "exec_n": 0}),
+                encoding="utf-8",
+            )
+            fake_bin = root / "p13_bin"
+            fake_bin.mkdir()
+            # Fake agy ACP
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for ln in sys.stdin:\n"
+                "    m = json.loads(ln); rid = m.get('id'); meth = m.get('method')\n"
+                "    if meth == 'initialize': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n"
+                "    elif meth == 'session/new': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s1','models':{'currentModelId':'gemini-4-neon-high'}}}), flush=True)\n"
+                "    elif meth == 'session/set_model': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}), flush=True)\n"
+                "    elif meth == 'session/prompt':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'```python\\nVAL = 2.0\\n```'}}}}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n"
+                "    elif meth == 'session/close': sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            # Fake colab matching google-colab-cli 0.8.1: exec 1 succeeds, exec 2 hits 401/404 and prunes sessions.json
+            fake_colab = fake_bin / "colab"
+            fake_colab.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"SRV = pathlib.Path({str(p13_srv)!r})\n"
+                "srv = json.loads(SRV.read_text(encoding='utf-8'))\n"
+                "args = sys.argv[1:]\n"
+                "cfg = ''\n"
+                "i = 0\n"
+                "while i < len(args):\n"
+                "    if args[i] in ('--config', '-c'): cfg = args[i+1]; i += 2\n"
+                "    elif args[i] in ('--auth', '--client-oauth-config'): i += 2\n"
+                "    elif args[i] in ('--public-api', '--no-public-api'): i += 1\n"
+                "    else: break\n"
+                "sub = args[i] if i < len(args) else ''\n"
+                "rest = args[i+1:]\n"
+                "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+                "store = json.loads(pathlib.Path(cfg).read_text()) if (cfg and pathlib.Path(cfg).is_file()) else {}\n"
+                "if sub == 'sessions':\n"
+                "    by_ep = {v['endpoint']: k for k, v in store.items() if isinstance(v, dict) and 'endpoint' in v}\n"
+                "    for ep in srv['live']:\n"
+                "        print(f\"[{by_ep.get(ep, '?')}] {ep} | Hardware: A100 | Shape: STANDARD | Variant: GPU\")\n"
+                "    sys.exit(0)\n"
+                "if sub == 'new':\n"
+                "    ep = f'm-s-round-{len(srv[\"live\"]) + 1}'\n"
+                "    srv['live'].append(ep); SRV.write_text(json.dumps(srv))\n"
+                "    store[sess] = {'name': sess, 'endpoint': ep, 'token': 't', 'url': 'https://rt.example'}\n"
+                "    if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+                "    print('[colab] Session READY.'); sys.exit(0)\n"
+                "if sub == 'upload': sys.exit(0)\n"
+                "if sub == 'exec':\n"
+                "    srv['exec_n'] += 1; SRV.write_text(json.dumps(srv))\n"
+                "    if srv['exec_n'] == 2:\n"
+                "        store.pop(sess, None)\n"
+                "        if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+                "        print(f\"[colab] Session '{sess}' appears to be lost (404/401). Cleaning up.\")\n"
+                "        sys.exit(1)\n"
+                "    print('score: 0.9')\n"
+                "    print('__RC_COLAB_META__:{\"returncode\":0,\"timed_out\":false,\"elapsed_sec\":0.1,\"gpu\":\"A100\"}')\n"
+                "    sys.exit(0)\n"
+                "if sub == 'stop':\n"
+                "    srv['stop_calls'].append(sess)\n"
+                "    if sess in store:\n"
+                "        ep = store[sess]['endpoint']\n"
+                "        if ep in srv['live']: srv['live'].remove(ep)\n"
+                "        store.pop(sess, None)\n"
+                "        if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+                "        SRV.write_text(json.dumps(srv)); sys.exit(0)\n"
+                "    if sess in srv['live']:\n"
+                "        srv['live'].remove(sess); SRV.write_text(json.dumps(srv)); sys.exit(0)\n"
+                "    SRV.write_text(json.dumps(srv))\n"
+                "    sys.stderr.write(f\"[colab] Session '{sess}' not found.\\n\"); sys.exit(1)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(0o755)
+            p13_cosci = root / "co_scientist.db"
+            c13 = sqlite3.connect(str(p13_cosci))
+            c13.executescript(schema_sql)
+            c13.execute(
+                "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                "VALUES ('s13', '2026-12-07T00:00:00Z', '2026-12-07T00:00:01Z', 'done', 'P13 goal', '{}', '{}', 1000, 1.0)"
+            )
+            for idx in (1, 2):
+                c13.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES (?, 's13', '2026-12-07T00:00:02Z', 'generation', 'literature', '[]', ?, 'P13', 'Body', '', ?, 2, 'in_tournament')",
+                    (f"h13_{idx}", f"P13 H{idx}", 1400.0 - idx),
+                )
+            c13.commit()
+            c13.close()
+            p13_mem = root / "p13_mem.sqlite3"
+            mi_mod.open_db(p13_mem).close()
+            p13_out = root / "p13_cycle"
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ):
+                cyc13 = lc_mod.run_cycle(
+                    goal="P13 goal",
+                    harness=p13_plugin,
+                    backend="colab_cli",
+                    rounds=1,
+                    evals_per_round=2,
+                    max_iterations=1,
+                    reuse_untested=True,
+                    fallback_awr=False,
+                    db_path=p13_mem,
+                    cosci_db=p13_cosci,
+                    cycle_output_dir=p13_out,
+                    ideate_fn=lambda *_a, **_kw: [],
+                    eval_fn=lc_mod.evaluate_brief_with_autoresearchclaw,
+                )
+            p13_after = json.loads(p13_srv.read_text(encoding="utf-8"))
+            self.assertEqual(
+                p13_after["live"],
+                [],
+                f"run_cycle leaked pruned round-shared VM: {p13_after}",
+            )
+            self.assertIn("m-s-round-1", p13_after["stop_calls"])
+            self.assertFalse(
+                (p13_out / f"_round_{cyc13['cycle_id']}_1_colab_sessions.json").exists()
+            )
+
+            # ----------------------------------------------------------
+            # P1-7: colab_bridge exact email hint matching
+            # ----------------------------------------------------------
+            cb_home = root / "cb_home"
+            joann = cb_home / "Library" / "CloudStorage" / "GoogleDrive-joann@example.org" / "My Drive"
+            ann = cb_home / "Library" / "CloudStorage" / "GoogleDrive-ann@example.org" / "My Drive"
+            joann.mkdir(parents=True)
+            self.assertEqual(
+                cb_mod.discover_local_google_drives(
+                    home=cb_home, account_hint="ann@example.org", strict_hint=True
+                ),
+                [],
+            )
+            self.assertEqual(
+                cb_mod.discover_local_google_drives(
+                    home=cb_home, account_hint="ann@", strict_hint=True
+                ),
+                [],
+            )
+            ann.mkdir(parents=True)
+            self.assertEqual(
+                cb_mod.discover_local_google_drives(
+                    home=cb_home, account_hint="ann@example.org", strict_hint=True
+                ),
+                [ann],
+            )
+            self.assertEqual(
+                set(
+                    cb_mod.discover_local_google_drives(
+                        home=cb_home, account_hint="example.org", strict_hint=True
+                    )
+                ),
+                {ann, joann},
+            )
+
+            # ----------------------------------------------------------
+            # P1-8: prepare_eval causality probe preserves frozen params,
+            #       non-tensor extra_state, empty trainable_params, Dropout,
+            #       and isolates caller RNG state (runs under torch venv)
+            # ----------------------------------------------------------
+            rc_venv_py = ROOT / "external" / "autoresearchclaw" / ".venv" / "bin" / "python"
+            torch_py = rc_venv_py if rc_venv_py.is_file() else pathlib.Path(sys.executable)
+            p18_probe = (
+                "import sys, torch, torch.nn as nn\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from autoresearch.harnesses.robomme import prepare_eval\n"
+                "class FrozenAndExtraStateCausal(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.frozen_zero = nn.Parameter(torch.zeros(4), requires_grad=False)\n"
+                "        self.proj = nn.Linear(2056, 160)\n"
+                "        self.drop = nn.Dropout(0.1)\n"
+                "        self._meta = {'version': 1, 'tag': 'ok'}\n"
+                "    def get_extra_state(self):\n"
+                "        return dict(self._meta)\n"
+                "    def set_extra_state(self, state):\n"
+                "        self._meta = dict(state)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        if vis.device.type != 'meta':\n"
+                "            assert float(self.frozen_zero.abs().max().item()) == 0.0, 'frozen param mutated!'\n"
+                "        x = torch.cat([vis, states], dim=-1)\n"
+                "        y = self.proj(self.drop(x))\n"
+                "        return y.view(vis.shape[0], vis.shape[1], 20, 8)\n"
+                "class AllFrozenCausal(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.frozen_w = nn.Parameter(torch.zeros(2056, 160), requires_grad=False)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        if vis.device.type != 'meta':\n"
+                "            assert float(self.frozen_w.abs().max().item()) == 0.0, 'frozen_w mutated!'\n"
+                "        x = torch.cat([vis, states], dim=-1)\n"
+                "        return (x @ self.frozen_w).view(vis.shape[0], vis.shape[1], 20, 8)\n"
+                "torch.manual_seed(987654)\n"
+                "rng_before = torch.get_rng_state().clone()\n"
+                "expected_next = torch.randn(4)\n"
+                "torch.set_rng_state(rng_before)\n"
+                "rep1 = prepare_eval.verify_candidate_invariants(FrozenAndExtraStateCausal)\n"
+                "assert rep1['meta_device_verified'] is True\n"
+                "actual_next = torch.randn(4)\n"
+                "assert torch.equal(expected_next, actual_next), 'RNG state leaked out of verify_candidate_invariants!'\n"
+                "rep2 = prepare_eval.verify_candidate_invariants(AllFrozenCausal)\n"
+                "assert rep2['meta_device_verified'] is True\n"
+                "print('P1_8_OK')\n"
+            )
+            cp_p18 = subprocess.run(
+                [str(torch_py), "-c", p18_probe],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cp_p18.returncode,
+                0,
+                f"P1-8 torch probe failed:\nSTDOUT:\n{cp_p18.stdout}\nSTDERR:\n{cp_p18.stderr}",
+            )
+            self.assertIn("P1_8_OK", cp_p18.stdout)
+
+            # Also verify prepare_eval.py's run_sim_proxy finally unconditionally killpg(SIGKILL)
+            pe_src = (
+                ROOT / "autoresearch" / "harnesses" / "robomme" / "prepare_eval.py"
+            ).read_text(encoding="utf-8")
+            self.assertIn("os.killpg(server_proc.pid, signal.SIGKILL)", pe_src)
+            # Confirm SIGKILL is NOT nested inside `except Exception:` of `server_proc.wait(timeout=10)`
+            finally_idx = pe_src.index("srv_log.close()")
+            finally_block = pe_src[finally_idx : finally_idx + 700]
+            self.assertIn(
+                "        try:\n"
+                "            server_proc.wait(timeout=10)\n"
+                "        except Exception:\n"
+                "            pass\n"
+                "        try:\n"
+                "            os.killpg(server_proc.pid, signal.SIGKILL)",
+                finally_block,
+            )
+
+            # ----------------------------------------------------------
+            # P1-12: bootstrap_external pre-mutation git apply --check
+            #        prevents mutating repo 1 when repo 2 cannot apply
+            # ----------------------------------------------------------
+            be2_root = root / "be2_src"
+            r1_src = be2_root / "external" / "repo1"
+            r2_src = be2_root / "external" / "repo2"
+            for rdir, pkg in ((r1_src, "pkg1"), (r2_src, "pkg2")):
+                (rdir / pkg).mkdir(parents=True)
+                (rdir / pkg / "m.py").write_text("v = 1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(rdir), "init", "-q"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "config", "user.email", "t@e.com"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "config", "user.name", "t"], check=True)
+                subprocess.run(["git", "-C", str(rdir), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(rdir), "commit", "-q", "-m", "base"], check=True)
+                (rdir / pkg / "m.py").write_text("v = 2\n", encoding="utf-8")
+                (rdir / pkg / "ov.py").write_text("ov = 1\n", encoding="utf-8")
+            two_specs = {
+                "repo1": {"rel_path": "external/repo1", "upstream_url": str(r1_src), "overlay_allow_prefixes": ("pkg1/",)},
+                "repo2": {"rel_path": "external/repo2", "upstream_url": str(r2_src), "overlay_allow_prefixes": ("pkg2/",)},
+            }
+            pdir2 = root / "be2_patches"
+            with mock.patch.object(be_mod, "EXTERNAL_SPECS", two_specs):
+                be_mod.export_external_patches(source_root=be2_root, patch_root=pdir2)
+                tgt2 = root / "be2_tgt"
+                r1_tgt = tgt2 / "external" / "repo1"
+                r2_tgt = tgt2 / "external" / "repo2"
+                subprocess.run(["git", "clone", "-q", str(r1_src), str(r1_tgt)], check=True)
+                subprocess.run(["git", "clone", "-q", str(r2_src), str(r2_tgt)], check=True)
+                # Introduce conflicting unstaged edit in repo2 so git apply --check fails
+                (r2_tgt / "pkg2" / "m.py").write_text("v = 999_CONFLICT\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "git apply --check failed"):
+                    be_mod.apply_external_patches(
+                        target_root=tgt2, patch_root=pdir2, reset_modified=False
+                    )
+                # Repo 1 MUST remain completely untouched!
+                self.assertEqual((r1_tgt / "pkg1" / "m.py").read_text(encoding="utf-8"), "v = 1\n")
+                self.assertFalse((r1_tgt / "pkg1" / "ov.py").exists())
+
+            # ----------------------------------------------------------
+            # P1-13: _terminate_process_group unconditionally sends SIGKILL
+            #        even after clean leader exit on SIGTERM
+            # ----------------------------------------------------------
+            sent_sigs: list[tuple[int, int]] = []
+
+            class _CleanLeaderProc:
+                pid = 515151
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            with mock.patch(
+                "os.killpg",
+                side_effect=lambda pgid, sig: sent_sigs.append((pgid, int(sig))),
+            ):
+                lc_mod._terminate_process_group(_CleanLeaderProc())  # type: ignore[arg-type]
+            self.assertEqual(
+                sent_sigs,
+                [(515151, int(signal.SIGTERM)), (515151, int(signal.SIGKILL))],
+            )
+
+            # ----------------------------------------------------------
+            # P1-14: Concurrent first writes to record_empirical_outcome
+            #        serialize cleanly via BEGIN IMMEDIATE + normalize category
+            # ----------------------------------------------------------
+            race_db = root / "race_compact.sqlite3"
+            mi_mod.open_db(race_db).close()
+            n_threads = 8
+            barrier = threading.Barrier(n_threads)
+            thread_errors: list[BaseException] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    barrier.wait()
+                    mi_mod.record_empirical_outcome(
+                        run_id=f"race-run-{idx}",
+                        item_id="cosci:race-shared-item",
+                        hypothesis_title="Concurrent Hypothesis",
+                        source_framework="co-scientist",
+                        target_repo="local",
+                        eval_mode="proxy",
+                        domain="robomme",
+                        backend="local",
+                        primary_metric_value=0.5 + idx * 0.01,
+                        stage15_decision="  PROCEED  " if idx % 2 == 0 else "   ",
+                        db_path=race_db,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    thread_errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(thread_errors, [], f"Concurrent writes raised: {thread_errors}")
+            rc_conn = mi_mod.open_db(race_db)
+            try:
+                n_items = rc_conn.execute(
+                    "SELECT COUNT(*) FROM memory_items WHERE item_id = 'cosci:race-shared-item'"
+                ).fetchone()[0]
+                n_runs = rc_conn.execute(
+                    "SELECT COUNT(*) FROM empirical_runs WHERE item_id = 'cosci:race-shared-item'"
+                ).fetchone()[0]
+                cat = rc_conn.execute(
+                    "SELECT category FROM memory_items WHERE item_id = 'cosci:race-shared-item'"
+                ).fetchone()[0]
+                self.assertEqual(n_items, 1)
+                self.assertEqual(n_runs, n_threads)
+                self.assertIn(cat, ("proceed", "empirical"))
+                # Explicit whitespace-only decision normalizes to "empirical"
+                mi_mod.record_empirical_outcome(
+                    run_id="cat-blank-run",
+                    item_id="cosci:cat-blank",
+                    hypothesis_title="Blank Decision",
+                    source_framework="co-scientist",
+                    target_repo="local",
+                    eval_mode="proxy",
+                    stage15_decision="   ",
+                    db_path=race_db,
+                )
+                blank_cat = rc_conn.execute(
+                    "SELECT category FROM memory_items WHERE item_id = 'cosci:cat-blank'"
+                ).fetchone()[0]
+                self.assertEqual(blank_cat, "empirical")
+            finally:
+                rc_conn.close()
 
 
 if __name__ == "__main__":

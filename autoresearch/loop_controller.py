@@ -373,7 +373,11 @@ def update_coscientist_hypothesis_outcome(
     """Write empirical outcome back into Co-Scientist's `hypotheses` state and `system_feedback`."""
     if not item_id or not str(item_id).startswith("cosci:"):
         return {"updated": False, "reason": "non_coscientist_item"}
-    eff_cosci_db = pathlib.Path(cosci_db) if cosci_db is not None else resolve_default_cosci_db()
+    eff_cosci_db = (
+        pathlib.Path(cosci_db).expanduser().resolve()
+        if cosci_db is not None
+        else resolve_default_cosci_db().expanduser().resolve()
+    )
     if not eff_cosci_db.is_file():
         return {"updated": False, "reason": "coscientist_db_missing"}
 
@@ -679,9 +683,10 @@ def run_doctor(
 
 
 def _list_cosci_sessions(cosci_db: pathlib.Path) -> list[str]:
-    if not cosci_db.is_file():
+    eff_db = pathlib.Path(cosci_db).expanduser().resolve()
+    if not eff_db.is_file():
         return []
-    conn = sqlite3.connect(f"file:{cosci_db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{eff_db}?mode=ro", uri=True)
     try:
         return [
             str(r[0])
@@ -695,18 +700,29 @@ def _list_cosci_sessions(cosci_db: pathlib.Path) -> list[str]:
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=5)
     except Exception:  # noqa: BLE001
+        pass
+    if isinstance(pid, int) and pid > 0:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         except Exception:  # noqa: BLE001
             pass
-        try:
-            proc.wait(timeout=2)
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _positive_int_arg(raw: str) -> int:
@@ -787,10 +803,15 @@ def run_ideate(
     cosci_cfg = plugin.coscientist_config_path()
     eff_goal = (goal or plugin.default_goal).strip()
     eff_cosci_db = (
-        pathlib.Path(cosci_db)
+        pathlib.Path(cosci_db).expanduser().resolve()
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin)
+        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
     )
+    if eff_cosci_db.name != "co_scientist.db":
+        raise ValueError(
+            "Co-Scientist SQLite filename must be 'co_scientist.db' "
+            f"(Co-Scientist writes to <storage.data_dir>/co_scientist.db), got {eff_cosci_db}"
+        )
     cosci_bin = COSCI_DIR / ".venv" / "bin" / "co-scientist"
     prior_sessions = set(_list_cosci_sessions(eff_cosci_db))
 
@@ -801,17 +822,16 @@ def run_ideate(
     )
     tmp_cosci_cfg: pathlib.Path | None = None
     eff_cosci_cfg = cosci_cfg
-    if cosci_db is not None:
-        cfg_default_db = (
-            cosci_db_from_config(cosci_cfg).resolve()
-            if cosci_cfg.is_file()
-            else None
+    cfg_default_db = (
+        cosci_db_from_config(cosci_cfg).expanduser().resolve()
+        if cosci_cfg.is_file()
+        else None
+    )
+    if cfg_default_db != eff_cosci_db:
+        tmp_cosci_cfg = _build_cosci_config_with_data_dir(
+            cosci_cfg, eff_cosci_db.parent
         )
-        if cfg_default_db != eff_cosci_db.expanduser().resolve():
-            tmp_cosci_cfg = _build_cosci_config_with_data_dir(
-                cosci_cfg, eff_cosci_db.expanduser().resolve().parent
-            )
-            eff_cosci_cfg = tmp_cosci_cfg
+        eff_cosci_cfg = tmp_cosci_cfg
     cmd = [
         str(cosci_bin),
         "--config",
@@ -845,9 +865,17 @@ def run_ideate(
                 f"co-scientist run timed out after {effective_wall_sec + 420}s"
             ) from exc
         except BaseException:
-            if proc.poll() is None:
-                _terminate_process_group(proc)
+            _terminate_process_group(proc)
             raise
+        finally:
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
     finally:
         if tmp_cosci_cfg is not None:
             try:
@@ -881,13 +909,13 @@ def run_ideate(
 
 
 def _record_colab_session_tracker(
-    tracker: dict[str, list[str]] | list[str],
+    tracker: dict[str, Any] | list[str],
     sandbox: Any,
     *,
     live_active_sess: str | None,
     has_active_attr: bool,
 ) -> None:
-    """Record healthy active and pending-stop Colab sessions separately in `tracker`."""
+    """Record healthy active, pending-stop Colab sessions, and backend endpoints in `tracker`."""
     provisioned = [
         str(s) for s in (getattr(sandbox, "_provisioned_sessions", ()) or ()) if s
     ]
@@ -902,12 +930,19 @@ def _record_colab_session_tracker(
         )
         if s
     }
+    raw_endpoints = getattr(sandbox, "_session_endpoints", None)
     pending_set = set(pending)
     live_str = str(live_active_sess) if live_active_sess else ""
 
     if isinstance(tracker, dict):
         active_list = tracker.setdefault("active_sessions", [])
         pending_list = tracker.setdefault("pending_stop_sessions", [])
+        if isinstance(raw_endpoints, dict) and raw_endpoints:
+            ep_map = tracker.setdefault("session_endpoints", {})
+            if isinstance(ep_map, dict):
+                for s_name, s_ep in raw_endpoints.items():
+                    if isinstance(s_name, str) and s_name.strip() and isinstance(s_ep, str) and s_ep.strip():
+                        ep_map[s_name.strip()] = s_ep.strip()
 
         def _add_unique(dst: list[str], name: str) -> None:
             if name and name not in dst:
@@ -966,7 +1001,7 @@ def evaluate_brief_with_autoresearchclaw(
     colab_session: str | None = None,
     colab_keep_alive: bool | None = None,
     colab_state_file: pathlib.Path | str | None = None,
-    colab_session_tracker: dict[str, list[str]] | list[str] | None = None,
+    colab_session_tracker: dict[str, Any] | list[str] | None = None,
     colab_proxy_url: str | None = None,
     colab_drive_root: str | None = None,
     colab_account_hint: str = "",
@@ -1219,9 +1254,9 @@ def evaluate_brief_with_autoresearchclaw(
     eff_theme = str(brief.get("theme") or plugin.default_theme)
     target_repo = plugin.target_repo_label(norm_backend)
     eff_cosci_db = (
-        pathlib.Path(cosci_db)
+        pathlib.Path(cosci_db).expanduser().resolve()
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin)
+        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
     )
 
     if not best_metrics:
@@ -1450,9 +1485,9 @@ def run_cycle(
     norm_backend = normalize_backend(backend)
     eff_goal = (goal or plugin.default_goal).strip()
     eff_cosci_db = (
-        pathlib.Path(cosci_db)
+        pathlib.Path(cosci_db).expanduser().resolve()
         if cosci_db is not None
-        else resolve_cosci_db_for_harness(plugin)
+        else resolve_cosci_db_for_harness(plugin).expanduser().resolve()
     )
 
     rounds = max(1, int(rounds))
@@ -1583,9 +1618,10 @@ def run_cycle(
         round_shared_state_file: pathlib.Path | None = None
         round_cached_colab_cfg: Any = None
         round_assigned_sessions: list[str] = []
-        round_session_tracker: dict[str, list[str]] = {
+        round_session_tracker: dict[str, Any] = {
             "active_sessions": [],
             "pending_stop_sessions": [],
+            "session_endpoints": {},
         }
         eff_colab_session = colab_session
         eff_colab_keep = colab_keep_alive
@@ -1762,12 +1798,33 @@ def run_cycle(
                         flush=True,
                     )
 
+                tracked_endpoints = round_session_tracker.get("session_endpoints")
+                ep_lookup = tracked_endpoints if isinstance(tracked_endpoints, dict) else {}
                 if colab_cls is not None and cc_cleanup is not None:
                     for sess_to_stop in sessions_to_stop:
+                        fb_ep = ep_lookup.get(sess_to_stop)
                         try:
-                            stopped = bool(
-                                colab_cls.stop_named_session(cc_cleanup, sess_to_stop)
-                            )
+                            if isinstance(fb_ep, str) and fb_ep.strip():
+                                try:
+                                    stopped = bool(
+                                        colab_cls.stop_named_session(
+                                            cc_cleanup,
+                                            sess_to_stop,
+                                            fallback_endpoint=fb_ep.strip(),
+                                        )
+                                    )
+                                except TypeError:
+                                    stopped = bool(
+                                        colab_cls.stop_named_session(
+                                            cc_cleanup, sess_to_stop
+                                        )
+                                    )
+                            else:
+                                stopped = bool(
+                                    colab_cls.stop_named_session(
+                                        cc_cleanup, sess_to_stop
+                                    )
+                                )
                         except Exception as stop_exc:  # noqa: BLE001
                             print(
                                 f"[loop_controller] WARNING: stop_named_session({sess_to_stop!r}) raised "

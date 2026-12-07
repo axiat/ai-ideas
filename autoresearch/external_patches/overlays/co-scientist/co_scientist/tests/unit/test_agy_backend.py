@@ -950,3 +950,82 @@ print(json.dumps({{"status": "SUCCESS", "response": "ISO_OK"}}))
     assert res_gen.is_error is True
     assert secret_key not in (res_gen.error_message or "")
     assert "api_key=[redacted]" in (res_gen.error_message or "")
+
+
+def test_agy_parse_outcome_honors_explicit_retryable_true_and_http_504(tmp_path: Path) -> None:
+    """P1-11: explicit AGY_ERROR retryable=true raises CliRetryableError on all 3 branches; 504 is transient."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        classify_failure,
+        is_transient,
+    )
+
+    assert is_transient("HTTP 504 Gateway Timeout") is True
+    assert isinstance(classify_failure("backend failed with 504"), CliRetryableError)
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap = tmp_path / "cap_retry"
+    cap.mkdir()
+    (cap / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+
+    # Branch 1 (payload is None): AGY_ERROR retryable=true on UNAVAILABLE / gateway error -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","reason":"upstream_504","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # Branch 1 (payload is None): print_timeout with explicit retryable=true -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # Branch 2 (is_timeout_reason): timeout payload with explicit retryable=true -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "finished_reason": "timeout", "error": "upstream stall"}),
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","reason":"gateway_stall","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # Branch 3 (general failure): non-transient message text with explicit retryable=true -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "error": "UNAVAILABLE: backend hiccup"}),
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # Non-retryable explicit false remains non-retryable CliBackendError
+    with pytest.raises(CliBackendError) as non_ret:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "error": "HTTP 504"}),
+            stderr='AGY_ERROR: {"status":"INVALID_ARGUMENT","retryable":false}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(non_ret.value, CliRetryableError)
+
+    # Exit 0 with status="SUCCESS" MUST NOT be gated on noisy stderr containing retryable=false
+    ok_out = provider.parse_outcome(
+        stdout=json.dumps({"status": "SUCCESS", "response": "GOOD_OUTPUT", "num_turns": 1}),
+        stderr='AGY_ERROR: {"status":"WARNING","retryable":false}\n',
+        returncode=0,
+        capture_dir=cap,
+    )
+    assert ok_out.text == "GOOD_OUTPUT"

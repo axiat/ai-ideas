@@ -198,7 +198,7 @@ index cd20f8f..9bf7219 100644
      except (OSError, ValueError, subprocess_mod.SubprocessError):
          return None, ""
 diff --git a/co_scientist/llm/retry.py b/co_scientist/llm/retry.py
-index daf106e..3066b3e 100644
+index daf106e..b406c90 100644
 --- a/co_scientist/llm/retry.py
 +++ b/co_scientist/llm/retry.py
 @@ -190,6 +190,7 @@ RATE_LIMIT_MARKERS: tuple[str, ...] = (
@@ -209,6 +209,15 @@ index daf106e..3066b3e 100644
      "too many requests",
      "overloaded",
  )
+@@ -209,7 +210,7 @@ TRANSIENT_MARKERS: tuple[str, ...] = (
+ # "502" in "prompt is too long: 215029 tokens" or "run_4290" as a rate limit, and
+ # then retry a call that can never succeed, with minutes of backoff each time.
+ _RATE_LIMIT_STATUS = re.compile(r"(?<![\w.,])(?:429|529)(?!\w)")
+-_TRANSIENT_STATUS = re.compile(r"(?<![\w.,])(?:502|503)(?!\w)")
++_TRANSIENT_STATUS = re.compile(r"(?<![\w.,])(?:502|503|504)(?!\w)")
+ 
+ # Floor/ceiling applied to rate-limit backoff, overriding the ordinary knobs.
+ RATE_LIMIT_BASE_MS = 30_000
 diff --git a/co_scientist/llm/routing.py b/co_scientist/llm/routing.py
 index 79ecf64..ec28c62 100644
 --- a/co_scientist/llm/routing.py

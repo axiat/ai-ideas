@@ -4,18 +4,19 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "researchclaw/experiment/colab_cli_sandbox.py": "fdf451759c368c072be40a9fb91a41583bf306960e2448f8773c4718b24eae18",
-        "tests/test_agy_acp_and_ssh3.py": "e775159bd96cd62360a64ea0b976877c2c662c45e073d4517d4a53758ab65598"
+        "researchclaw/experiment/colab_cli_sandbox.py": "7b333e6034ddc3bc9bb07a428ebed9c12d6e6431311a8a5a5d8bc97eb35b41d5",
+        "tests/test_agy_acp_and_ssh3.py": "6fc9c327b2f77f52929c2d203f0cb0f5d47bfed85237a64e6437600add113992"
       },
       "patch_file": "autoresearchclaw.patch",
-      "patch_sha256": "098eabaa9fbf9f3049af60ef0aabd49dc5bb6971d10c47a237d046a002480421",
+      "patch_sha256": "a698ed75adb6d10d8d5f90ca79b8577223095b22f8504e56bdd17f91a8d7e16b",
       "patched_files": {
-        "researchclaw/config.py": "622fe3cac1106c512c612e01a02329d9eb05c5645fd2e86a025d9393a18f46ea",
-        "researchclaw/experiment/colab_sandbox.py": "2cf69c742584d8716fa72337964d0dbb4599bc4f2dfecdd55af47cd6c857259f",
+        "researchclaw/config.py": "6e1dbd01dc5f3e4d353c7378ed097f2b141d2ac98e5aa31648a32fd8597c0b63",
+        "researchclaw/experiment/colab_sandbox.py": "ac7e9fd08e323d399e1747c331f64c19e3f5da7a43e56b07a346efc924a8390f",
         "researchclaw/experiment/factory.py": "94e76456fb45c93a062c44cb823344faccdcf1961ce6acee1050d4563c2fbb27",
-        "researchclaw/experiment/ssh_sandbox.py": "6028789b5013faad600a45a83cb506e472175702f92cca4ae80fc03830e4c573",
-        "researchclaw/llm/acp_client.py": "9ee6873726626b67ec105433d7505492b974b32b1d31c2c7ba14394320ab6004",
-        "researchclaw/pipeline/runner.py": "36235fb113fad41d7757861d537fd6a080953720d0ae0714181aca96be58c852"
+        "researchclaw/experiment/ssh_sandbox.py": "e36c4d1fbadcb5b2b3d9f202be6f4ed792884df24dbc6aab7355bb9f82fe1aaf",
+        "researchclaw/llm/acp_client.py": "1cc010ddf80209e4c158ee9e8ae0367368e1e8d26eeeb109a3ce7cf14e78eae9",
+        "researchclaw/pipeline/runner.py": "36235fb113fad41d7757861d537fd6a080953720d0ae0714181aca96be58c852",
+        "tests/test_rc_config.py": "309a1eb44e2f63c18769019d754759b88a8141db6094e5f7732b87bdd6290cd8"
       },
       "rel_path": "external/autoresearchclaw",
       "upstream_url": "https://github.com/aiming-lab/AutoResearchClaw.git"
@@ -24,19 +25,19 @@
       "base_commit": "798d839a45cd58aae534b14ae41278d9ca468bae",
       "overlay_dir": "overlays/co-scientist",
       "overlay_files": {
-        "co_scientist/llm/cli_backend/agy.py": "d25e6ad0d5257cc27f1633cb4d630d9c8b879c7ec349ae2708afb733de0e79bc",
-        "co_scientist/tests/unit/test_agy_backend.py": "7c4d7c39b0fb8f951f7784b3ccc8138981dad69ddb424a38fa079a5fdba09b38",
+        "co_scientist/llm/cli_backend/agy.py": "50244fd207e2a788dea6779174b282a89585ab5b8712d510835056e1eadcba21",
+        "co_scientist/tests/unit/test_agy_backend.py": "d070c78ddd340eddfa3c39c947b0e53617af6ad8812063beee2e7e1cf57f7633",
         "co_scientist/tools/builtins/openalex.py": "6503199a6820e8ab18fa5be685e948108caa34f9e56e45ccdec5f351a2a75391",
         "co_scientist/tools/builtins/prior_ideas.py": "d354f66dac1e6ab5804681b1d4f51e66bb555c6a6912648bc477102e3bfe70b7"
       },
       "patch_file": "co-scientist.patch",
-      "patch_sha256": "b1679e61932a95c86801a9b207730c59882aeba0382c6d97ad995ddba70527a4",
+      "patch_sha256": "ac0edab9571a8e6a5b7976678e19a4afcd944c5c543cafbbbf9066c3fcf249e7",
       "patched_files": {
         "co_scientist/agents/generation.py": "60a976a1fa1efd9cd8bed30058065bffbe7c0c6ae36cb9b8aa4b8ac774c7ce42",
         "co_scientist/config.py": "99dc979708b6bab7d21ac86129884066fd01325d7e215eb735a4d658f03cf054",
         "co_scientist/llm/cli_backend/base.py": "9bc6ac7d03dee3b52208c6db02e36555602d6f6468c22bd037b3db3cdc913766",
         "co_scientist/llm/provider.py": "5038f2c58177ddec9c4980f303865780f2defd3d7000528b2b7313fcbee507ce",
-        "co_scientist/llm/retry.py": "4f29bfee30a497b7a9e3fe6058b22e0b54ba54809f5ddb25d1a97f12e2aaa644",
+        "co_scientist/llm/retry.py": "679f46a5e6b25500021d6df40d09b567c24824b1501e558604781f382a3f6c1f",
         "co_scientist/llm/routing.py": "1feb2f5aa14525809dcc17282b8ad98e196aa3642c86d85c22d8347b7f5904b2",
         "co_scientist/resources/default.toml": "54a5f97a253b1fd5201ff9a24df814e2ddd46713be54ef083f8eb43f2c5b2a15",
         "co_scientist/tests/conftest.py": "7a7aac194f0bce93a7a4375097ad40d43994e51ffbe9097e5cf522c78cf31eef",

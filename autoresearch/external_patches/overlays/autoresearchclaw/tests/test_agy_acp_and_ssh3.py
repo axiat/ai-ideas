@@ -4443,3 +4443,465 @@ experiment:
     assert "CUDA_VISIBLE_DEVICES=1" in cmd_none_override
     cmd_docker_env = sb_ssh_cfg._build_docker_exec_cmd("/tmp/r", entry_point="main.py")
     assert "XLA_PYTHON_CLIENT_PREALLOCATE=false" in cmd_docker_env
+
+
+def test_p1_2_3_4_5_7_9_13_colab_acp_and_ssh_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Regressions for P1-2, P1-3, P1-4, P1-5, P1-7, P1-9, and P1-13."""
+    import logging
+    import os
+    import re
+    import subprocess
+
+    from researchclaw.config import ColabCliConfig, SshRemoteConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _build_remote_runner_source,
+        _combine_colab_diag,
+        _decode_timeout_stream,
+        _finalize_colab_cli_state,
+        _redact_colab_secrets,
+    )
+    from researchclaw.experiment.colab_sandbox import (
+        COLAB_WORKER_TEMPLATE,
+        _discover_drive_mounts,
+    )
+    from researchclaw.experiment.ssh_sandbox import SshRemoteSandbox, _SshResult
+    from researchclaw.llm.acp_client import ACPClient, ACPConfig
+
+    # ------------------------------------------------------------------
+    # P1-2: Secret redaction across diag, timeout streams, logs, results
+    # ------------------------------------------------------------------
+    tok1 = "eyJhbGciOiJSUzI1NiJ9.SUPER_SECRET_PROXY_TOKEN_999"
+    tok2 = "ya29.SUPER_SECRET_ACCESS_TOKEN_888"
+    tok3 = "QUERY_TOKEN_SECRET_777"
+    raw_err = (
+        f"401 Client Error for url: https://rt.colab.googleusercontent.com/api/contents/x"
+        f"?authuser=0&colab-runtime-proxy-token={tok1}&access_token={tok2}&token={tok3}"
+    )
+    redacted = _redact_colab_secrets(raw_err)
+    assert tok1 not in redacted and tok2 not in redacted and tok3 not in redacted
+    assert "colab-runtime-proxy-token=[REDACTED]" in redacted
+    assert "access_token=[REDACTED]" in redacted
+    assert "&token=[REDACTED]" in redacted
+    assert tok1 not in _combine_colab_diag(raw_err, "", max_chars=200)
+    assert tok1 not in _decode_timeout_stream(raw_err.encode("utf-8"))
+
+    # End-to-end upload failure & exec failure & stop failure MUST not leak token in result or logs
+    secret_bin = tmp_path / "secret_colab"
+    secret_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "cfg = ''\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] in ('--config', '-c'): cfg = args[i+1]; i += 2\n"
+        "    elif args[i] in ('--auth', '--client-oauth-config'): i += 2\n"
+        "    elif args[i] in ('--public-api', '--no-public-api'): i += 1\n"
+        "    else: break\n"
+        "sub = args[i] if i < len(args) else ''\n"
+        "rest = args[i+1:]\n"
+        "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+        "if sub == 'sessions': sys.exit(0)\n"
+        "if sub == 'new':\n"
+        "    if cfg: pathlib.Path(cfg).write_text(json.dumps({sess: {'name': sess, 'endpoint': 'm-s-sec01'}}))\n"
+        "    sys.exit(0)\n"
+        "if sub == 'upload':\n"
+        f"    sys.stdout.write('[colab] Upload failed: {raw_err}\\n')\n"
+        "    sys.exit(1)\n"
+        "if sub == 'stop':\n"
+        f"    sys.stderr.write('stop err: {raw_err}\\n')\n"
+        "    sys.exit(1)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    secret_bin.chmod(0o755)
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+    sb_sec = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(secret_bin), auto_proxy=False, keep_alive=False),
+        tmp_path / "sec_work",
+    )
+    res_sec = sb_sec.run("print('hi')", timeout_sec=10)
+    sb_sec.close()
+    assert res_sec.returncode == -1
+    assert tok1 not in res_sec.stderr and tok2 not in res_sec.stderr and tok3 not in res_sec.stderr
+    assert tok1 not in res_sec.stdout and tok2 not in res_sec.stdout and tok3 not in res_sec.stdout
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        assert tok1 not in msg and tok2 not in msg and tok3 not in msg
+
+    # ------------------------------------------------------------------
+    # P1-3: Pruned friendly name after 401/404 falls back to endpoint stop
+    # ------------------------------------------------------------------
+    server_state_path = tmp_path / "p1_3_server.json"
+    server_state_path.write_text(
+        json.dumps({"live": [], "stop_calls": [], "seq": 0}), encoding="utf-8"
+    )
+    prune_bin = tmp_path / "prune_colab"
+    prune_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"SRV = pathlib.Path({str(server_state_path)!r})\n"
+        "srv = json.loads(SRV.read_text(encoding='utf-8'))\n"
+        "args = sys.argv[1:]\n"
+        "cfg = ''\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] in ('--config', '-c'): cfg = args[i+1]; i += 2\n"
+        "    elif args[i] in ('--auth', '--client-oauth-config'): i += 2\n"
+        "    elif args[i] in ('--public-api', '--no-public-api'): i += 1\n"
+        "    else: break\n"
+        "sub = args[i] if i < len(args) else ''\n"
+        "rest = args[i+1:]\n"
+        "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+        "store = json.loads(pathlib.Path(cfg).read_text()) if (cfg and pathlib.Path(cfg).is_file()) else {}\n"
+        "if sub == 'sessions':\n"
+        "    by_ep = {v['endpoint']: k for k, v in store.items() if isinstance(v, dict) and 'endpoint' in v}\n"
+        "    for ep in srv['live']:\n"
+        "        nm = by_ep.get(ep, '?')\n"
+        "        print(f'[{nm}] {ep} | Hardware: A100 | Shape: STANDARD | Variant: GPU')\n"
+        "    sys.exit(0)\n"
+        "if sub == 'new':\n"
+        "    srv['seq'] = srv.get('seq', 0) + 1\n"
+        "    ep = f\"m-s-live-{srv['seq']}\"\n"
+        "    srv['live'].append(ep)\n"
+        "    SRV.write_text(json.dumps(srv))\n"
+        "    store[sess] = {'name': sess, 'endpoint': ep, 'token': 'tok', 'url': 'https://rt.example'}\n"
+        "    if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+        "    print('[colab] Session READY.')\n"
+        "    sys.exit(0)\n"
+        "if sub == 'upload':\n"
+        "    sys.exit(0)\n"
+        "if sub == 'exec':\n"
+        "    # Exact google-colab-cli 0.8.1 behavior: 401/404 prunes local sessions.json\n"
+        "    # while leaving the backend VM assignment alive!\n"
+        "    store.pop(sess, None)\n"
+        "    if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+        "    print(f\"[colab] Session '{sess}' appears to be lost (404/401). Cleaning up.\")\n"
+        "    sys.exit(1)\n"
+        "if sub == 'stop':\n"
+        "    srv['stop_calls'].append(sess)\n"
+        "    if sess in store:\n"
+        "        ep = store[sess]['endpoint']\n"
+        "        if ep in srv['live']: srv['live'].remove(ep)\n"
+        "        store.pop(sess, None)\n"
+        "        if cfg: pathlib.Path(cfg).write_text(json.dumps(store))\n"
+        "        SRV.write_text(json.dumps(srv))\n"
+        "        print('[colab] Session terminated.')\n"
+        "        sys.exit(0)\n"
+        "    if sess in srv['live']:\n"
+        "        srv['live'].remove(sess)\n"
+        "        SRV.write_text(json.dumps(srv))\n"
+        "        print('[colab] Session terminated.')\n"
+        "        sys.exit(0)\n"
+        "    SRV.write_text(json.dumps(srv))\n"
+        "    sys.stderr.write(f\"[colab] Session '{sess}' not found.\\n\")\n"
+        "    sys.exit(1)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    prune_bin.chmod(0o755)
+    sb_prune = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(prune_bin),
+            auto_proxy=False,
+            keep_alive=False,
+            reuse_session=True,
+        ),
+        tmp_path / "prune_work",
+    )
+    res_prune = sb_prune.run("print('x')", timeout_sec=10)
+    sb_prune.close()
+    assert res_prune.returncode == -1
+    srv_after = json.loads(server_state_path.read_text(encoding="utf-8"))
+    # Both provisioned VMs (attempt 0 and attempt 1) had their friendly names pruned by 0.8.1
+    # AND were stopped via their backend endpoints!
+    assert srv_after["live"] == [], f"Leaked live VMs after 0.8.1 prune: {srv_after}"
+    assert "m-s-live-1" in srv_after["stop_calls"]
+    assert "m-s-live-2" in srv_after["stop_calls"]
+
+    # Also test stop_named_session and _finalize_colab_cli_state endpoint fallback directly
+    server_state_path.write_text(
+        json.dumps({"live": ["m-s-direct-9", "m-s-final-8"], "stop_calls": []}),
+        encoding="utf-8",
+    )
+    cfg_direct = ColabCliConfig(
+        colab_binary=str(prune_bin),
+        auto_proxy=False,
+        state_file=str(tmp_path / "empty_direct.json"),
+    )
+    assert ColabCliSandbox.stop_named_session(
+        cfg_direct, "pruned-friendly", fallback_endpoint="m-s-direct-9"
+    ) is True
+    # Already-absent endpoint returns True too
+    assert ColabCliSandbox.stop_named_session(
+        cfg_direct, "pruned-friendly", fallback_endpoint="m-s-absent-7"
+    ) is True
+    sb_fin = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(prune_bin), auto_proxy=False, keep_alive=False),
+        tmp_path / "fin_work",
+    )
+    sb_fin._pending_stop_sessions.append("pruned-fin")
+    sb_fin._session_endpoints["pruned-fin"] = "m-s-final-8"
+    _finalize_colab_cli_state(sb_fin._cleanup_state)
+    srv_fin = json.loads(server_state_path.read_text(encoding="utf-8"))
+    assert srv_fin["live"] == []
+    assert "m-s-direct-9" in srv_fin["stop_calls"]
+    assert "m-s-final-8" in srv_fin["stop_calls"]
+
+    # ------------------------------------------------------------------
+    # P1-4: KeyboardInterrupt during `colab new` records pending stop &
+    #       preserves ephemeral sessions.json until stop succeeds
+    # ------------------------------------------------------------------
+    sb_ki = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(prune_bin), auto_proxy=False, keep_alive=False),
+        tmp_path / "ki_work",
+    )
+    assert sb_ki._state_file is not None
+    ki_sf = sb_ki._state_file
+
+    def _ki_run_colab(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            s_nm = sub_args[sub_args.index("-s") + 1]
+            ki_sf.write_text(
+                json.dumps({s_nm: {"name": s_nm, "endpoint": "m-s-ki-77"}}),
+                encoding="utf-8",
+            )
+            raise KeyboardInterrupt("simulated Ctrl-C right after colab new wrote state")
+        return subprocess.CompletedProcess(sub_args, 1, "", "503 Service Unavailable")
+
+    monkeypatch.setattr(sb_ki, "_run_colab", _ki_run_colab)
+    with pytest.raises(KeyboardInterrupt):
+        sb_ki._ensure_session()
+    assert len(sb_ki._pending_stop_sessions) == 1
+    ki_sess = sb_ki._pending_stop_sessions[0]
+    assert sb_ki._session_endpoints.get(ki_sess) == "m-s-ki-77"
+    # If stop fails during close(), ephemeral sessions.json MUST be preserved!
+    sb_ki.close()
+    assert ki_sf.is_file(), "Ephemeral sessions.json must survive failed stop after KeyboardInterrupt"
+    # Now allow stop to succeed -> VM stopped and ephemeral state file removed cleanly
+    monkeypatch.setattr(
+        sb_ki,
+        "_run_colab",
+        lambda sub_args, **_kw: subprocess.CompletedProcess(sub_args, 0, "", ""),
+    )
+    sb_ki.close()
+    assert sb_ki._pending_stop_sessions == []
+    assert not ki_sf.exists()
+
+    # ------------------------------------------------------------------
+    # P1-5: Missing upload paths containing "expired"/"pruned" MUST NOT
+    #       kill a healthy owned VM
+    # ------------------------------------------------------------------
+    sb_up = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(prune_bin), auto_proxy=False, keep_alive=False),
+        tmp_path / "up_work",
+    )
+    monkeypatch.setattr(
+        sb_up,
+        "_list_session_entries",
+        lambda **_kw: [("rc-healthy", "m-s-ok1", "A100")],
+    )
+    assert (
+        sb_up._confirm_upload_session_lost(
+            "rc-healthy",
+            "[colab] upload failed: file or directory not found: /content/pruned_expired/session expired.bin",
+        )
+        is False
+    )
+    assert (
+        sb_up._confirm_upload_session_lost(
+            "rc-healthy",
+            "[colab] local file '/tmp/pruned_expired_weights.pt' not found.",
+        )
+        is False
+    )
+    assert (
+        sb_up._confirm_upload_session_lost(
+            "rc-healthy",
+            "[colab] upload failed: runtime expired on backend",
+        )
+        is True
+    )
+    assert (
+        sb_up._confirm_upload_session_lost(
+            "rc-healthy",
+            "[colab] upload failed: session pruned by controller",
+        )
+        is True
+    )
+
+    # ------------------------------------------------------------------
+    # P1-7: Email hint exact matching in colab_sandbox._discover_drive_mounts
+    # ------------------------------------------------------------------
+    d_home = tmp_path / "drive_home"
+    joann = d_home / "Library" / "CloudStorage" / "GoogleDrive-joann@example.org" / "My Drive"
+    ann = d_home / "Library" / "CloudStorage" / "GoogleDrive-ann@example.org" / "My Drive"
+    joann.mkdir(parents=True)
+    # Only joann exists: strict ann@example.org MUST NOT misroute to joann!
+    assert (
+        _discover_drive_mounts(home=d_home, account_hint="ann@example.org", strict_hint=True)
+        == []
+    )
+    assert (
+        _discover_drive_mounts(home=d_home, account_hint="ann@", strict_hint=True)
+        == []
+    )
+    ann.mkdir(parents=True)
+    found_ann = _discover_drive_mounts(
+        home=d_home, account_hint="ann@example.org", strict_hint=True
+    )
+    assert found_ann == [ann]
+    # Non-email partial hint still matches substring
+    found_partial = _discover_drive_mounts(
+        home=d_home, account_hint="example.org", strict_hint=True
+    )
+    assert set(found_partial) == {ann, joann}
+
+    # ------------------------------------------------------------------
+    # P1-9: ACPClient relative binary, symlink -> agy detection, and
+    #       process-group teardown without stream.close() deadlock
+    # ------------------------------------------------------------------
+    real_agy_dir = tmp_path / "real_bin"
+    real_agy_dir.mkdir()
+    real_agy = real_agy_dir / "agy"
+    grandchild_pid_file = tmp_path / "acp_grandchild.pid"
+    real_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        f"PIDF = {str(grandchild_pid_file)!r}\n"
+        "# Spawn grandchild inheriting stdout/stderr pipes to test killpg + non-deadlocking close\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "open(PIDF, 'w').write(str(gc.pid))\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    rid = msg.get('id')\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'ok': True}}), flush=True)\n"
+        "    elif m == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's1'}}), flush=True)\n"
+        "    elif m == 'session/close':\n"
+        "        # Exit leader cleanly while grandchild is STILL alive holding pipes!\n"
+        "        sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    real_agy.chmod(0o755)
+    rel_dir = tmp_path / "rel_cwd"
+    rel_dir.mkdir()
+    symlink_bin = rel_dir / "custom_wrapper_link"
+    symlink_bin.symlink_to(real_agy)
+
+    monkeypatch.chdir(rel_dir)
+    acp_rel = ACPClient(
+        ACPConfig(agent="./custom_wrapper_link", cwd=str(rel_dir), transport="auto")
+    )
+    assert acp_rel._is_agy_agent() is True
+    assert acp_rel._is_stdio_mode() is True
+    with pytest.raises(RuntimeError, match="cannot use transport='acpx'"):
+        acp_rel._guard_acpx_for_agy()
+    # Launching relative symlink MUST NOT fail with FileNotFoundError even after cwd switches to iso_cwd
+    acp_rel._ensure_stdio_proc()
+    assert acp_rel._stdio_agy_home is not None
+    assert acp_rel._stdio_agy_cwd is not None
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    t_close0 = time.monotonic()
+    acp_rel.close()
+    assert time.monotonic() - t_close0 < 8.0, "ACPClient.close() deadlocked on stream.close()"
+    # Verify grandchild was killed by killpg(SIGKILL)
+    dead = False
+    for _ in range(30):
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            dead = True
+            break
+    assert dead, f"ACPClient.close() leaked grandchild PID {gc_pid}"
+
+    # ------------------------------------------------------------------
+    # P1-13: ssh_sandbox RC_SSH_RUN_TAG + single-call unconditional sweep,
+    #        and unconditional killpg(SIGKILL) in Colab runners
+    # ------------------------------------------------------------------
+    ssh_cmds: list[str] = []
+    sb_ssh_p13 = SshRemoteSandbox(
+        SshRemoteConfig(host="fake-host", user="u", isolate_network=False),
+        tmp_path / "ssh_p13",
+    )
+    monkeypatch.setattr(sb_ssh_p13, "_scp_upload", lambda *_a, **_kw: True)
+
+    def _rec_ssh(command: str, *, timeout_sec: int | None = None) -> _SshResult:
+        ssh_cmds.append(command)
+        return _SshResult(0, "primary_metric: 0.77\n", "", timed_out=False)
+
+    monkeypatch.setattr(sb_ssh_p13, "_ssh_run", _rec_ssh)
+    res_ssh_p13 = sb_ssh_p13.run("print('ok')", timeout_sec=30)
+    assert res_ssh_p13.returncode == 0
+    # Exactly 3 SSH calls: mkdir, exec, single combined sweep+rm (zero extra round-trips!)
+    assert len(ssh_cmds) == 3, f"Expected 3 SSH calls, got {len(ssh_cmds)}: {ssh_cmds}"
+    exec_cmd, cleanup_cmd = ssh_cmds[1], ssh_cmds[2]
+    m_tag = re.search(r"RC_SSH_RUN_TAG=(rc-[0-9a-f]+)", exec_cmd)
+    assert m_tag is not None, f"Missing RC_SSH_RUN_TAG in exec_cmd: {exec_cmd}"
+    run_tag = m_tag.group(1)
+    assert "/proc/[0-9]*" in cleanup_cmd
+    assert "$d/cwd" in cleanup_cmd
+    assert "$d/environ" in cleanup_cmd
+    assert f"RC_SSH_RUN_TAG={run_tag}" in cleanup_cmd
+    assert "export RC_SSH_RUN_TAG" not in cleanup_cmd
+    assert "rm -rf" in cleanup_cmd
+    assert cleanup_cmd.index("kill -KILL") < cleanup_cmd.index("rm -rf")
+
+    # Verify _build_inline_subproc_source kills grandchild after clean leader exit & has except BaseException
+    gc_inline_pid = tmp_path / "inline_gc.pid"
+    inline_src = ColabCliSandbox._build_inline_subproc_source(
+        repr(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import subprocess, sys\n"
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"open({str(gc_inline_pid)!r}, 'w').write(str(p.pid))\n"
+                ),
+            ]
+        ),
+        exit_marker="__RC_TEST_EXIT__",
+        remote_timeout_sec=30,
+    )
+    assert "except BaseException:" in inline_src
+    cp_in = subprocess.run(
+        [sys.executable, "-c", inline_src],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert cp_in.returncode == 0
+    assert "__RC_TEST_EXIT__:0" in cp_in.stdout
+    in_pid = int(gc_inline_pid.read_text(encoding="utf-8").strip())
+    in_dead = False
+    for _ in range(30):
+        try:
+            os.kill(in_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            in_dead = True
+            break
+    assert in_dead, f"Inline runner leaked grandchild PID {in_pid}"
+
+    # Verify _build_remote_runner_source and COLAB_WORKER_TEMPLATE._run_subproc unconditionally killpg(SIGKILL)
+    rem_src = _build_remote_runner_source(
+        bundle_remote_path="/tmp/b.tar.gz",
+        remote_run_dir="/tmp/r",
+        entry_point="main.py",
+        args=[],
+        env_vars={},
+        timeout_sec=30,
+    )
+    assert "finally:\n        try:\n            os.killpg(proc.pid, signal.SIGKILL)" in rem_src
+    assert "finally:\n        try:\n            os.killpg(proc.pid, signal.SIGKILL)" in COLAB_WORKER_TEMPLATE

@@ -15,6 +15,7 @@ Enforces four invariants:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import importlib.util
@@ -238,6 +239,22 @@ def verify_candidate_invariants(
     """Mechanically enforce parameter cap, shape, finiteness, and strict prefix causality."""
     import torch
 
+    with torch.random.fork_rng():
+        return _verify_candidate_invariants_impl(
+            cls_fn,
+            max_params=max_params,
+            atol=atol,
+        )
+
+
+def _verify_candidate_invariants_impl(
+    cls_fn: Any,
+    *,
+    max_params: int = MAX_CANDIDATE_PARAMS,
+    atol: float = CAUSALITY_ATOL,
+) -> dict[str, Any]:
+    import torch
+
     torch.manual_seed(0)
     net = cls_fn().eval()
     total_params = sum(int(p.numel()) for p in net.parameters())
@@ -306,7 +323,8 @@ def verify_candidate_invariants(
                     raise RuntimeError(
                         f"meta T={meta_len} output shape {tuple(out_meta.shape)} != {(bsz, meta_len, 20, 8)}"
                     )
-                out_meta.mean().backward()
+                if out_meta.requires_grad:
+                    out_meta.mean().backward()
                 net_meta.zero_grad(set_to_none=True)
     except Exception as exc:
         err_text = str(exc)
@@ -337,6 +355,12 @@ def verify_candidate_invariants(
     demo_mask = torch.zeros(bsz, seq_len, dtype=torch.bool)
     demo_mask[:, :5] = True
 
+    def _clone_state_dict(sd: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: (v.detach().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in sd.items()
+        }
+
     def _check_causality(
         model: Any,
         *,
@@ -346,15 +370,16 @@ def verify_candidate_invariants(
         max_p = 0.0
         max_t = 0.0
         pert_inputs: list[tuple[int, Any, Any, Any]] = []
-        for t_cut in (1, 5, 11):
-            torch.manual_seed(100 + t_cut)
-            vis_p = vis.clone()
-            st_p = states.clone()
-            dm_p = demo_mask.clone()
-            vis_p[:, t_cut:] = torch.randn_like(vis_p[:, t_cut:]) * 50.0 + 25.0
-            st_p[:, t_cut:] = torch.randn_like(st_p[:, t_cut:]) * 50.0 - 25.0
-            dm_p[:, t_cut:] = ~dm_p[:, t_cut:]
-            pert_inputs.append((t_cut, vis_p, st_p, dm_p))
+        with torch.random.fork_rng():
+            for t_cut in (1, 5, 11):
+                torch.manual_seed(100 + t_cut)
+                vis_p = vis.clone()
+                st_p = states.clone()
+                dm_p = demo_mask.clone()
+                vis_p[:, t_cut:] = torch.randn_like(vis_p[:, t_cut:]) * 50.0 + 25.0
+                st_p[:, t_cut:] = torch.randn_like(st_p[:, t_cut:]) * 50.0 - 25.0
+                dm_p[:, t_cut:] = ~dm_p[:, t_cut:]
+                pert_inputs.append((t_cut, vis_p, st_p, dm_p))
 
         model.eval()
         with torch.no_grad():
@@ -401,10 +426,10 @@ def verify_candidate_invariants(
             # Verify strict prefix causality in `.train()` mode with identical RNG seed and
             # restored state_dict snapshot so Dropout masks align identically while BatchNorm1d /
             # InstanceNorm1d / train-only future-peeking ops are caught immediately.
-            snap = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            snap = _clone_state_dict(model.state_dict())
             model.train()
             try:
-                with torch.no_grad():
+                with torch.random.fork_rng(), torch.no_grad():
                     torch.manual_seed(12345)
                     out_full_tr = model(vis, states, demo_mask)
                     if not bool(torch.isfinite(out_full_tr).all().item()):
@@ -412,7 +437,7 @@ def verify_candidate_invariants(
                             f"NON_FINITE_OUTPUT ({stage_label}, train): CandidateMemoryPolicy emitted NaN/Inf"
                         )
                     for t_cut, vis_p, st_p, dm_p in pert_inputs:
-                        model.load_state_dict(snap)
+                        model.load_state_dict(_clone_state_dict(snap))
                         model.train()
                         torch.manual_seed(12345)
                         out_pert_tr = model(vis_p, st_p, dm_p)
@@ -426,7 +451,7 @@ def verify_candidate_invariants(
                             )
                         max_p = max(max_p, pert_tr_diff)
             finally:
-                model.load_state_dict(snap)
+                model.load_state_dict(_clone_state_dict(snap))
                 model.eval()
         return max_p, max_t
 
@@ -435,25 +460,29 @@ def verify_candidate_invariants(
     # Post-step + zero-weight nudge causality check: catches zero-initialized
     # non-causal gates/projections/slices (`ZeroInitLeaky`) and BatchNorm/train-mode
     # leakage after parameter updates without corrupting valid non-zero constrained
-    # parameters (e.g. small positive temperatures/scales).
-    torch.manual_seed(7)
-    net_probe = cls_fn()
-    with torch.no_grad():
-        for param in net_probe.parameters():
-            if param.is_floating_point():
-                zero_mask = param.abs() < 1e-8
-                if bool(zero_mask.any().item()):
-                    param[zero_mask] = torch.randn_like(param)[zero_mask] * 0.02
-    net_probe.train()
-    probe_opt = torch.optim.AdamW(net_probe.parameters(), lr=1e-2)
-    probe_target = torch.randn(bsz, seq_len, 20, 8, dtype=torch.float32)
-    for _step in range(2):
-        probe_opt.zero_grad(set_to_none=True)
-        probe_out = net_probe(vis, states, demo_mask)
-        probe_loss = torch.nn.functional.mse_loss(probe_out, probe_target)
-        probe_loss.backward()
-        probe_opt.step()
-    post_p, post_t = _check_causality(net_probe, stage_label="post_step")
+    # parameters (e.g. small positive temperatures/scales) or frozen parameters.
+    with torch.random.fork_rng():
+        torch.manual_seed(7)
+        net_probe = cls_fn()
+        trainable_params = [p for p in net_probe.parameters() if p.requires_grad]
+        with torch.no_grad():
+            for param in trainable_params:
+                if param.is_floating_point():
+                    zero_mask = param.abs() < 1e-8
+                    if bool(zero_mask.any().item()):
+                        param[zero_mask] = torch.randn_like(param)[zero_mask] * 0.02
+        net_probe.train()
+        if trainable_params:
+            probe_opt = torch.optim.AdamW(trainable_params, lr=1e-2)
+            probe_target = torch.randn(bsz, seq_len, 20, 8, dtype=torch.float32)
+            for _step in range(2):
+                probe_opt.zero_grad(set_to_none=True)
+                probe_out = net_probe(vis, states, demo_mask)
+                probe_loss = torch.nn.functional.mse_loss(probe_out, probe_target)
+                if probe_loss.requires_grad:
+                    probe_loss.backward()
+                    probe_opt.step()
+        post_p, post_t = _check_causality(net_probe, stage_label="post_step")
     max_pert_diff = max(max_pert_diff, post_p)
     max_trunc_diff = max(max_trunc_diff, post_t)
 
@@ -465,7 +494,8 @@ def verify_candidate_invariants(
     net.train()
     t_bench0 = time.perf_counter()
     out_bench = net(vis_bench, st_bench, dm_bench)
-    out_bench.mean().backward()
+    if out_bench.requires_grad:
+        out_bench.mean().backward()
     fw_bw_ms = (time.perf_counter() - t_bench0) * 1000.0
     net.zero_grad(set_to_none=True)
     if fw_bw_ms > MAX_CPU_FW_BW_MS:
@@ -906,22 +936,27 @@ print(json.dumps({{"proxy_sr": sr, "infer_ms": ims, "episodes": len(outcomes), "
         import signal
         try:
             os.killpg(server_proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         except Exception:
             pass
         try:
             server_proc.wait(timeout=10)
         except Exception:
+            pass
+        try:
+            os.killpg(server_proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
             try:
-                os.killpg(server_proc.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    server_proc.kill()
-                except Exception:
-                    pass
-            try:
-                server_proc.wait(timeout=5)
+                server_proc.kill()
             except Exception:
                 pass
+        try:
+            server_proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:

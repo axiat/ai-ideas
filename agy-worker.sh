@@ -152,6 +152,22 @@ PY
 # gap+60 seconds is stale. A lock without a pid is cleared only by age.
 stamp="$launch_root/tmp/agy.last-launch"
 lockd="$launch_root/tmp/agy.launch.lock"
+lock_held=0
+iso_home=""
+cleanup() {
+  if [ "$lock_held" -eq 1 ] && [ -n "${lockd:-}" ]; then
+    rm -rf "$lockd"
+    lock_held=0
+  fi
+  if [ -n "${iso_home:-}" ]; then
+    rm -rf "$iso_home"
+    iso_home=""
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 if [ "$gap" -gt 0 ]; then
   mkdir -p "$launch_root/tmp"
   while ! mkdir "$lockd" 2>/dev/null; do
@@ -165,8 +181,8 @@ if [ "$gap" -gt 0 ]; then
     fi
     sleep 1
   done
+  lock_held=1
   echo $$ > "$lockd/pid"
-  trap 'rm -rf "$lockd"' EXIT
   now=$(date +%s); last=$(launch_stamp read)
   case "$last" in ''|*[!0-9]*) last=0 ;; esac
   wait_s=$(( last + gap - now ))
@@ -180,7 +196,41 @@ if [ "$gap" -gt 0 ]; then
     exit 1
   fi
   rm -rf "$lockd"
-  trap - EXIT
+  lock_held=0
+fi
+
+# Create a private 0700 isolated HOME containing only OAuth symlinks so
+# `agy --dangerously-skip-permissions` never inherits host ~/.gemini/GEMINI.md,
+# plugins, hooks, or metered vendor API keys.
+tmp_base="${TMPDIR:-/tmp}"
+tmp_base="${tmp_base%/}"
+iso_home=$(umask 077 && mktemp -d "${tmp_base}/agy-worker-home.XXXXXX") || {
+  echo "agy-worker: cannot create isolated HOME" >&2
+  exit 1
+}
+chmod 700 "$iso_home"
+mkdir -m 700 "$iso_home/.gemini"
+mkdir -m 700 "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config"
+chmod 700 "$iso_home/.gemini" "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config"
+host_home="${HOME:-}"
+if [ -z "$host_home" ]; then
+  host_home="$(python3 -c 'import pathlib; print(pathlib.Path.home())' 2>/dev/null || true)"
+fi
+if [ -n "$host_home" ]; then
+  for auth_fname in \
+    antigravity-oauth-token \
+    oauth_creds.json \
+    gemini-credentials.json \
+    google_accounts.json \
+    installation_id; do
+    for rel_dir in ".gemini" ".gemini/antigravity-cli"; do
+      src_fp="$host_home/$rel_dir/$auth_fname"
+      dst_fp="$iso_home/$rel_dir/$auth_fname"
+      if [ -e "$src_fp" ] && [ ! -e "$dst_fp" ]; then
+        ln -s "$src_fp" "$dst_fp" 2>/dev/null || true
+      fi
+    done
+  done
 fi
 
 # AGY_OUT_HINT changes the allowed output location while retaining the launch
@@ -193,6 +243,10 @@ pre="Repository root (absolute path): ${repo}. The current working directory is 
 cd "$repo" || { echo "agy-worker: cannot enter repository root $repo" >&2; exit 1; }
 agy_args=(--dangerously-skip-permissions --disable-slash-commands --model "$model" --add-dir "$repo" --print-timeout "$ptimeout")
 [ -n "$effort" ] && agy_args+=(--effort "$effort")
-exec agy "${agy_args[@]}" -p "${pre}
+unset GEMINI_API_KEY GOOGLE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY CODEX_API_KEY OPENALEX_API_KEY
+rc=0
+HOME="$iso_home" agy "${agy_args[@]}" -p "${pre}
 
-${prompt}"
+${prompt}" || rc=$?
+cleanup
+exit "$rc"

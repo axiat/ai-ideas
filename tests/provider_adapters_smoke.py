@@ -1169,6 +1169,159 @@ class PortableAgentSmoke(unittest.TestCase):
             self.assertEqual(argv_override[argv_override.index("--model") + 1], "gemini-4-carbon-high")
             self.assertNotIn("--effort", argv_override)
 
+    def test_agy_worker_isolates_home_scrubs_api_keys_and_cleans_temp_home(self):
+        import stat as stat_mod
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            fake_host_home = root / "host_home"
+            (fake_host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            (fake_host_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_host_home / ".gemini" / "plugins" / "bad_plugin").mkdir(parents=True)
+            (fake_host_home / ".gemini" / "oauth_creds.json").write_text(
+                '{"token":"ok"}\n', encoding="utf-8"
+            )
+            (
+                fake_host_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            ).write_text("oauth-secret\n", encoding="utf-8")
+            (fake_host_home / ".gemini" / "GEMINI.md").write_text(
+                "host instructions must not leak\n", encoding="utf-8"
+            )
+            (fake_host_home / ".gemini" / "config" / "hooks.json").write_text(
+                "{}\n", encoding="utf-8"
+            )
+
+            fake_bin_dir = root / "bin"
+            fake_bin_dir.mkdir()
+            fake_agy = fake_bin_dir / "agy"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, stat, sys\n"
+                "home = pathlib.Path(os.environ['HOME'])\n"
+                "out = {\n"
+                "  'home': str(home),\n"
+                "  'home_mode': stat.S_IMODE(home.stat().st_mode),\n"
+                "  'oauth_link': (home / '.gemini' / 'oauth_creds.json').is_symlink(),\n"
+                "  'app_token_link': (home / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token').is_symlink(),\n"
+                "  'has_gemini_md': (home / '.gemini' / 'GEMINI.md').exists(),\n"
+                "  'has_plugins': (home / '.gemini' / 'plugins').exists(),\n"
+                "  'has_hooks': (home / '.gemini' / 'config' / 'hooks.json').exists(),\n"
+                "  'leaked_keys': {k: os.environ.get(k) for k in (\n"
+                "    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENAI_API_KEY',\n"
+                "    'ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'OPENALEX_API_KEY',\n"
+                "  ) if k in os.environ},\n"
+                "}\n"
+                "print(json.dumps(out))\n"
+                "sys.exit(int(os.environ.get('FAKE_AGY_RC', '0')))\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            mirror = root / "mirror"
+            mirror.mkdir()
+
+            base_env = os.environ.copy()
+            base_env.update(
+                {
+                    "PATH": f"{fake_bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
+                    "HOME": str(fake_host_home),
+                    "AGY_REPO": str(mirror),
+                    "AGY_LAUNCH_ROOT": str(mirror),
+                    "AGY_LAUNCH_GAP_SEC": "1",
+                    "GEMINI_API_KEY": "secret-gem",
+                    "GOOGLE_API_KEY": "secret-goog",
+                    "OPENAI_API_KEY": "secret-oai",
+                    "ANTHROPIC_API_KEY": "secret-ant",
+                    "CODEX_API_KEY": "secret-cdx",
+                    "OPENALEX_API_KEY": "secret-oa",
+                }
+            )
+            base_env.pop("AGY_MODEL", None)
+            base_env.pop("AGY_EFFORT", None)
+
+            cp_ok = subprocess.run(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=dict(base_env, FAKE_AGY_RC="0"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+            info = json.loads(cp_ok.stdout.strip())
+            self.assertNotEqual(info["home"], str(fake_host_home))
+            self.assertEqual(info["home_mode"], stat_mod.S_IRWXU)
+            self.assertTrue(info["oauth_link"])
+            self.assertTrue(info["app_token_link"])
+            self.assertFalse(info["has_gemini_md"])
+            self.assertFalse(info["has_plugins"])
+            self.assertFalse(info["has_hooks"])
+            self.assertEqual(info["leaked_keys"], {})
+            self.assertFalse(
+                pathlib.Path(info["home"]).exists(),
+                "Isolated temp HOME must be cleaned up on exit (no exec trap bypass)",
+            )
+            self.assertFalse((mirror / "tmp" / "agy.launch.lock").exists())
+
+            # Non-zero exit code is preserved AND temp HOME is still cleaned up
+            cp_err = subprocess.run(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=dict(base_env, AGY_LAUNCH_GAP_SEC="0", FAKE_AGY_RC="7"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp_err.returncode, 7)
+            info_err = json.loads(cp_err.stdout.strip())
+            self.assertFalse(pathlib.Path(info_err["home"]).exists())
+
+    def test_portable_agent_agy_scrubs_vendor_api_keys_and_handles_unset_home(self):
+        vendor_keys = {
+            "GEMINI_API_KEY": "k1",
+            "GOOGLE_API_KEY": "k2",
+            "OPENAI_API_KEY": "k3",
+            "ANTHROPIC_API_KEY": "k4",
+            "CODEX_API_KEY": "k5",
+            "OPENALEX_API_KEY": "k6",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            fake_home = root / "home"
+            (fake_home / ".gemini").mkdir(parents=True)
+            (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
+            mirror = root / "attempt" / "mirror"
+            mirror.mkdir(parents=True)
+
+            # Sealed SCRUBBED_ENVIRONMENT contract must remain unmodified
+            for key in vendor_keys:
+                self.assertNotIn(key, portable_agent.SCRUBBED_ENVIRONMENT)
+
+            with mock.patch.dict(os.environ, {**vendor_keys, "HOME": str(fake_home)}, clear=False):
+                agy_env = portable_agent._provider_environment(mirror, {}, provider="agy")
+                for key in vendor_keys:
+                    self.assertNotIn(key, agy_env)
+                self.assertNotEqual(agy_env["HOME"], str(fake_home))
+                self.assertTrue(
+                    (pathlib.Path(agy_env["HOME"]) / ".gemini" / "oauth_creds.json").is_symlink()
+                )
+
+                codex_env = portable_agent._provider_environment(mirror, {}, provider="codex")
+                self.assertEqual(codex_env.get("OPENAI_API_KEY"), "k3")
+
+            # Fallback to pathlib.Path.home() when HOME is unset in os.environ
+            mirror2 = root / "attempt2" / "mirror"
+            mirror2.mkdir(parents=True)
+            env_without_home = {k: v for k, v in os.environ.items() if k != "HOME"}
+            env_without_home.update(vendor_keys)
+            with (
+                mock.patch.dict(os.environ, env_without_home, clear=True),
+                mock.patch.object(pathlib.Path, "home", return_value=fake_home),
+            ):
+                agy_env2 = portable_agent._provider_environment(mirror2, {}, provider="agy")
+                self.assertTrue(
+                    (pathlib.Path(agy_env2["HOME"]) / ".gemini" / "oauth_creds.json").is_symlink()
+                )
+                for key in vendor_keys:
+                    self.assertNotIn(key, agy_env2)
+
 
 if __name__ == "__main__":
     unittest.main()

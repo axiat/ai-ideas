@@ -111,8 +111,10 @@ _SESSION_LOST_UPLOAD_TOKENS = (
     "401 client error",
     "404 client error",
     "404 not found",
-    "pruned",
-    "expired",
+    "session pruned",
+    "session expired",
+    "runtime expired",
+    "token expired",
     "connection was lost",
 )
 _NEW_RECONCILE_TOKENS = (
@@ -182,6 +184,29 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
     return {ep for name, ep, _hw in _parse_session_entries(clean_stdout) if name == "?"}
 
 
+_COLAB_SECRET_RE = re.compile(
+    r"("
+    r"(?<![A-Za-z0-9_-])(?:colab-runtime-proxy-token|access_token)\s*[:=]\s*"
+    r"|[?&]token="
+    r"|(?<![A-Za-z0-9_-])x-colab-runtime-proxy-token\s*:\s*"
+    r")([^&\s\"'<>)}\],]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_colab_secrets(text: str | None) -> str:
+    """Redact Colab runtime proxy tokens and OAuth/query tokens from logs and results."""
+    if not text:
+        return ""
+    return _COLAB_SECRET_RE.sub(r"\1[REDACTED]", str(text))
+
+
+def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
+    if "/unassign/" in diag_lower:
+        return False
+    return f"session '{sess_name.lower()}' not found" in diag_lower
+
+
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
     if f"session '{sess_name.lower()}' not found" in diag_lower:
         return True
@@ -220,8 +245,8 @@ def _decode_timeout_stream(data: str | bytes | None) -> str:
     if data is None:
         return ""
     if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return str(data)
+        return _redact_colab_secrets(data.decode("utf-8", errors="replace"))
+    return _redact_colab_secrets(str(data))
 
 
 def _combine_colab_diag(stdout: str | None, stderr: str | None, *, max_chars: int = 400) -> str:
@@ -242,7 +267,7 @@ def _combine_colab_diag(stdout: str | None, stderr: str | None, *, max_chars: in
         parts.append(err_raw)
     if out_clean and out_clean not in err_raw:
         parts.append(out_clean)
-    combined = "\n".join(parts).strip()
+    combined = _redact_colab_secrets("\n".join(parts).strip())
     if max_chars > 0 and len(combined) > max_chars:
         return combined[-max_chars:]
     return combined
@@ -294,9 +319,47 @@ def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
     return isinstance(sessions, dict) and sess_name in sessions
 
 
+def _read_session_endpoint_from_state_file(
+    state_file: Path | None, sess_name: str
+) -> str | None:
+    """Read backend `endpoint` for *sess_name* from `colab-cli`'s `sessions.json`."""
+    if not sess_name:
+        return None
+    target = (
+        state_file
+        if state_file is not None
+        else (Path.home() / ".config" / "colab-cli" / "sessions.json")
+    )
+    try:
+        if not target.is_file():
+            return None
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(sess_name)
+    if not isinstance(entry, dict):
+        sessions = data.get("sessions")
+        if isinstance(sessions, dict):
+            entry = sessions.get(sess_name)
+    if isinstance(entry, dict):
+        ep = entry.get("endpoint")
+        if isinstance(ep, str) and ep.strip():
+            ep_clean = ep.strip()
+            try:
+                validate_colab_session_name(ep_clean)
+                return ep_clean
+            except ValueError:
+                return None
+    return None
+
+
 def _is_session_lost_upload(sess_name: str, diag_lower: str) -> bool:
     if f"session '{sess_name.lower()}' not found" in diag_lower:
         return True
+    if _is_ambiguous_upload_not_found(diag_lower):
+        return False
     return any(tok in diag_lower for tok in _SESSION_LOST_UPLOAD_TOKENS)
 
 
@@ -492,6 +555,8 @@ def _build_remote_runner_source(
         "        rc = -1\n"
         "        try:\n"
         "            os.killpg(proc.pid, signal.SIGTERM)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
         "        except Exception:\n"
         "            pass\n"
         "        try:\n"
@@ -500,6 +565,8 @@ def _build_remote_runner_source(
         "            pass\n"
         "        try:\n"
         "            os.killpg(proc.pid, signal.SIGKILL)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
         "        except Exception:\n"
         "            pass\n"
         "        try:\n"
@@ -509,6 +576,8 @@ def _build_remote_runner_source(
         "    except BaseException:\n"
         "        try:\n"
         "            os.killpg(proc.pid, signal.SIGKILL)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
         "        except Exception:\n"
         "            pass\n"
         "        try:\n"
@@ -516,6 +585,13 @@ def _build_remote_runner_source(
         "        except Exception:\n"
         "            pass\n"
         "        raise\n"
+        "    finally:\n"
+        "        try:\n"
+        "            os.killpg(proc.pid, signal.SIGKILL)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
+        "        except Exception:\n"
+        "            pass\n"
         "    t_out.join(timeout=5)\n"
         "    t_err.join(timeout=5)\n"
         "    elapsed = round(time.monotonic() - t0, 3)\n"
@@ -540,6 +616,7 @@ class _ColabCleanupState:
     owns_session: bool = False
     pending_stop_sessions: list[str] = field(default_factory=list)
     pending_stop_state_files: dict[str, Path | None] = field(default_factory=dict)
+    session_endpoints: dict[str, str] = field(default_factory=dict)
     ephemeral_state_files_to_clean: set[Path] = field(default_factory=set)
 
 
@@ -549,6 +626,7 @@ def _stop_session_for_state(
     *,
     timeout_sec: float = 45.0,
     state_file_override: object = _UNSET_STATE,
+    _allow_endpoint_fallback: bool = True,
 ) -> bool:
     colab_bin = state.colab_bin
     if not colab_bin:
@@ -558,11 +636,18 @@ def _stop_session_for_state(
         if state_file_override is _UNSET_STATE
         else state_file_override
     )
+    eff_state_path = eff_state if isinstance(eff_state, Path) else None
+    fallback_ep = (
+        state.session_endpoints.get(sess)
+        or _read_session_endpoint_from_state_file(eff_state_path, sess)
+        if _allow_endpoint_fallback
+        else None
+    )
     cmd = [
         *ColabCliSandbox._base_global_args(
             colab_bin,
             state.config,
-            state_file=eff_state if isinstance(eff_state, Path) else None,
+            state_file=eff_state_path,
         ),
         "stop",
         "-s",
@@ -585,12 +670,13 @@ def _stop_session_for_state(
         logger.warning(
             "Failed to stop Colab session %s during finalization (%s). Manual cleanup: %s",
             sess,
-            exc,
+            _redact_colab_secrets(str(exc)),
             manual_cmd,
         )
         return False
-    diag = f"{cp.stdout}\n{cp.stderr}".strip()
-    if any(tok in diag.lower() for tok in _AUTH_PROMPT_TOKENS):
+    diag = _redact_colab_secrets(f"{cp.stdout}\n{cp.stderr}".strip())
+    diag_lower = diag.lower()
+    if any(tok in diag_lower for tok in _AUTH_PROMPT_TOKENS):
         logger.warning(
             "Failed to stop Colab session %s during finalization (not authenticated, rc=%d: %s). Manual cleanup: %s",
             sess,
@@ -599,7 +685,28 @@ def _stop_session_for_state(
             manual_cmd,
         )
         return False
-    if cp.returncode == 0 or _is_session_already_gone(sess, diag.lower()):
+    if cp.returncode == 0:
+        logger.info("Finalizer stopped Colab session %s", sess)
+        return True
+    if (
+        _allow_endpoint_fallback
+        and fallback_ep
+        and fallback_ep != sess
+        and _is_friendly_name_not_found(sess, diag_lower)
+    ):
+        logger.info(
+            "Finalizer stop for pruned Colab session %s returned not found; retrying via endpoint %s",
+            sess,
+            fallback_ep,
+        )
+        return _stop_session_for_state(
+            state,
+            fallback_ep,
+            timeout_sec=timeout_sec,
+            state_file_override=state_file_override,
+            _allow_endpoint_fallback=False,
+        )
+    if _is_session_already_gone(sess, diag_lower):
         logger.info("Finalizer stopped Colab session %s", sess)
         return True
     logger.warning(
@@ -781,6 +888,14 @@ class ColabCliSandbox:
         self._cleanup_state.pending_stop_state_files = value
 
     @property
+    def _session_endpoints(self) -> dict[str, str]:
+        return self._cleanup_state.session_endpoints
+
+    @_session_endpoints.setter
+    def _session_endpoints(self, value: dict[str, str]) -> None:
+        self._cleanup_state.session_endpoints = value
+
+    @property
     def _ephemeral_state_files_to_clean(self) -> set[Path]:
         return self._cleanup_state.ephemeral_state_files_to_clean
 
@@ -845,7 +960,7 @@ class ColabCliSandbox:
         except OSError as exc:
             return False, f"Failed to invoke Colab CLI: {exc}"
 
-        combined = f"{cp.stdout}\n{cp.stderr}".strip()
+        combined = _redact_colab_secrets(f"{cp.stdout}\n{cp.stderr}".strip())
         lower = combined.lower()
         if any(tok in lower for tok in _AUTH_PROMPT_TOKENS):
             proxy_prefix = f"HTTPS_PROXY={proxy_used} " if proxy_used else ""
@@ -867,7 +982,7 @@ class ColabCliSandbox:
             return False, f"Colab CLI check failed (rc={cp.returncode}): {combined[-400:]}"
 
         clean_out, _ = _clean_colab_stdout(cp.stdout)
-        summary = clean_out.strip() or "0 active sessions"
+        summary = _redact_colab_secrets(clean_out.strip()) or "0 active sessions"
         via = f", proxy={proxy_used}" if proxy_used else ""
         return True, f"Colab CLI ready ({colab_bin}{via}): {summary.splitlines()[0][:200]}"
 
@@ -892,7 +1007,7 @@ class ColabCliSandbox:
                 check=False,
             )
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": _redact_colab_secrets(str(exc))}
         clean_out, _ = _clean_colab_stdout(cp.stdout)
         combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
         if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
@@ -965,7 +1080,7 @@ class ColabCliSandbox:
                 check=False,
             )
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "email": "", "error": str(exc)}
+            return {"ok": False, "email": "", "error": _redact_colab_secrets(str(exc))}
         clean_out, _ = _clean_colab_stdout(cp.stdout)
         combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
         if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
@@ -995,12 +1110,20 @@ class ColabCliSandbox:
         return dict(res_ok)
 
     @classmethod
-    def stop_named_session(cls, config: ColabCliConfig, session_name: str) -> bool:
+    def stop_named_session(
+        cls,
+        config: ColabCliConfig,
+        session_name: str,
+        *,
+        fallback_endpoint: str | None = None,
+    ) -> bool:
         """Stop an explicitly named Colab session in the active session store.
 
         Returns True when `colab stop` succeeds or confirms the session is already absent,
         and False (with an actionable warning) when teardown fails so callers can preserve
-        the state file for retry.
+        the state file for retry. When stopping by friendly name returns `not found`
+        (e.g. after `google-colab-cli` pruned `sessions.json` on 401/404), falls back to
+        stopping by backend `fallback_endpoint` if known.
         """
         colab_bin = resolve_colab_binary(config.colab_binary)
         if not colab_bin or not session_name:
@@ -1009,6 +1132,12 @@ class ColabCliSandbox:
         env = build_colab_cli_env(config)
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
+        fb_ep: str | None = None
+        if isinstance(fallback_endpoint, str) and fallback_endpoint.strip():
+            fb_ep = fallback_endpoint.strip()
+            validate_colab_session_name(fb_ep)
+        else:
+            fb_ep = _read_session_endpoint_from_state_file(state_fp, session_name)
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "stop", "-s", session_name]
         manual_cmd = shlex.join(cmd)
         try:
@@ -1027,12 +1156,13 @@ class ColabCliSandbox:
             logger.warning(
                 "Failed to stop Colab session %s (%s). Manual cleanup: %s",
                 session_name,
-                exc,
+                _redact_colab_secrets(str(exc)),
                 manual_cmd,
             )
             return False
-        diag = f"{cp.stdout}\n{cp.stderr}".strip()
-        if any(tok in diag.lower() for tok in _AUTH_PROMPT_TOKENS):
+        diag = _redact_colab_secrets(f"{cp.stdout}\n{cp.stderr}".strip())
+        diag_lower = diag.lower()
+        if any(tok in diag_lower for tok in _AUTH_PROMPT_TOKENS):
             logger.warning(
                 "Failed to stop Colab session %s (not authenticated, rc=%d: %s). Manual cleanup: %s",
                 session_name,
@@ -1044,7 +1174,18 @@ class ColabCliSandbox:
         if cp.returncode == 0:
             logger.info("Stopped Colab session %s", session_name)
             return True
-        if _is_session_already_gone(session_name, diag.lower()):
+        if (
+            fb_ep
+            and fb_ep != session_name
+            and _is_friendly_name_not_found(session_name, diag_lower)
+        ):
+            logger.info(
+                "Colab session %s returned not found during stop; retrying via backend endpoint %s",
+                session_name,
+                fb_ep,
+            )
+            return cls.stop_named_session(config, fb_ep, fallback_endpoint=None)
+        if _is_session_already_gone(session_name, diag_lower):
             logger.info("Colab session %s already absent during stop (%s)", session_name, diag[-160:])
             return True
         logger.warning(
@@ -1171,14 +1312,67 @@ class ColabCliSandbox:
         if eff_ephem and isinstance(eff_state, Path):
             self._ephemeral_state_files_to_clean.add(eff_state)
 
+    def _capture_session_endpoint(
+        self,
+        sess_name: str,
+        *,
+        state_file_override: object = _UNSET_STATE,
+        entries: list[tuple[str, str, str]] | None = None,
+        query_cli_fallback: bool = True,
+    ) -> str | None:
+        """Capture backend `endpoint` for *sess_name* from `sessions.json` or `colab sessions`."""
+        if not sess_name:
+            return None
+        eff_state = (
+            self._state_file
+            if state_file_override is _UNSET_STATE
+            else state_file_override
+        )
+        eff_state_path = eff_state if isinstance(eff_state, Path) else None
+        ep = _read_session_endpoint_from_state_file(eff_state_path, sess_name)
+        if not ep and entries:
+            ep = next(
+                (e for n, e, _hw in entries if n == sess_name and e and e != "?"),
+                None,
+            )
+        if not ep and query_cli_fallback:
+            queried = self._list_session_entries(state_file_override=state_file_override)
+            if queried:
+                ep = next(
+                    (e for n, e, _hw in queried if n == sess_name and e and e != "?"),
+                    None,
+                )
+        if ep:
+            ep_clean = ep.strip()
+            try:
+                validate_colab_session_name(ep_clean)
+            except ValueError:
+                return None
+            self._session_endpoints[sess_name] = ep_clean
+            return ep_clean
+        return None
+
     def _stop_session_checked(
         self,
         sess: str,
         *,
         timeout_sec: float = 45.0,
         state_file_override: object = _UNSET_STATE,
+        _allow_endpoint_fallback: bool = True,
     ) -> bool:
         """Stop `sess` and return True iff confirmed stopped or already absent."""
+        eff_state = (
+            self._state_file
+            if state_file_override is _UNSET_STATE
+            else state_file_override
+        )
+        eff_state_path = eff_state if isinstance(eff_state, Path) else None
+        fallback_ep = (
+            self._session_endpoints.get(sess)
+            or _read_session_endpoint_from_state_file(eff_state_path, sess)
+            if _allow_endpoint_fallback
+            else None
+        )
         manual_cmd = self._format_manual_stop_cmd(
             sess, state_file_override=state_file_override
         )
@@ -1193,12 +1387,13 @@ class ColabCliSandbox:
                 "Failed to stop Colab session %s (%s); preserving state file for retry. "
                 "Manual cleanup: %s",
                 sess,
-                exc,
+                _redact_colab_secrets(str(exc)),
                 manual_cmd,
             )
             return False
-        diag = f"{cp.stdout}\n{cp.stderr}".strip()
-        if any(tok in diag.lower() for tok in _AUTH_PROMPT_TOKENS):
+        diag = _redact_colab_secrets(f"{cp.stdout}\n{cp.stderr}".strip())
+        diag_lower = diag.lower()
+        if any(tok in diag_lower for tok in _AUTH_PROMPT_TOKENS):
             logger.warning(
                 "Failed to stop Colab session %s (not authenticated, rc=%d: %s); preserving state file for retry. "
                 "Manual cleanup: %s",
@@ -1211,7 +1406,24 @@ class ColabCliSandbox:
         if cp.returncode == 0:
             logger.info("Stopped Colab session %s", sess)
             return True
-        if _is_session_already_gone(sess, diag.lower()):
+        if (
+            _allow_endpoint_fallback
+            and fallback_ep
+            and fallback_ep != sess
+            and _is_friendly_name_not_found(sess, diag_lower)
+        ):
+            logger.info(
+                "Colab session %s returned not found during stop; retrying via backend endpoint %s",
+                sess,
+                fallback_ep,
+            )
+            return self._stop_session_checked(
+                fallback_ep,
+                timeout_sec=timeout_sec,
+                state_file_override=state_file_override,
+                _allow_endpoint_fallback=False,
+            )
+        if _is_session_already_gone(sess, diag_lower):
             logger.info(
                 "Colab session %s already absent during stop (%s)",
                 sess,
@@ -1414,9 +1626,9 @@ class ColabCliSandbox:
                     state_file_override=state_file_override,
                 )
             except subprocess.TimeoutExpired as exc:
-                last_err = f"timed out after 30s ({exc})"
+                last_err = f"timed out after 30s ({_redact_colab_secrets(str(exc))})"
             except OSError as exc:
-                last_err = f"OS error ({exc})"
+                last_err = f"OS error ({_redact_colab_secrets(str(exc))})"
             else:
                 combined_lower = f"{cp.stdout}\n{cp.stderr}".lower()
                 if any(tok in combined_lower for tok in _AUTH_PROMPT_TOKENS):
@@ -1539,6 +1751,14 @@ class ColabCliSandbox:
                 )
                 return False
 
+            for _n, _ep, _hw in owned_post:
+                if _ep and _ep != "?":
+                    try:
+                        validate_colab_session_name(_ep)
+                        self._session_endpoints[sess_name] = _ep
+                        break
+                    except ValueError:
+                        pass
             logger.warning(
                 "Timed-out `colab new` left provably newly created session %s in store; stopping it...",
                 sess_name,
@@ -1657,6 +1877,11 @@ class ColabCliSandbox:
                     self._active_session = self.config.session_name
                     self._owns_session = False
                     self._allocated_hardware = "attached"
+                    self._capture_session_endpoint(
+                        self.config.session_name,
+                        entries=attach_probe_entries,
+                        query_cli_fallback=False,
+                    )
                     try:
                         self._run_session_bootstrap_once(self._active_session)
                         return self._active_session
@@ -1694,6 +1919,12 @@ class ColabCliSandbox:
                     self._active_session = self.config.session_name
                     self._owns_session = False
                     self._allocated_hardware = "attached"
+                    self._capture_session_endpoint(
+                        self.config.session_name,
+                        state_file_override=None,
+                        entries=parsed_def,
+                        query_cli_fallback=False,
+                    )
                     try:
                         self._run_session_bootstrap_once(self._active_session)
                         return self._active_session
@@ -1789,6 +2020,37 @@ class ColabCliSandbox:
                     if shape_idx == 0 and len(shape_attempts) > 1:
                         continue
                     break
+                except BaseException:
+                    pre_has_sess = bool(
+                        pre_entries is not None
+                        and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
+                    )
+                    if not pre_has_sess and _state_file_has_session(self._state_file, sess_name):
+                        ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
+                        if ep:
+                            self._session_endpoints[sess_name] = ep
+                        self._record_pending_stop(sess_name)
+                    elif not pre_has_sess:
+                        try:
+                            reusable = self._reconcile_timed_out_allocation(
+                                sess_name,
+                                pre_entries,
+                                requested_hw=hw_val or "CPU",
+                            )
+                            if (
+                                not reusable
+                                and self._ephemeral_state_file
+                                and sess_name not in self._pending_stop_sessions
+                            ):
+                                self._record_pending_stop(sess_name)
+                        except BaseException:
+                            if not (
+                                pre_entries is None
+                                and sess_name == self.config.session_name
+                                and not self._ephemeral_state_file
+                            ):
+                                self._record_pending_stop(sess_name)
+                    raise
 
                 if cp_new.returncode == 0:
                     self._active_session = sess_name
@@ -1796,6 +2058,7 @@ class ColabCliSandbox:
                     if sess_name not in self._provisioned_sessions:
                         self._provisioned_sessions.append(sess_name)
                     self._allocated_hardware = hw_val or "CPU"
+                    self._capture_session_endpoint(sess_name, query_cli_fallback=True)
                     logger.info(
                         "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
                         sess_name,
@@ -1898,13 +2161,14 @@ class ColabCliSandbox:
         self, sess_name: str, diag_lower: str
     ) -> bool:
         """Return True iff an upload error confirms *sess_name* is lost/expired."""
-        if _is_session_lost_upload(sess_name, diag_lower):
+        if f"session '{sess_name.lower()}' not found" in diag_lower:
             return True
         if _is_ambiguous_upload_not_found(diag_lower):
             entries = self._list_session_entries()
             if entries is not None:
                 return not any(name == sess_name for name, _ep, _hw in entries)
-        return False
+            return False
+        return _is_session_lost_upload(sess_name, diag_lower)
 
     def _run_upload_cmd_with_retry(
         self, sess_name: str, local_path: Path, remote_path: str
@@ -1920,7 +2184,7 @@ class ColabCliSandbox:
             except subprocess.TimeoutExpired as exc:
                 out_str = _decode_timeout_stream(exc.stdout)
                 err_str = _decode_timeout_stream(exc.stderr).strip()
-                err_detail = f"colab upload timed out after 240s: {exc}"
+                err_detail = f"colab upload timed out after 240s: {_redact_colab_secrets(str(exc))}"
                 if err_str:
                     err_detail = f"{err_detail}\n{err_str}"
                 cp = subprocess.CompletedProcess(
@@ -1997,7 +2261,7 @@ class ColabCliSandbox:
                     returncode=-1,
                     stdout=_decode_timeout_stream(exc.stdout),
                     stderr=(
-                        f"colab upload prep timed out after 60s: {exc}"
+                        f"colab upload prep timed out after 60s: {_redact_colab_secrets(str(exc))}"
                         + (f"\n{err_str}" if err_str else "")
                     ),
                 )
@@ -2062,7 +2326,7 @@ class ColabCliSandbox:
                     returncode=-1,
                     stdout=_decode_timeout_stream(exc.stdout),
                     stderr=(
-                        f"colab chunk assembly timed out after 180s: {exc}"
+                        f"colab chunk assembly timed out after 180s: {_redact_colab_secrets(str(exc))}"
                         + (f"\n{err_str}" if err_str else "")
                     ),
                 )
@@ -2125,6 +2389,8 @@ class ColabCliSandbox:
             "    rc = -1\n"
             "    try:\n"
             "        os.killpg(proc.pid, signal.SIGTERM)\n"
+            "    except ProcessLookupError:\n"
+            "        pass\n"
             "    except Exception:\n"
             "        pass\n"
             "    try:\n"
@@ -2133,6 +2399,8 @@ class ColabCliSandbox:
             "        pass\n"
             "    try:\n"
             "        os.killpg(proc.pid, signal.SIGKILL)\n"
+            "    except ProcessLookupError:\n"
+            "        pass\n"
             "    except Exception:\n"
             "        pass\n"
             "    try:\n"
@@ -2141,6 +2409,25 @@ class ColabCliSandbox:
             "        pass\n"
             f"    sys.stderr.write('Remote bootstrap subprocess timed out after {max(30, int(remote_timeout_sec))}s\\n')\n"
             "    sys.stderr.flush()\n"
+            "except BaseException:\n"
+            "    try:\n"
+            "        os.killpg(proc.pid, signal.SIGKILL)\n"
+            "    except ProcessLookupError:\n"
+            "        pass\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        proc.wait(timeout=2)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    raise\n"
+            "finally:\n"
+            "    try:\n"
+            "        os.killpg(proc.pid, signal.SIGKILL)\n"
+            "    except ProcessLookupError:\n"
+            "        pass\n"
+            "    except Exception:\n"
+            "        pass\n"
             "t_out.join(timeout=5)\n"
             "t_err.join(timeout=5)\n"
             f"sys.stdout.write(f'\\n{exit_marker}:{{rc}}\\n')\n"
@@ -2194,7 +2481,10 @@ class ColabCliSandbox:
                 )
                 if self._confirm_upload_session_lost(
                     sess_name, boot_diag_lower
-                ) or _is_session_lost_exec(sess_name, boot_diag_lower):
+                ) or (
+                    not _is_ambiguous_upload_not_found(boot_diag_lower)
+                    and _is_session_lost_exec(sess_name, boot_diag_lower)
+                ):
                     raise _SessionLostDuringBootstrapError(msg)
                 raise RuntimeError(msg)
         if self.config.packages:
@@ -2217,7 +2507,8 @@ class ColabCliSandbox:
                     err_s = _decode_timeout_stream(exc.stderr).strip()
                     suffix = f"\n{err_s[-300:]}" if err_s else ""
                     raise RuntimeError(
-                        f"Colab package install failed on {sess_name} (timed out after {pkg_timeout:.0f}s): {exc}{suffix}"
+                        f"Colab package install failed on {sess_name} (timed out after {pkg_timeout:.0f}s): "
+                        f"{_redact_colab_secrets(str(exc))}{suffix}"
                     ) from exc
                 pkg_exit_matches = re.findall(
                     r"(?m)^__RC_PKG_EXIT__:(-?\d+)\r?$", cp_pkg.stdout
@@ -2260,7 +2551,8 @@ class ColabCliSandbox:
                 err_s = _decode_timeout_stream(exc.stderr).strip()
                 suffix = f"\n{err_s[-300:]}" if err_s else ""
                 raise RuntimeError(
-                    f"Colab setup_script failed on {sess_name} (timed out after {setup_timeout:.0f}s): {exc}{suffix}"
+                    f"Colab setup_script failed on {sess_name} (timed out after {setup_timeout:.0f}s): "
+                    f"{_redact_colab_secrets(str(exc))}{suffix}"
                 ) from exc
             set_exit_matches = re.findall(
                 r"(?m)^__RC_SETUP_EXIT__:(-?\d+)\r?$", cp_set.stdout
@@ -2340,7 +2632,7 @@ class ColabCliSandbox:
                     return SandboxResult(
                         returncode=-1,
                         stdout="",
-                        stderr=str(exc),
+                        stderr=_redact_colab_secrets(str(exc)),
                         elapsed_sec=time.monotonic() - t0,
                         metrics={},
                     )
@@ -2348,7 +2640,7 @@ class ColabCliSandbox:
                     return SandboxResult(
                         returncode=-1,
                         stdout="",
-                        stderr=str(exc),
+                        stderr=_redact_colab_secrets(str(exc)),
                         elapsed_sec=time.monotonic() - t0,
                         metrics={},
                     )
@@ -2361,7 +2653,7 @@ class ColabCliSandbox:
                         returncode=-1,
                         stdout=_decode_timeout_stream(exc.stdout),
                         stderr=(
-                            f"Colab bundle upload failed (timed out): {exc}"
+                            f"Colab bundle upload failed (timed out): {_redact_colab_secrets(str(exc))}"
                             + (f"\n{err_str}" if err_str else "")
                         ),
                         elapsed_sec=time.monotonic() - t0,
@@ -2372,7 +2664,7 @@ class ColabCliSandbox:
                     return SandboxResult(
                         returncode=-1,
                         stdout="",
-                        stderr=f"Colab bundle upload failed: {exc}",
+                        stderr=f"Colab bundle upload failed: {_redact_colab_secrets(str(exc))}",
                         elapsed_sec=time.monotonic() - t0,
                         metrics={},
                     )
@@ -2460,7 +2752,7 @@ class ColabCliSandbox:
                     rc = int(meta.get("returncode", cp_exec.returncode))
                     timed_out = bool(meta.get("timed_out", False))
                     remote_elapsed = float(meta.get("elapsed_sec", elapsed))
-                    stderr_out = cp_exec.stderr
+                    stderr_out = _redact_colab_secrets(cp_exec.stderr)
                     if timed_out:
                         timeout_marker = (
                             f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out "
@@ -2485,17 +2777,18 @@ class ColabCliSandbox:
                         for part in ("\n".join(colab_diag_lines).strip(), cp_exec.stderr.strip())
                         if part
                     ]
-                    diag_detail = "\n".join(diag_parts)
+                    diag_detail = _redact_colab_secrets("\n".join(diag_parts))
                     prefix = (
                         f"Colab transport/runner error (colab exec rc={cp_exec.returncode}, "
                         "missing runner metadata)"
                     )
                     stderr_out = f"{prefix}: {diag_detail}" if diag_detail else prefix
 
-                metrics = {} if meta is None else parse_metrics(clean_stdout)
+                redacted_stdout = _redact_colab_secrets(clean_stdout)
+                metrics = {} if meta is None else parse_metrics(redacted_stdout)
                 return SandboxResult(
                     returncode=rc,
-                    stdout=clean_stdout,
+                    stdout=redacted_stdout,
                     stderr=stderr_out,
                     elapsed_sec=remote_elapsed,
                     metrics=metrics,

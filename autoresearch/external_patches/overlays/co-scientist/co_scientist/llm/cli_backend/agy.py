@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config import Config
-from ..retry import CliBackendError, classify_failure, is_transient
+from ..retry import CliBackendError, CliRetryableError, classify_failure, is_transient
 from ..routing import effort_for_thinking_tokens
 from ..types import (
     AgentCallSpec,
@@ -70,7 +70,7 @@ _STDERR_SIGNAL_RE = re.compile(
     r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
     r"internal server error|connection error|network error|socket hang up|"
-    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503)(?!\w)",
+    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)",
     re.I,
 )
 
@@ -336,8 +336,12 @@ class AgyCliProvider(AgentCliProvider):
             )
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
-            if explicitly_non_retryable or agy_err_reason == "print_timeout":
+            if explicitly_non_retryable or (
+                not explicitly_retryable and agy_err_reason == "print_timeout"
+            ):
                 raise CliBackendError(err_msg)
+            if explicitly_retryable and not explicitly_non_retryable:
+                raise CliRetryableError(err_msg)
             raise classify_failure(err_msg)
 
         status = str(payload.get("status") or "").strip()
@@ -394,6 +398,8 @@ class AgyCliProvider(AgentCliProvider):
                 )
                 if is_terminal_timeout:
                     raise CliBackendError(err_msg)
+                if explicitly_retryable and not explicitly_non_retryable:
+                    raise CliRetryableError(err_msg)
                 raise classify_failure(err_msg)
             primary = str(
                 raw_error
@@ -418,6 +424,8 @@ class AgyCliProvider(AgentCliProvider):
                 )
             ):
                 raise CliBackendError(err_msg)
+            if explicitly_retryable and not explicitly_non_retryable:
+                raise CliRetryableError(err_msg)
             raise classify_failure(err_msg)
 
         mode = mode_meta.get("mode", "text")
