@@ -1625,10 +1625,79 @@ index 08073bf..c22e306 100644
          return ColabDriveSandbox(colab_cfg, workdir)
  
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
-index 768ad22..46c4468 100644
+index 768ad22..16b917d 100644
 --- a/researchclaw/experiment/ssh_sandbox.py
 +++ b/researchclaw/experiment/ssh_sandbox.py
-@@ -232,6 +232,7 @@ class SshRemoteSandbox:
+@@ -7,15 +7,20 @@ and Colab instances with SSH tunnels.
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Iterator
++import contextlib
+ import logging
+ import os
+ import re
+ import shlex
+ import shutil
++import signal
+ import subprocess
++import threading
+ import time
+ import uuid
+ from pathlib import Path
++from typing import Any
+ 
+ from researchclaw.config import SshRemoteConfig
+ from researchclaw.experiment.sandbox import (
+@@ -28,6 +33,47 @@ from researchclaw.experiment.sandbox import (
+ logger = logging.getLogger(__name__)
+ 
+ 
++@contextlib.contextmanager
++def _defer_sigterm_exit() -> Iterator[None]:
++    """Defer SIGTERM delivery until SSH teardown completes, then propagate cleanly."""
++    if (
++        signal is None
++        or threading is None
++        or not hasattr(signal, "SIGTERM")
++        or threading.current_thread() is not threading.main_thread()
++    ):
++        yield
++        return
++    try:
++        prev_handler = signal.getsignal(signal.SIGTERM)
++    except ValueError:
++        yield
++        return
++    if prev_handler is signal.SIG_IGN:
++        yield
++        return
++    pending = False
++
++    def _defer_handler(_signum: int, _frame: Any) -> None:
++        nonlocal pending
++        pending = True
++
++    try:
++        signal.signal(signal.SIGTERM, _defer_handler)
++    except ValueError:
++        yield
++        return
++    try:
++        yield
++    finally:
++        signal.signal(signal.SIGTERM, prev_handler)
++        if pending:
++            if callable(prev_handler):
++                prev_handler(signal.SIGTERM, None)
++            else:
++                raise SystemExit(143)
++
++
+ class SshRemoteSandbox:
+     """Execute experiment code on a remote machine via SSH.
+ 
+@@ -232,6 +278,7 @@ class SshRemoteSandbox:
                  entry_point=entry_point,
                  args=entry_args,
                  env_overrides=env_overrides,
@@ -1636,7 +1705,7 @@ index 768ad22..46c4468 100644
              )
          else:
              exec_cmd = self._build_bare_exec_cmd(
-@@ -239,10 +240,51 @@ class SshRemoteSandbox:
+@@ -239,10 +286,52 @@ class SshRemoteSandbox:
                  entry_point=entry_point,
                  args=entry_args,
                  env_overrides=env_overrides,
@@ -1683,13 +1752,14 @@ index 768ad22..46c4468 100644
 +        try:
 +            result = self._ssh_run(exec_cmd, timeout_sec=timeout_sec)
 +        finally:
-+            # 6. Unconditionally sweep lingering remote workers (by cwd or RC_SSH_RUN_TAG
-+            #    in /proc/[0-9]*/environ) and remove remote_dir in a single SSH round-trip.
-+            self._ssh_run(cleanup_cmd, timeout_sec=20)
++            with _defer_sigterm_exit():
++                # 6. Unconditionally sweep lingering remote workers (by cwd or RC_SSH_RUN_TAG
++                #    in /proc/[0-9]*/environ) and remove remote_dir in a single SSH round-trip.
++                self._ssh_run(cleanup_cmd, timeout_sec=20)
          elapsed = time.monotonic() - start
  
          timed_out = result.timed_out
-@@ -250,9 +292,6 @@ class SshRemoteSandbox:
+@@ -250,9 +339,6 @@ class SshRemoteSandbox:
          # 5. Parse metrics from stdout
          metrics = parse_metrics(result.stdout)
  
@@ -1699,7 +1769,7 @@ index 768ad22..46c4468 100644
          return SandboxResult(
              returncode=result.returncode,
              stdout=result.stdout,
-@@ -269,6 +308,7 @@ class SshRemoteSandbox:
+@@ -269,6 +355,7 @@ class SshRemoteSandbox:
          entry_point: str,
          args: list[str] | None = None,
          env_overrides: dict[str, str] | None = None,
@@ -1707,7 +1777,7 @@ index 768ad22..46c4468 100644
      ) -> str:
          """Build command to run Python directly on remote host (with basic sandboxing)."""
          cfg = self.config
-@@ -278,36 +318,51 @@ class SshRemoteSandbox:
+@@ -278,36 +365,51 @@ class SshRemoteSandbox:
          arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
          arg_suffix = f" {arg_text}" if arg_text else ""
          _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1762,22 +1832,22 @@ index 768ad22..46c4468 100644
              f"cd {rd} && "
 -            f"if command -v unshare >/dev/null 2>&1; then "
 -            f"HOME={rd} "
--            f"{gpu_env}"
--            f"{env_prefix}"
++            f"{home_prefix}"
+             f"{gpu_env}"
+             f"{env_prefix}"
 -            f"unshare --net {py} -u {ep}{arg_suffix}; "
 -            f"else "
 -            f"echo 'WARNING: unshare not available, running without network isolation' >&2; "
 -            f"HOME={rd} "
-+            f"{home_prefix}"
-             f"{gpu_env}"
-             f"{env_prefix}"
+-            f"{gpu_env}"
+-            f"{env_prefix}"
 -            f"{py} -u {ep}{arg_suffix}; "
 -            f"fi"
 +            f"{py} -u {ep}{arg_suffix}"
          )
  
      def _build_docker_exec_cmd(
-@@ -317,6 +372,7 @@ class SshRemoteSandbox:
+@@ -317,6 +419,7 @@ class SshRemoteSandbox:
          entry_point: str,
          args: list[str] | None = None,
          env_overrides: dict[str, str] | None = None,
@@ -1785,7 +1855,7 @@ index 768ad22..46c4468 100644
      ) -> str:
          """Build command to run inside a Docker container on the remote host.
  
-@@ -325,8 +381,10 @@ class SshRemoteSandbox:
+@@ -325,8 +428,10 @@ class SshRemoteSandbox:
          to the host filesystem beyond the experiment directory.
          """
          cfg = self.config
@@ -1798,7 +1868,7 @@ index 768ad22..46c4468 100644
              "-v", f"{shlex.quote(remote_dir)}:/workspace",
              "-w", "/workspace",
              # BUG-DA8-14: Mirror local Docker sandbox security hardening
-@@ -335,7 +393,7 @@ class SshRemoteSandbox:
+@@ -335,7 +440,7 @@ class SshRemoteSandbox:
              "-e", "MPLCONFIGDIR=/tmp/matplotlib",
              f"--memory={cfg.docker_memory_limit_mb}m",
              f"--shm-size={cfg.docker_shm_size_mb}m",
@@ -1807,7 +1877,7 @@ index 768ad22..46c4468 100644
  
          # Network isolation
          if cfg.docker_network_policy == "none":
-@@ -350,11 +408,21 @@ class SshRemoteSandbox:
+@@ -350,11 +455,21 @@ class SshRemoteSandbox:
              parts.extend(["--gpus", "all"])
  
          _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1834,7 +1904,7 @@ index 768ad22..46c4468 100644
          parts.append(shlex.quote(cfg.docker_image))
          parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..28daba5 100644
+index 20f0336..4137717 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,23 @@ Key advantage: a single persistent session maintains context across all
@@ -2076,7 +2146,7 @@ index 20f0336..28daba5 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,37 +283,366 @@ class ACPClient:
+@@ -124,38 +283,368 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -2343,6 +2413,7 @@ index 20f0336..28daba5 100644
  
      def close(self) -> None:
 -        """Close the acpx session."""
+-        if not self._session_ready:
 +        """Close the ACP session (stdio or acpx)."""
 +        if self._stdio_proc is not None:
 +            proc = self._stdio_proc
@@ -2448,10 +2519,12 @@ index 20f0336..28daba5 100644
 +            self._cleanup_stdio_gemini_dir()
 +            return
 +        self._cleanup_stdio_gemini_dir()
-         if not self._session_ready:
++        if self._is_stdio_mode() or not self._session_ready:
++            self._session_ready = False
              return
          acpx = self._resolve_acpx()
-@@ -163,8 +651,9 @@ class ACPClient:
+         if not acpx:
+@@ -163,8 +652,9 @@ class ACPClient:
          try:
              subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2462,7 +2535,7 @@ index 20f0336..28daba5 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=15,
              )
-@@ -199,12 +688,455 @@ class ACPClient:
+@@ -199,12 +689,463 @@ class ACPClient:
          """Resolve the acpx binary path (cached)."""
          if self._acpx:
              return self._acpx
@@ -2832,8 +2905,9 @@ index 20f0336..28daba5 100644
 +            return
 +        try:
 +            self._stdio_rpc("session/close", {"sessionId": sid}, timeout_sec=5)
-+        except Exception:  # noqa: BLE001
-+            pass
++        except Exception as exc:  # noqa: BLE001
++            if "agent needs reconnect" in str(exc).lower():
++                self.close()
 +
 +    def _ensure_stdio_session(self, *, model: str = "") -> None:
 +        if (
@@ -2857,6 +2931,13 @@ index 20f0336..28daba5 100644
 +            self._session_ready = True
 +        else:
 +            self._close_stdio_session_id(sid)
++            if self._stdio_proc is None or self._stdio_proc.poll() is not None:
++                self._stdio_session_id = None
++                self._session_ready = False
++                raise RuntimeError(
++                    "ACP stdio daemon exited or closed during session/close"
++                    f"{self._format_stderr_tail()}"
++                )
 +            self._stdio_session_id = None
 +            self._session_ready = True
 +        logger.info(
@@ -2918,7 +2999,7 @@ index 20f0336..28daba5 100644
      def _ensure_session(self) -> None:
          """Find or create the named acpx session.
  
-@@ -215,15 +1147,19 @@ class ACPClient:
+@@ -215,15 +1156,19 @@ class ACPClient:
          """
          if self._session_ready:
              return
@@ -2939,7 +3020,7 @@ index 20f0336..28daba5 100644
              capture_output=True, text=True, encoding="utf-8",
              errors="replace", timeout=30,
          )
-@@ -231,8 +1167,9 @@ class ACPClient:
+@@ -231,8 +1176,9 @@ class ACPClient:
              # Fall back to 'new'
              result = subprocess.run(
                  [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2950,7 +3031,7 @@ index 20f0336..28daba5 100644
                  capture_output=True, text=True, encoding="utf-8",
                  errors="replace", timeout=30,
              )
-@@ -241,6 +1178,10 @@ class ACPClient:
+@@ -241,6 +1187,10 @@ class ACPClient:
                      f"Failed to create ACP session: {result.stderr.strip()}"
                  )
  
@@ -2961,7 +3042,7 @@ index 20f0336..28daba5 100644
          # Warm-up: consume the agent's cold-start greeting and set
          # text-only mode so it does not use tools or pollute responses.
          _warmup = (
-@@ -255,15 +1196,15 @@ class ACPClient:
+@@ -255,15 +1205,15 @@ class ACPClient:
              subprocess.run(
                  [acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
                   "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -2979,7 +3060,7 @@ index 20f0336..28daba5 100644
          logger.info("ACP session '%s' ready (%s)", self.config.session_name, self.config.agent)
  
      # Linux MAX_ARG_STRLEN is 128 KB; Windows CreateProcess limit is ~32 KB
-@@ -317,6 +1258,7 @@ class ACPClient:
+@@ -317,6 +1267,7 @@ class ACPClient:
          # or OpenAlex API responses — subprocess.run() rejects \x00 because
          # the underlying C execve() treats it as a string terminator.
          prompt = prompt.replace("\x00", "")
@@ -2987,7 +3068,7 @@ index 20f0336..28daba5 100644
  
          acpx = self._resolve_acpx()
          if not acpx:
-@@ -399,32 +1341,15 @@ class ACPClient:
+@@ -399,32 +1350,15 @@ class ACPClient:
          """Run an ACP subprocess with periodic heartbeat logging.
  
          Instead of a silent blocking ``subprocess.run``, this uses ``Popen``
@@ -3027,7 +3108,7 @@ index 20f0336..28daba5 100644
          stdout_chunks: list[str] = []
          stderr_chunks: list[str] = []
  
-@@ -435,34 +1360,113 @@ class ACPClient:
+@@ -435,34 +1369,113 @@ class ACPClient:
              except Exception:  # noqa: BLE001
                  pass
  
@@ -3164,7 +3245,7 @@ index 20f0336..28daba5 100644
  
          return subprocess.CompletedProcess(
              args=cmd,
-@@ -476,7 +1480,7 @@ class ACPClient:
+@@ -476,7 +1489,7 @@ class ACPClient:
          cmd = [
              acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
              "--ttl", "0", "--cwd", self._abs_cwd(),
@@ -3173,7 +3254,7 @@ index 20f0336..28daba5 100644
          ]
          try:
              result = self._run_acp_with_heartbeat(cmd, label="ACP prompt (cli)")
-@@ -496,7 +1500,7 @@ class ACPClient:
+@@ -496,7 +1509,7 @@ class ACPClient:
          cmd = [
              acpx, "--approve-all", "--max-turns", str(self.config.max_turns),
              "--ttl", "0", "--cwd", self._abs_cwd(),

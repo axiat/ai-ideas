@@ -6057,6 +6057,415 @@ def get_harness(): return MiniLm()
                         dbl_proc.kill()
                         dbl_proc.wait()
 
+    def test_r3_p1_sigterm_teardown_symlink_artifacts_corrupt_toml_and_proxy(self) -> None:
+        """Round 3 P1 regressions: P1-2 (colab_bridge), P1-4 (prepare_eval/loop_controller), P1-7, P1-8."""
+        import signal
+        import tomllib
+        from unittest import mock
+        import autoresearch.colab_bridge as cb_mod
+        import autoresearch.harnesses.robomme.prepare_eval as pe_mod
+        import autoresearch.loop_controller as lc_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # ----------------------------------------------------------
+            # R3-P1-2 (colab_bridge): whitespace HTTPS_PROXY does not shadow
+            #          ALL_PROXY; ALL_PROXY takes precedence over HTTP_PROXY
+            # ----------------------------------------------------------
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_PROXY_URL": "",
+                        "HTTPS_PROXY": "   ",
+                        "https_proxy": "",
+                        "ALL_PROXY": "socks5://u:p,a)ss@proxy.example:1080",
+                        "all_proxy": "",
+                        "HTTP_PROXY": "http://fallback.example:8080",
+                        "http_proxy": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(
+                    cb_mod,
+                    "discover_local_google_drives",
+                    return_value=[],
+                ),
+                mock.patch.object(
+                    cb_mod,
+                    "normalize_colab_drive_queue_dir",
+                    return_value=None,
+                ),
+            ):
+                cb_mod.ensure_rc_importable()
+                from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+                with (
+                    mock.patch.object(
+                        ColabCliSandbox,
+                        "check_colab_available",
+                        return_value=(False, "mocked"),
+                    ),
+                    mock.patch(
+                        "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                        return_value="/usr/bin/colab",
+                    ),
+                ):
+                    rep = cb_mod.colab_preflight_report(auto_proxy=False)
+                self.assertEqual(rep["proxy_url"], "socks5://[REDACTED]@proxy.example:1080")
+
+            # ----------------------------------------------------------
+            # R3-P1-4a: prepare_eval.run_sim_proxy_eval finally: defers first SIGTERM
+            #           until server_proc killpg(SIGKILL) + wait finish, then exits 143
+            # ----------------------------------------------------------
+            pe_events: list[str] = []
+
+            class _FakeServerProc:
+                pid = 424242
+
+                def poll(self) -> int | None:
+                    return None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    pe_events.append(f"wait:{timeout}")
+                    if timeout == 10:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return 0
+
+                def kill(self) -> None:
+                    pe_events.append("kill")
+
+            def _fake_killpg(pid: int, sig: int) -> None:
+                pe_events.append(f"killpg:{sig}")
+
+            fake_ckpt = root / "ckpt_100"
+            fake_ckpt.mkdir()
+            fake_out = root / "sim_out"
+            fake_out.mkdir()
+
+            with (
+                mock.patch.object(pe_mod, "query_gpu_free_mb", return_value=(40000, 48000, "MockGPU")),
+                mock.patch.object(pe_mod, "check_offscreen_render_variance", return_value=(True, 10.0, "ok")),
+                mock.patch.object(pe_mod, "_find_free_port", return_value=18999),
+                mock.patch.object(pe_mod, "_is_local_tcp_listening", return_value=True),
+                mock.patch.object(subprocess, "Popen", return_value=_FakeServerProc()),
+                mock.patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        [],
+                        0,
+                        json.dumps({"proxy_sr": 0.5, "infer_ms": 12.0, "tasks": {}}) + "\n",
+                        "",
+                    ),
+                ),
+                mock.patch.object(os, "killpg", side_effect=_fake_killpg),
+            ):
+                with self.assertRaises(SystemExit) as cm_pe:
+                    pe_mod.run_sim_proxy(
+                        checkpoint_dir=fake_ckpt,
+                        output_dir=fake_out,
+                    )
+                self.assertEqual(cm_pe.exception.code, 143)
+            self.assertEqual(
+                pe_events,
+                [
+                    f"killpg:{int(signal.SIGTERM)}",
+                    "wait:10",
+                    f"killpg:{int(signal.SIGKILL)}",
+                    "wait:5",
+                ],
+            )
+
+            # ----------------------------------------------------------
+            # R3-P1-4b: evaluate_brief_with_autoresearchclaw finally: defers first SIGTERM
+            #           arriving during acp.close() until sandbox.close() & tracker finish
+            # ----------------------------------------------------------
+            eval_events: list[str] = []
+            baseline_code_4b = (
+                ROOT / "autoresearch" / "harnesses" / "robomme" / "editable_memory_module.py"
+            ).read_text(encoding="utf-8")
+
+            class _SigAcp:
+                config = type("C", (), {"cwd": str(root)})()
+
+                def chat(self, *_a: Any, **_kw: Any) -> Any:
+                    return type("Resp", (), {"content": f"```python\n{baseline_code_4b}\n```"})()
+
+                def close(self) -> None:
+                    eval_events.append("acp_close_start")
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    eval_events.append("acp_close_done")
+
+            class _SigSandbox:
+                _active_session = "rc-sig-eval"
+                _pending_stop_sessions: list[str] = []
+                _session_endpoints = {"rc-sig-eval": "m-s-sig-eval"}
+
+                def run_project(self, *_a: Any, **_kw: Any) -> Any:
+                    eval_events.append("run_project")
+                    return type(
+                        "Res",
+                        (),
+                        {
+                            "returncode": 0,
+                            "stdout": "proxy_score: 0.75\n",
+                            "stderr": "",
+                            "metrics": {"proxy_score": 0.75},
+                            "elapsed_sec": 0.1,
+                            "timed_out": False,
+                        },
+                    )()
+
+                def close(self) -> None:
+                    eval_events.append("sandbox_close")
+
+            tracker_4b: dict[str, Any] = {}
+            fake_brief = {
+                "item_id": "awr:test-r3-p14",
+                "title": "R3 SIGTERM Eval",
+                "domain": "robomme",
+            }
+            cb_mod.ensure_rc_importable()
+            from researchclaw.experiment import factory as rc_factory
+            from researchclaw.llm.acp_client import ACPClient
+
+            with (
+                mock.patch.object(ACPClient, "from_rc_config", return_value=_SigAcp()),
+                mock.patch.object(rc_factory, "create_sandbox", return_value=_SigSandbox()),
+            ):
+                with self.assertRaises(SystemExit) as cm_eval:
+                    lc_mod.evaluate_brief_with_autoresearchclaw(
+                        fake_brief,
+                        backend="colab_cli",
+                        max_iterations=1,
+                        output_dir=root / "eval_4b",
+                        allow_synthetic_dataset=True,
+                        colab_session_tracker=tracker_4b,
+                    )
+                self.assertEqual(cm_eval.exception.code, 143)
+            self.assertEqual(
+                eval_events,
+                ["run_project", "acp_close_start", "acp_close_done", "sandbox_close"],
+            )
+            self.assertIn("rc-sig-eval", tracker_4b.get("active_sessions", set()))
+
+            # ----------------------------------------------------------
+            # R3-P1-4c: run_cycle finally: defers first SIGTERM arriving during
+            #           first stop_named_session until all round sessions stop & sf unlinks
+            # ----------------------------------------------------------
+            rc_stop_calls: list[str] = []
+            cycle_out = root / "cycle_4c"
+
+            def _fake_eval_4c(*_a: Any, **kw: Any) -> dict[str, Any]:
+                trk = kw.get("colab_session_tracker")
+                if isinstance(trk, dict):
+                    active = trk.setdefault("active_sessions", [])
+                    if "rc-round-extra" not in active:
+                        active.append("rc-round-extra")
+                # Ensure state file exists so we verify unlink completes under deferred SIGTERM
+                sf = kw.get("colab_state_file")
+                if sf is not None:
+                    pathlib.Path(sf).parent.mkdir(parents=True, exist_ok=True)
+                    pathlib.Path(sf).write_text("{}", encoding="utf-8")
+                return {
+                    "run_id": "r-4c",
+                    "decision": "PIVOT",
+                    "metrics": {"proxy_score": 0.4},
+                }
+
+            def _stop_4c(_cfg: Any, sess_name: str, **_kw: Any) -> bool:
+                rc_stop_calls.append(sess_name)
+                if len(rc_stop_calls) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return True
+
+            cb_mod.ensure_rc_importable()
+            from researchclaw.config import ColabCliConfig
+            from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox
+
+            fake_rc_4c = mock.MagicMock()
+            fake_rc_4c.experiment.colab_cli = ColabCliConfig(auto_proxy=False)
+
+            with (
+                mock.patch.object(lc_mod, "_load_and_customize_rc_config", return_value=fake_rc_4c),
+                mock.patch.object(
+                    lc_mod,
+                    "export_from_coscientist",
+                    return_value=[
+                        {"item_id": "cosci:h1", "title": "H1", "domain": "robomme"},
+                        {"item_id": "cosci:h2", "title": "H2", "domain": "robomme"},
+                    ],
+                ),
+                mock.patch.object(lc_mod, "evaluate_brief_with_autoresearchclaw", side_effect=_fake_eval_4c),
+                mock.patch.object(ColabCliSandbox, "stop_named_session", side_effect=_stop_4c),
+            ):
+                with self.assertRaises(SystemExit) as cm_cyc:
+                    lc_mod.run_cycle(
+                        goal="r3 sigterm cycle test",
+                        harness="robomme",
+                        backend="colab_cli",
+                        rounds=1,
+                        evals_per_round=2,
+                        reuse_untested=True,
+                        cycle_output_dir=cycle_out,
+                        allow_synthetic_dataset=True,
+                        db_path=root / "compact_4c.db",
+                        cosci_db=root / "missing_cosci_4c.db",
+                        eval_fn=lc_mod.evaluate_brief_with_autoresearchclaw,
+                    )
+                self.assertEqual(cm_cyc.exception.code, 143)
+            self.assertEqual(len(rc_stop_calls), 2, f"Expected both round sessions stopped: {rc_stop_calls}")
+            self.assertIn("rc-round-extra", rc_stop_calls)
+            leftover_sfs = list(cycle_out.glob("_round_*_colab_sessions.json"))
+            self.assertEqual(leftover_sfs, [], f"Round state file leaked under SIGTERM: {leftover_sfs}")
+
+            # ----------------------------------------------------------
+            # R3-P1-7: Symlinked co_scientist.db checks eff_cosci_db.parent first,
+            #          falling back to eff_cosci_db.resolve().parent only when empty
+            # ----------------------------------------------------------
+            real_dir = root / "real_cosci"
+            (real_dir / "artifacts").mkdir(parents=True)
+            real_db = real_dir / "co_scientist.db"
+            rconn = sqlite3.connect(str(real_db))
+            try:
+                rconn.executescript(
+                    """
+                    CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT, research_goal TEXT);
+                    CREATE TABLE hypotheses (
+                        id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
+                        strategy TEXT, title TEXT, summary TEXT, full_text TEXT,
+                        artifact_path TEXT, elo REAL, matches_played INTEGER, state TEXT
+                    );
+                    INSERT INTO sessions VALUES ('s1', '2026-01-01T00:00:00Z', 'robomme memory');
+                    INSERT INTO hypotheses VALUES (
+                        'h_sym', 's1', '2026-01-01T00:00:00Z',
+                        'gen', 'RoboMME Symlink Artifact Idea', 'db summary', 'db full',
+                        'artifacts/h_sym.json', 1600.0, 3, 'active'
+                    );
+                    """
+                )
+                rconn.commit()
+            finally:
+                rconn.close()
+            (real_dir / "artifacts" / "h_sym.json").write_text(
+                json.dumps(
+                    {
+                        "record": {
+                            "statement": "REAL_DIR_STATEMENT",
+                            "mechanism": "REAL_DIR_MECHANISM",
+                            "anticipated_outcomes": "REAL_DIR_OUTCOMES",
+                            "novelty_argument": "REAL_DIR_NOVELTY",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            link_dir = root / "link_cosci"
+            link_dir.mkdir(parents=True)
+            link_db = link_dir / "co_scientist.db"
+            link_db.symlink_to(real_db)
+
+            # Case 1: link_dir has NO artifacts/ -> falls back to real_dir/artifacts/
+            briefs_fallback = export_from_coscientist(cosci_db=link_db, limit=2, harness="robomme")
+            self.assertEqual(len(briefs_fallback), 1)
+            self.assertEqual(briefs_fallback[0]["statement"], "REAL_DIR_STATEMENT")
+            self.assertEqual(briefs_fallback[0]["mechanism"], "REAL_DIR_MECHANISM")
+            self.assertEqual(briefs_fallback[0]["falsification_experiment"], "REAL_DIR_OUTCOMES")
+            self.assertEqual(briefs_fallback[0]["novelty_argument"], "REAL_DIR_NOVELTY")
+
+            # Case 2: link_dir HAS artifacts/ (as created by run_ideate(cosci_db=link_db)) ->
+            #         prefers link_dir/artifacts/ first!
+            (link_dir / "artifacts").mkdir(parents=True)
+            (link_dir / "artifacts" / "h_sym.json").write_text(
+                json.dumps(
+                    {
+                        "record": {
+                            "statement": "LINK_DIR_STATEMENT",
+                            "mechanism": "LINK_DIR_MECHANISM",
+                            "anticipated_outcomes": "LINK_DIR_OUTCOMES",
+                            "novelty_argument": "LINK_DIR_NOVELTY",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            briefs_link_first = export_from_coscientist(cosci_db=link_db, limit=2, harness="robomme")
+            self.assertEqual(len(briefs_link_first), 1)
+            self.assertEqual(briefs_link_first[0]["statement"], "LINK_DIR_STATEMENT")
+            self.assertEqual(briefs_link_first[0]["mechanism"], "LINK_DIR_MECHANISM")
+
+            # ----------------------------------------------------------
+            # R3-P1-8: update_coscientist_hypothesis_outcome(..., cosci_db=None)
+            #          MUST raise tomllib.TOMLDecodeError on corrupt harness TOML
+            #          instead of silently mutating default_co_scientist.db
+            # ----------------------------------------------------------
+            corrupt_dir = root / "corrupt_harness"
+            corrupt_dir.mkdir(parents=True)
+            corrupt_toml = corrupt_dir / "coscientist.toml"
+            corrupt_toml.write_text("[storage\ndata_dir = 'broken\n", encoding="utf-8")
+            (corrupt_dir / "plugin.py").write_text(
+                "import pathlib\n"
+                "from autoresearch.harnesses.robomme.plugin import RobommeHarnessPlugin\n"
+                "class CorruptTomlHarness(RobommeHarnessPlugin):\n"
+                "    name = 'corrupt_r3'\n"
+                "    def coscientist_config_path(self) -> pathlib.Path:\n"
+                f"        return pathlib.Path({str(corrupt_toml)!r})\n",
+                encoding="utf-8",
+            )
+            default_db = root / "default_cosci.db"
+            dconn = sqlite3.connect(str(default_db))
+            try:
+                dconn.executescript(
+                    """
+                    CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT, research_goal TEXT);
+                    CREATE TABLE hypotheses (
+                        id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
+                        strategy TEXT, title TEXT, summary TEXT, full_text TEXT,
+                        artifact_path TEXT, elo REAL, matches_played INTEGER, state TEXT
+                    );
+                    CREATE TABLE system_feedback (
+                        id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
+                        source TEXT, kind TEXT, target_id TEXT, text TEXT,
+                        artifact_path TEXT, active INTEGER
+                    );
+                    INSERT INTO sessions VALUES ('s_def', '2026-01-01T00:00:00Z', 'goal');
+                    INSERT INTO hypotheses VALUES (
+                        'h_def', 's_def', '2026-01-01T00:00:00Z',
+                        'gen', 'Default Hyp', 's', 'f', '', 1500.0, 1, 'active'
+                    );
+                    """
+                )
+                dconn.commit()
+            finally:
+                dconn.close()
+
+            with mock.patch.object(lc_mod, "resolve_default_cosci_db", return_value=default_db) as m_def_r3:
+                with self.assertRaises(tomllib.TOMLDecodeError):
+                    update_coscientist_hypothesis_outcome(
+                        cosci_db=None,
+                        item_id="cosci:h_def",
+                        run_id="r-r3-p18",
+                        hypothesis_title="Default Hyp",
+                        domain=str(corrupt_dir),
+                        decision="PIVOT",
+                        diagnosis="should never write",
+                    )
+                m_def_r3.assert_not_called()
+
+            # Confirm default DB state was NOT mutated
+            dconn2 = sqlite3.connect(str(default_db))
+            try:
+                state_after = dconn2.execute(
+                    "SELECT state FROM hypotheses WHERE id = 'h_def'"
+                ).fetchone()[0]
+                fb_count = dconn2.execute("SELECT COUNT(*) FROM system_feedback").fetchone()[0]
+            finally:
+                dconn2.close()
+            self.assertEqual(state_after, "active")
+            self.assertEqual(fb_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

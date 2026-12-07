@@ -15,20 +15,26 @@ Supports Google AI Ultra / Colab Pro+ accelerators (`H100`, `A100`, `L4`, `G4`,
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+import base64
+import contextlib
 import json
 import logging
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import tarfile
+import threading
 import time
 import uuid
 import weakref
 from pathlib import Path
+from typing import Any
 
 from researchclaw.config import ColabCliConfig
 from researchclaw.experiment.sandbox import (
@@ -184,9 +190,80 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
     return {ep for name, ep, _hw in _parse_session_entries(clean_stdout) if name == "?"}
 
 
+_PROXY_ENV_PRECEDENCE: tuple[str, ...] = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+)
+
+
+def _select_proxy_from_env(env: Mapping[str, str]) -> str:
+    """Return highest-precedence non-blank proxy URL matching requests HTTPS precedence."""
+    for key in _PROXY_ENV_PRECEDENCE:
+        val = (env.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+@contextlib.contextmanager
+def _defer_sigterm_exit() -> Iterator[None]:
+    """Defer SIGTERM delivery until teardown completes, then propagate cleanly."""
+    if (
+        signal is None
+        or threading is None
+        or not hasattr(signal, "SIGTERM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    try:
+        prev_handler = signal.getsignal(signal.SIGTERM)
+    except ValueError:
+        yield
+        return
+    if prev_handler is signal.SIG_IGN:
+        yield
+        return
+    pending = False
+
+    def _defer_handler(_signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = True
+
+    try:
+        signal.signal(signal.SIGTERM, _defer_handler)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+        if pending:
+            if callable(prev_handler):
+                prev_handler(signal.SIGTERM, None)
+            else:
+                raise SystemExit(143)
+
+
 _PROXY_CRED_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)"
-    r"(?:[^/\s@?#'\"<>)}\],:]+:[^/\s@?#'\"<>)}\],]*|:[^/\s@?#'\"<>)}\],]+)@"
+    r"((?<=')[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#'\"<>{}\[\]]+@"
+    r"|((?<![A-Za-z0-9+.'-])[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED\]@)[^/\s@?#\"<>{}\[\]]+@"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*[\"']?"
+    r"(?:[A-Za-z][A-Za-z0-9_.-]*[ \t]+|(?![A-Za-z][A-Za-z0-9_.-]*[ \t]+)))"
+    r"(?!\[REDACTED\])"
+    r"(?:"
+    r"[A-Za-z_][A-Za-z0-9_.-]*=(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^&\s\"'<>)}\],;=]+)"
+    r"(?:,[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^&\s\"'<>)}\],;=]+))*"
+    r"|[^&\s\"'<>)}\],;]+"
+    r")",
+    re.IGNORECASE,
 )
 _COLAB_SECRET_RE = re.compile(
     r"("
@@ -194,26 +271,95 @@ _COLAB_SECRET_RE = re.compile(
     r"|(?<![A-Za-z0-9_-])x-goog-colab-token[\"']?\s*[:=]\s*[\"']?"
     r"|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)[\"']?\s*[:=]\s*[\"']?"
     r"|(?<![A-Za-z0-9_-])Bearer\s+"
-    r"|(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?\s*[:=]\s*[\"']?Basic\s+"
     r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
     r")(?!\[REDACTED\])([^&\s\"'<>)}\],;]+)",
     re.IGNORECASE,
 )
 _STANDALONE_BASIC_TOKEN_RE = re.compile(
-    r"((?<![A-Za-z0-9_-])Basic\s+)"
+    r"((?<![A-Za-z0-9_-])Basic[ \t]+)"
     r"(?!\[REDACTED\])"
-    r"(?=[^&\s\"'<>)}\],;]*(?:[0-9A-Z=+/_]))"
-    r"([^&\s\"'<>)}\],;]+)"
+    r"(?=[A-Za-z0-9+/=]{8,})"
+    r"([A-Za-z0-9+/]{6,}={0,2})"
+    r"(?![A-Za-z0-9+/=_-])"
 )
+
+
+def _is_printable_credential_bytes(data: bytes, *, ascii_only: bool = False) -> bool:
+    if not data:
+        return False
+    if ascii_only:
+        return all(0x20 <= b <= 0x7E for b in data)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in text)
+
+
+def _is_likely_basic_credential_token(tok: str) -> bool:
+    """Return True iff *tok* is a strict Base64 HTTP Basic credential or opaque Base64 secret."""
+    if len(tok) < 8:
+        return False
+    decoded: bytes | None = None
+    valid_padded = False
+    try:
+        if "=" in tok:
+            if len(tok) % 4 == 0:
+                decoded = base64.b64decode(tok, validate=True)
+                valid_padded = True
+            else:
+                stripped = tok.rstrip("=")
+                if len(stripped) >= 8 and len(stripped) % 4 == 0:
+                    decoded = base64.b64decode(stripped, validate=True)
+        else:
+            rem = len(tok) % 4
+            if rem == 0:
+                decoded = base64.b64decode(tok, validate=True)
+                valid_padded = True
+            elif rem in (2, 3):
+                decoded = base64.b64decode(tok + "=" * (4 - rem), validate=True)
+    except Exception:  # noqa: BLE001
+        return False
+    if not decoded:
+        return False
+    # 1. Standard RFC 7617 HTTP Basic auth (`user:pass`).
+    if b":" in decoded and _is_printable_credential_bytes(decoded, ascii_only=tok.islower()):
+        return True
+    # 2. Strict non-prose opaque Base64 secret (avoids ML identifiers like Basic ResNet50 / MLP).
+    has_upper = any("A" <= c <= "Z" for c in tok)
+    has_lower = any("a" <= c <= "z" for c in tok)
+    has_digit = any("0" <= c <= "9" for c in tok)
+    if valid_padded and has_upper and has_lower and has_digit:
+        if tok.endswith("="):
+            return True
+        if len(tok) >= 16 and (
+            "+" in tok
+            or "/" in tok
+            or _is_printable_credential_bytes(decoded, ascii_only=True)
+        ):
+            return True
+    return False
+
+
+def _replace_proxy_cred(match: re.Match[str]) -> str:
+    prefix = match.group(1) or match.group(2) or ""
+    return f"{prefix}[REDACTED]@"
+
+
+def _replace_standalone_basic_token(match: re.Match[str]) -> str:
+    if _is_likely_basic_credential_token(match.group(2)):
+        return f"{match.group(1)}[REDACTED]"
+    return match.group(0)
 
 
 def _redact_colab_secrets(text: str | None) -> str:
     """Redact Colab runtime proxy tokens, OAuth/query tokens, auth headers, and proxy credentials."""
     if not text:
         return ""
-    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
+    redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, str(text))
+    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _COLAB_SECRET_RE.sub(r"\1[REDACTED]", redacted)
-    return _STANDALONE_BASIC_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
 
 
 def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
@@ -450,10 +596,7 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[key] = explicit_proxy
         return env
-    has_env_proxy = any(
-        env.get(k, "").strip()
-        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    )
+    has_env_proxy = bool(_select_proxy_from_env(env))
     if not has_env_proxy and config.auto_proxy:
         detected = _detect_local_proxy_if_needed()
         if detected:
@@ -736,6 +879,11 @@ def _stop_session_for_state(
 
 def _finalize_colab_cli_state(state: _ColabCleanupState) -> None:
     """Deterministic GC / `atexit` teardown for owned Colab sessions and ephemeral state files."""
+    with _defer_sigterm_exit():
+        _finalize_colab_cli_state_unlocked(state)
+
+
+def _finalize_colab_cli_state_unlocked(state: _ColabCleanupState) -> None:
     sess = state.active_session
     owns = state.owns_session
     state.active_session = None
@@ -949,15 +1097,7 @@ class ColabCliSandbox:
                 "Install via `uv tool install google-colab-cli`.",
             )
         env = build_colab_cli_env(config)
-        proxy_used = _redact_colab_secrets(
-            env.get("HTTPS_PROXY")
-            or env.get("https_proxy")
-            or env.get("HTTP_PROXY")
-            or env.get("http_proxy")
-            or env.get("ALL_PROXY")
-            or env.get("all_proxy")
-            or ""
-        )
+        proxy_used = _redact_colab_secrets(_select_proxy_from_env(env))
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "sessions"]
@@ -1075,12 +1215,7 @@ class ColabCliSandbox:
         if not colab_bin:
             return {"ok": False, "email": "", "error": f"Colab CLI binary not found: {config.colab_binary!r}"}
         env = build_colab_cli_env(config)
-        proxy_eff = (
-            env.get("HTTPS_PROXY")
-            or env.get("https_proxy")
-            or env.get("HTTP_PROXY")
-            or ""
-        )
+        proxy_eff = _select_proxy_from_env(env)
         cache_key = (
             colab_bin,
             (config.auth or "oauth2").strip().lower(),
@@ -1465,6 +1600,10 @@ class ColabCliSandbox:
 
     def close(self) -> None:
         """Release any agent-provisioned Colab VM so idle compute units are never burned."""
+        with _defer_sigterm_exit():
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
         sess = self._active_session
         owns = self._owns_session
         self._active_session = None
@@ -1818,6 +1957,56 @@ class ColabCliSandbox:
                 [(n, e) for n, e, _h in ep_collisions],
             )
             return False
+
+        if raw_pre_list_ep:
+            if pre_has_sess or refuse_unverified_named or raw_pre_list_ep in pre_eps:
+                logger.warning(
+                    "Timed-out `colab new -s %s` had state file endpoint %s, but ownership "
+                    "is pre-existing or unverified; refusing to auto-stop and rotating session name.",
+                    sess_name,
+                    raw_pre_list_ep,
+                )
+                return False
+            other_named_match = [
+                (name, ep, hw)
+                for name, ep, hw in post_entries
+                if ep == raw_pre_list_ep and name not in ("?", sess_name)
+            ]
+            if other_named_match:
+                logger.warning(
+                    "Timed-out `colab new -s %s` state file endpoint %s is owned by another "
+                    "named session %s; refusing to auto-stop and rotating session name.",
+                    sess_name,
+                    raw_pre_list_ep,
+                    [(n, e) for n, e, _h in other_named_match],
+                )
+                return False
+            self._session_endpoints[sess_name] = raw_pre_list_ep
+            still_mapped = (
+                _read_session_endpoint_from_state_file(self._state_file, sess_name)
+                == raw_pre_list_ep
+            )
+            stop_target = sess_name if still_mapped else raw_pre_list_ep
+            logger.warning(
+                "Timed-out `colab new -s %s` left provably newly created endpoint %s "
+                "(captured from state file before `colab sessions`); stopping %s...",
+                sess_name,
+                raw_pre_list_ep,
+                stop_target,
+            )
+            stopped = (
+                self._stop_session_checked(sess_name, timeout_sec=30.0)
+                if still_mapped
+                else self._stop_session_checked(
+                    raw_pre_list_ep,
+                    timeout_sec=30.0,
+                    _allow_endpoint_fallback=False,
+                )
+            )
+            if not stopped:
+                self._record_pending_stop(stop_target)
+                return False
+            return True
 
         if pre_entries is None:
             return True
@@ -2860,11 +3049,12 @@ class ColabCliSandbox:
                 metrics={},
             )
         finally:
-            for tmp_fp in (bundle_local, runner_local):
-                try:
-                    if tmp_fp.exists():
-                        tmp_fp.unlink()
-                except OSError:
-                    pass
-            if not self.config.reuse_session:
-                self.close()
+            with _defer_sigterm_exit():
+                for tmp_fp in (bundle_local, runner_local):
+                    try:
+                        if tmp_fp.exists():
+                            tmp_fp.unlink()
+                    except OSError:
+                        pass
+                if not self.config.reuse_session:
+                    self.close()

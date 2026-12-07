@@ -101,7 +101,7 @@ def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
 
 
 def _strip_agy_error_objects(text: str) -> str:
-    """Strip `AGY_ERROR: {...}` blocks from trailing output fragments."""
+    """Strip complete or truncated `AGY_ERROR: ...` blocks from trailing output fragments."""
     if not text or not _AGY_ERROR_PREFIX_RE.search(text):
         return text
     decoder = json.JSONDecoder()
@@ -115,11 +115,22 @@ def _strip_agy_error_objects(text: str) -> str:
             try:
                 obj, end_pos = decoder.raw_decode(text, pos)
             except json.JSONDecodeError:
-                continue
+                # Truncated trailing `AGY_ERROR: {...` runs to end of output.
+                pieces.append(text[cursor : match.start()])
+                cursor = len(text)
+                break
             if isinstance(obj, dict):
                 pieces.append(text[cursor : match.start()])
                 cursor = end_pos
-    if cursor == 0:
+        else:
+            # Trailing `AGY_ERROR:` truncated before `{` or plain-text AGY_ERROR line.
+            pieces.append(text[cursor : match.start()])
+            next_nl = text.find("\n", pos)
+            if next_nl == -1:
+                cursor = len(text)
+                break
+            cursor = next_nl + 1
+    if cursor == 0 and not pieces:
         return text
     pieces.append(text[cursor:])
     return "".join(pieces)
@@ -165,8 +176,9 @@ def _extract_agy_result_payload(
                 _err_obj, end_pos = decoder.raw_decode(text, start)
                 start = text.find("{", end_pos)
             except json.JSONDecodeError:
-                next_nl = text.find("\n", start)
-                start = text.find("{", next_nl + 1) if next_nl != -1 else -1
+                # Skip past the entire truncated multiline `AGY_ERROR: { ...` block
+                # so nested `{...}` fragments inside it are never parsed as a result payload.
+                break
             continue
         try:
             parsed, end_pos = decoder.raw_decode(text, start)
@@ -186,20 +198,26 @@ def _has_print_timeout_signal(
     finished_reason: str = "",
     agy_err_reason: str = "",
     raw_error: Any = None,
+    agy_err_meta: Any = None,
+    extra_err_meta: Any = None,
     stderr: str = "",
+    stdout: str = "",
 ) -> bool:
     """Detect non-retryable `print_timeout` from structured/error fields only (never response prose)."""
     if finished_reason == "print_timeout" or agy_err_reason == "print_timeout":
         return True
-    if raw_error:
-        raw_err_str = (
-            json.dumps(raw_error, sort_keys=True)
-            if isinstance(raw_error, (dict, list))
-            else str(raw_error)
-        )
-        if "print_timeout" in raw_err_str.lower():
-            return True
-    return bool(stderr and "print_timeout" in stderr.lower())
+    for err_obj in (raw_error, agy_err_meta, extra_err_meta):
+        if err_obj:
+            err_str = (
+                json.dumps(err_obj, sort_keys=True)
+                if isinstance(err_obj, (dict, list))
+                else str(err_obj)
+            )
+            if "print_timeout" in err_str.lower():
+                return True
+    if stderr and "print_timeout" in stderr.lower():
+        return True
+    return bool(stdout and "print_timeout" in stdout.lower())
 
 
 def _resolve_host_home() -> Path | None:
@@ -427,9 +445,10 @@ class AgyCliProvider(AgentCliProvider):
             else {"mode": "text"}
         )
         stream_json = bool(mode_meta.get("stream_json", False))
-        agy_err_meta = _extract_agy_error_meta(stderr or "") or _extract_agy_error_meta(
+        stream_err_meta = _extract_agy_error_meta(stderr or "") or _extract_agy_error_meta(
             stdout or ""
         )
+        agy_err_meta = stream_err_meta
         explicitly_non_retryable = bool(
             isinstance(agy_err_meta, dict) and agy_err_meta.get("retryable") is False
         )
@@ -441,15 +460,28 @@ class AgyCliProvider(AgentCliProvider):
             stdout, require_stream_result=stream_json
         )
         if payload is None:
-            detail = _extract_error_excerpt(
-                (stderr or stdout or "no output").strip(), 800
-            )
+            stderr_clean = (stderr or "").strip()
+            stdout_clean = (stdout or "").strip()
+            if stderr_clean and stdout_clean and stdout_clean not in stderr_clean:
+                if stderr_clean in stdout_clean:
+                    detail = _extract_error_excerpt(stdout_clean, 800)
+                else:
+                    detail = (
+                        f"{_extract_error_excerpt(stderr_clean, 400)} | stdout: "
+                        f"{_extract_error_excerpt(stdout_clean, 400)}"
+                    )
+            else:
+                detail = _extract_error_excerpt(
+                    stderr_clean or stdout_clean or "no output", 800
+                )
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
             is_print_timeout = _has_print_timeout_signal(
                 agy_err_reason=agy_err_reason,
                 raw_error=agy_err_meta,
-                stderr=stderr or "",
+                agy_err_meta=agy_err_meta,
+                stderr=stderr_clean,
+                stdout=stdout_clean,
             )
             if explicitly_non_retryable or (
                 not explicitly_retryable and is_print_timeout
@@ -485,7 +517,15 @@ class AgyCliProvider(AgentCliProvider):
                     except json.JSONDecodeError:
                         pass
         if payload_err_meta is not None:
-            agy_err_meta = payload_err_meta
+            merged_err_meta: dict[str, Any] = (
+                dict(agy_err_meta) if isinstance(agy_err_meta, dict) else {}
+            )
+            for k, v in payload_err_meta.items():
+                if (
+                    v is not None and (not isinstance(v, str) or v.strip() != "")
+                ) or k not in merged_err_meta:
+                    merged_err_meta[k] = v
+            agy_err_meta = merged_err_meta
             explicitly_non_retryable = agy_err_meta.get("retryable") is False
             explicitly_retryable = agy_err_meta.get("retryable") is True
             agy_err_reason = str(agy_err_meta.get("reason") or "").strip().lower()
@@ -514,6 +554,8 @@ class AgyCliProvider(AgentCliProvider):
                 finished_reason=finished_reason,
                 agy_err_reason=agy_err_reason,
                 raw_error=raw_error,
+                agy_err_meta=agy_err_meta,
+                extra_err_meta=stream_err_meta,
                 stderr=stderr_clean,
             )
             is_terminal_timeout = explicitly_non_retryable or (

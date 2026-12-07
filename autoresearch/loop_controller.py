@@ -147,6 +147,42 @@ def _scoped_sigterm_exit() -> Iterator[None]:
         signal.signal(signal.SIGTERM, prev_handler)
 
 
+@contextlib.contextmanager
+def _defer_sigterm_exit() -> Iterator[None]:
+    """Defer SIGTERM delivery until teardown completes, then propagate cleanly."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    try:
+        prev_handler = signal.getsignal(signal.SIGTERM)
+    except ValueError:
+        yield
+        return
+    if prev_handler is signal.SIG_IGN:
+        yield
+        return
+    pending = False
+
+    def _defer_handler(_signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = True
+
+    try:
+        signal.signal(signal.SIGTERM, _defer_handler)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+        if pending:
+            if callable(prev_handler):
+                prev_handler(signal.SIGTERM, None)
+            else:
+                raise SystemExit(143)
+
+
 def _with_scoped_sigterm_exit(fn: _F) -> _F:
     @functools.wraps(fn)
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -434,9 +470,17 @@ def update_coscientist_hypothesis_outcome(
         eff_cosci_db = _normalize_db_path(pathlib.Path(cosci_db))
     else:
         try:
-            eff_cosci_db = _normalize_db_path(resolve_cosci_db_for_harness(domain))
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover
+            import tomli as tomllib  # type: ignore[no-redef]
+        try:
+            load_harness(domain)
+        except tomllib.TOMLDecodeError:
+            raise
         except (ValueError, FileNotFoundError):
             eff_cosci_db = _normalize_db_path(resolve_default_cosci_db())
+        else:
+            eff_cosci_db = _normalize_db_path(resolve_cosci_db_for_harness(domain))
     if not eff_cosci_db.is_file():
         return {"updated": False, "reason": "coscientist_db_missing"}
 
@@ -1299,24 +1343,25 @@ def evaluate_brief_with_autoresearchclaw(
             if iter_verdict.early_stop:
                 break
     finally:
-        try:
-            acp.close()
-        finally:
-            if sandbox is not None:
-                live_active_sess = getattr(sandbox, "_active_session", None)
-                has_active_attr = hasattr(sandbox, "_active_session")
-                try:
-                    close_fn = getattr(sandbox, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-                finally:
-                    if colab_session_tracker is not None:
-                        _record_colab_session_tracker(
-                            colab_session_tracker,
-                            sandbox,
-                            live_active_sess=live_active_sess,
-                            has_active_attr=has_active_attr,
-                        )
+        with _defer_sigterm_exit():
+            try:
+                acp.close()
+            finally:
+                if sandbox is not None:
+                    live_active_sess = getattr(sandbox, "_active_session", None)
+                    has_active_attr = hasattr(sandbox, "_active_session")
+                    try:
+                        close_fn = getattr(sandbox, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    finally:
+                        if colab_session_tracker is not None:
+                            _record_colab_session_tracker(
+                                colab_session_tracker,
+                                sandbox,
+                                live_active_sess=live_active_sess,
+                                has_active_attr=has_active_attr,
+                            )
 
     title_str = str(brief.get("title", f"Untitled {plugin.name} Hypothesis"))
     eff_theme = str(brief.get("theme") or plugin.default_theme)
@@ -1792,152 +1837,153 @@ def run_cycle(
                     stopped_early = True
                     break
         finally:
-            if round_shared_colab_session is not None:
-                sessions_to_stop = list(
-                    dict.fromkeys(
-                        s.strip()
-                        for s in (
-                            *round_assigned_sessions,
-                            *(round_session_tracker.get("active_sessions") or ()),
-                            *(round_session_tracker.get("pending_stop_sessions") or ()),
+            with _defer_sigterm_exit():
+                if round_shared_colab_session is not None:
+                    sessions_to_stop = list(
+                        dict.fromkeys(
+                            s.strip()
+                            for s in (
+                                *round_assigned_sessions,
+                                *(round_session_tracker.get("active_sessions") or ()),
+                                *(round_session_tracker.get("pending_stop_sessions") or ()),
+                            )
+                            if isinstance(s, str) and s.strip()
                         )
-                        if isinstance(s, str) and s.strip()
                     )
-                )
-                failed_stops: list[str] = []
-                cc_cleanup: Any = None
-                colab_cls: Any = None
-                cleanup_root = work_dir if cycle_output_dir is not None else ROOT
-                try:
-                    _ensure_rc_importable()
-                    from researchclaw.config import ColabCliConfig, RCConfig
-                    from researchclaw.experiment.colab_cli_sandbox import (
-                        ColabCliSandbox,
-                    )
+                    failed_stops: list[str] = []
+                    cc_cleanup: Any = None
+                    colab_cls: Any = None
+                    cleanup_root = work_dir if cycle_output_dir is not None else ROOT
+                    try:
+                        _ensure_rc_importable()
+                        from researchclaw.config import ColabCliConfig, RCConfig
+                        from researchclaw.experiment.colab_cli_sandbox import (
+                            ColabCliSandbox,
+                        )
 
-                    colab_cls = ColabCliSandbox
-                    if round_cached_colab_cfg is not None:
-                        cc_cleanup = round_cached_colab_cfg
-                    else:
-                        try:
-                            cleanup_cfg = _load_and_customize_rc_config(
-                                plugin,
-                                norm_backend,
-                                colab_gpu=colab_gpu,
-                                colab_state_file=round_shared_state_file,
-                                colab_proxy_url=colab_proxy_url,
-                                project_root=cleanup_root,
-                            )
-                            cc_cleanup = cleanup_cfg.experiment.colab_cli
-                        except Exception as cfg_exc:  # noqa: BLE001
-                            print(
-                                f"[loop_controller] WARNING: failed to load RC config during round Colab cleanup "
-                                f"({cfg_exc}); falling back to base ColabCliConfig to stop {sessions_to_stop}.",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            sf_str = (
-                                str(round_shared_state_file.expanduser().resolve())
-                                if round_shared_state_file is not None
-                                else ""
-                            )
+                        colab_cls = ColabCliSandbox
+                        if round_cached_colab_cfg is not None:
+                            cc_cleanup = round_cached_colab_cfg
+                        else:
                             try:
-                                raw_rc = RCConfig.load(
-                                    plugin.researchclaw_config_path(norm_backend),
+                                cleanup_cfg = _load_and_customize_rc_config(
+                                    plugin,
+                                    norm_backend,
+                                    colab_gpu=colab_gpu,
+                                    colab_state_file=round_shared_state_file,
+                                    colab_proxy_url=colab_proxy_url,
                                     project_root=cleanup_root,
-                                    check_paths=False,
                                 )
-                                fb_updates: dict[str, Any] = {"state_file": sf_str}
-                                if colab_proxy_url is not None:
-                                    fb_updates["proxy_url"] = colab_proxy_url
-                                cc_cleanup = dataclasses.replace(
-                                    raw_rc.experiment.colab_cli, **fb_updates
+                                cc_cleanup = cleanup_cfg.experiment.colab_cli
+                            except Exception as cfg_exc:  # noqa: BLE001
+                                print(
+                                    f"[loop_controller] WARNING: failed to load RC config during round Colab cleanup "
+                                    f"({cfg_exc}); falling back to base ColabCliConfig to stop {sessions_to_stop}.",
+                                    file=sys.stderr,
+                                    flush=True,
                                 )
-                            except Exception:  # noqa: BLE001
-                                cc_cleanup = ColabCliConfig(
-                                    state_file=sf_str,
-                                    proxy_url=colab_proxy_url or "",
+                                sf_str = (
+                                    str(round_shared_state_file.expanduser().resolve())
+                                    if round_shared_state_file is not None
+                                    else ""
                                 )
-                except Exception as imp_exc:  # noqa: BLE001
-                    failed_stops = list(sessions_to_stop)
-                    print(
-                        f"[loop_controller] WARNING: unable to initialize Colab cleanup ({imp_exc}); "
-                        f"preserving state file {round_shared_state_file} for manual stop of {failed_stops}.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-
-                tracked_endpoints = round_session_tracker.get("session_endpoints")
-                ep_lookup = tracked_endpoints if isinstance(tracked_endpoints, dict) else {}
-                if colab_cls is not None and cc_cleanup is not None:
-                    for sess_to_stop in sessions_to_stop:
-                        fb_ep = ep_lookup.get(sess_to_stop)
-                        try:
-                            if isinstance(fb_ep, str) and fb_ep.strip():
                                 try:
-                                    stopped = bool(
-                                        colab_cls.stop_named_session(
-                                            cc_cleanup,
-                                            sess_to_stop,
-                                            fallback_endpoint=fb_ep.strip(),
-                                        )
+                                    raw_rc = RCConfig.load(
+                                        plugin.researchclaw_config_path(norm_backend),
+                                        project_root=cleanup_root,
+                                        check_paths=False,
                                     )
-                                except TypeError:
+                                    fb_updates: dict[str, Any] = {"state_file": sf_str}
+                                    if colab_proxy_url is not None:
+                                        fb_updates["proxy_url"] = colab_proxy_url
+                                    cc_cleanup = dataclasses.replace(
+                                        raw_rc.experiment.colab_cli, **fb_updates
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    cc_cleanup = ColabCliConfig(
+                                        state_file=sf_str,
+                                        proxy_url=colab_proxy_url or "",
+                                    )
+                    except Exception as imp_exc:  # noqa: BLE001
+                        failed_stops = list(sessions_to_stop)
+                        print(
+                            f"[loop_controller] WARNING: unable to initialize Colab cleanup ({imp_exc}); "
+                            f"preserving state file {round_shared_state_file} for manual stop of {failed_stops}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                    tracked_endpoints = round_session_tracker.get("session_endpoints")
+                    ep_lookup = tracked_endpoints if isinstance(tracked_endpoints, dict) else {}
+                    if colab_cls is not None and cc_cleanup is not None:
+                        for sess_to_stop in sessions_to_stop:
+                            fb_ep = ep_lookup.get(sess_to_stop)
+                            try:
+                                if isinstance(fb_ep, str) and fb_ep.strip():
+                                    try:
+                                        stopped = bool(
+                                            colab_cls.stop_named_session(
+                                                cc_cleanup,
+                                                sess_to_stop,
+                                                fallback_endpoint=fb_ep.strip(),
+                                            )
+                                        )
+                                    except TypeError:
+                                        stopped = bool(
+                                            colab_cls.stop_named_session(
+                                                cc_cleanup, sess_to_stop
+                                            )
+                                        )
+                                else:
                                     stopped = bool(
                                         colab_cls.stop_named_session(
                                             cc_cleanup, sess_to_stop
                                         )
                                     )
-                            else:
-                                stopped = bool(
-                                    colab_cls.stop_named_session(
-                                        cc_cleanup, sess_to_stop
-                                    )
+                            except Exception as stop_exc:  # noqa: BLE001
+                                print(
+                                    f"[loop_controller] WARNING: stop_named_session({sess_to_stop!r}) raised "
+                                    f"{stop_exc}; continuing cleanup of remaining round sessions.",
+                                    file=sys.stderr,
+                                    flush=True,
                                 )
-                        except Exception as stop_exc:  # noqa: BLE001
-                            print(
-                                f"[loop_controller] WARNING: stop_named_session({sess_to_stop!r}) raised "
-                                f"{stop_exc}; continuing cleanup of remaining round sessions.",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            stopped = False
-                        if not stopped:
-                            failed_stops.append(sess_to_stop)
+                                stopped = False
+                            if not stopped:
+                                failed_stops.append(sess_to_stop)
 
-                if failed_stops:
-                    retry_cmds = ""
-                    if colab_cls is not None and cc_cleanup is not None:
-                        try:
-                            base_cmd = colab_cls._base_global_args(
-                                cc_cleanup.colab_binary or "colab",
-                                cc_cleanup,
-                                state_file=round_shared_state_file,
-                            )
-                            retry_cmds = "; ".join(
-                                shlex.join([*base_cmd, "stop", "-s", s])
-                                for s in failed_stops
-                            )
-                        except Exception:  # noqa: BLE001
-                            retry_cmds = ""
-                    hint_suffix = f" Manual cleanup: {retry_cmds}" if retry_cmds else ""
-                    print(
-                        f"[loop_controller] WARNING: failed to stop round-shared Colab session(s) "
-                        f"{failed_stops}; preserving state file {round_shared_state_file} for retry."
-                        f"{hint_suffix}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                elif round_shared_state_file is not None:
-                    for sf_tmp in (
-                        round_shared_state_file,
-                        pathlib.Path(f"{round_shared_state_file}.lock"),
-                    ):
-                        try:
-                            if sf_tmp.exists():
-                                sf_tmp.unlink()
-                        except OSError:
-                            pass
+                    if failed_stops:
+                        retry_cmds = ""
+                        if colab_cls is not None and cc_cleanup is not None:
+                            try:
+                                base_cmd = colab_cls._base_global_args(
+                                    cc_cleanup.colab_binary or "colab",
+                                    cc_cleanup,
+                                    state_file=round_shared_state_file,
+                                )
+                                retry_cmds = "; ".join(
+                                    shlex.join([*base_cmd, "stop", "-s", s])
+                                    for s in failed_stops
+                                )
+                            except Exception:  # noqa: BLE001
+                                retry_cmds = ""
+                        hint_suffix = f" Manual cleanup: {retry_cmds}" if retry_cmds else ""
+                        print(
+                            f"[loop_controller] WARNING: failed to stop round-shared Colab session(s) "
+                            f"{failed_stops}; preserving state file {round_shared_state_file} for retry."
+                            f"{hint_suffix}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    elif round_shared_state_file is not None:
+                        for sf_tmp in (
+                            round_shared_state_file,
+                            pathlib.Path(f"{round_shared_state_file}.lock"),
+                        ):
+                            try:
+                                if sf_tmp.exists():
+                                    sf_tmp.unlink()
+                            except OSError:
+                                pass
 
         round_reports.append(
             {

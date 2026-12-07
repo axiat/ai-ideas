@@ -334,6 +334,7 @@ def colab_preflight_report(
     from researchclaw.experiment.colab_cli_sandbox import (
         ColabCliSandbox,
         _redact_colab_secrets,
+        _select_proxy_from_env,
         build_colab_cli_env,
         resolve_colab_binary,
     )
@@ -347,15 +348,7 @@ def colab_preflight_report(
     )
     colab_bin = resolve_colab_binary(cfg.colab_binary)
     cli_env = build_colab_cli_env(cfg)
-    active_proxy = _redact_colab_secrets(
-        cli_env.get("HTTPS_PROXY")
-        or cli_env.get("https_proxy")
-        or cli_env.get("HTTP_PROXY")
-        or cli_env.get("http_proxy")
-        or cli_env.get("ALL_PROXY")
-        or cli_env.get("all_proxy")
-        or ""
-    )
+    active_proxy = _redact_colab_secrets(_select_proxy_from_env(cli_env))
     cli_ok, cli_detail = ColabCliSandbox.check_colab_available(cfg)
     whoami = (
         ColabCliSandbox.query_whoami(cfg)

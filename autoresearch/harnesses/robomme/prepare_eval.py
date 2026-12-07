@@ -87,6 +87,42 @@ def _scoped_sigterm_exit() -> Iterator[None]:
         signal.signal(signal.SIGTERM, prev_handler)
 
 
+@contextlib.contextmanager
+def _defer_sigterm_exit() -> Iterator[None]:
+    """Defer SIGTERM delivery until teardown completes, then propagate cleanly."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    try:
+        prev_handler = signal.getsignal(signal.SIGTERM)
+    except ValueError:
+        yield
+        return
+    if prev_handler is signal.SIG_IGN:
+        yield
+        return
+    pending = False
+
+    def _defer_handler(_signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = True
+
+    try:
+        signal.signal(signal.SIGTERM, _defer_handler)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+        if pending:
+            if callable(prev_handler):
+                prev_handler(signal.SIGTERM, None)
+            else:
+                raise SystemExit(143)
+
+
 def _with_scoped_sigterm_exit(fn: _F) -> _F:
     @functools.wraps(fn)
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -828,6 +864,37 @@ def _is_local_tcp_listening(port: int, log_path: pathlib.Path) -> bool:
     return False
 
 
+def _teardown_sim_policy_server(
+    srv_log: Any, server_proc: subprocess.Popen[Any]
+) -> None:
+    """Stop and reap `serve_policy.py` process group with SIGTERM deferred until done."""
+    with _defer_sigterm_exit():
+        srv_log.close()
+        try:
+            os.killpg(server_proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+        try:
+            server_proc.wait(timeout=10)
+        except Exception:
+            pass
+        try:
+            os.killpg(server_proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                server_proc.kill()
+            except Exception:
+                pass
+        try:
+            server_proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
 @_with_scoped_sigterm_exit
 def run_sim_proxy(
     *,
@@ -997,30 +1064,7 @@ print(json.dumps({{"proxy_sr": sr, "infer_ms": ims, "episodes": len(outcomes), "
             )
         return sim_res
     finally:
-        srv_log.close()
-        try:
-            os.killpg(server_proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            pass
-        try:
-            server_proc.wait(timeout=10)
-        except Exception:
-            pass
-        try:
-            os.killpg(server_proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            try:
-                server_proc.kill()
-            except Exception:
-                pass
-        try:
-            server_proc.wait(timeout=5)
-        except Exception:
-            pass
+        _teardown_sim_policy_server(srv_log, server_proc)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1264,3 +1264,88 @@ def test_round2_p1_6_and_p1_12_agy_parse_outcome_and_empty_home_cleanup(
             capture_dir=cap,
         )
     assert not isinstance(err_pt_meta.value, CliRetryableError)
+
+    # 10. R3-P1-5: Six parse_outcome parser and retry classification regressions
+    # (1) Truncated multiline AGY_ERROR with nested {"code": 503} (rc=0) MUST NOT parse inner dict
+    trunc_multi = 'AGY_ERROR: {\n  "detail": {"code": 503}'
+    assert agy_mod._extract_agy_result_payload(trunc_multi) is None
+    with pytest.raises(CliBackendError):
+        provider.parse_outcome(
+            stdout=trunc_multi,
+            stderr="",
+            returncode=0,
+            capture_dir=cap,
+        )
+
+    # (2) Valid result JSON followed by truncated trailing AGY_ERROR still parses result payload
+    valid_plus_trunc_err = (
+        '{"status": "SUCCESS", "response": "VALID_RESULT_OK"}\n'
+        'AGY_ERROR: {\n  "detail": {"code": 503'
+    )
+    out_vpt = provider.parse_outcome(
+        stdout=valid_plus_trunc_err,
+        stderr="",
+        returncode=0,
+        capture_dir=cap,
+    )
+    assert out_vpt.text == "VALID_RESULT_OK"
+
+    valid_plus_bare_err = '{"status": "SUCCESS", "response": "VALID_BARE_OK"}\nAGY_ERROR:'
+    out_vpb = provider.parse_outcome(
+        stdout=valid_plus_bare_err,
+        stderr="",
+        returncode=0,
+        capture_dir=cap,
+    )
+    assert out_vpb.text == "VALID_BARE_OK"
+
+    # (3) Dict payload["error"] lacking retryable/reason merges missing fields from stderr AGY_ERROR
+    with pytest.raises(CliBackendError) as err_merge:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": {"code": 503, "message": "upstream"},
+                    "response": "",
+                }
+            ),
+            stderr='AGY_ERROR: {"retryable": false, "reason": "auth_failed"}\n',
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_merge.value, CliRetryableError)
+
+    # (4) finished_reason="deadline_exceeded" + empty raw_error + AGY_ERROR print_timeout message
+    #     raises terminal CliBackendError (not CliRetryableError)
+    with pytest.raises(CliBackendError) as err_dl_pt:
+        provider.parse_outcome(
+            stdout=(
+                '{"status": "ERROR", "finished_reason": "deadline_exceeded", "response": ""}\n'
+                'AGY_ERROR: {"message": "print_timeout: request timed out"}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_dl_pt.value, CliRetryableError)
+
+    # (5) payload is None combines both stderr and stdout (does not drop stdout on non-empty stderr warning)
+    with pytest.raises(CliRetryableError) as err_both:
+        provider.parse_outcome(
+            stdout="HTTP 429 RESOURCE_EXHAUSTED from upstream\n",
+            stderr="DeprecationWarning: experimental node flag\n",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert "DeprecationWarning" in str(err_both.value)
+    assert "429" in str(err_both.value)
+
+    # (6) payload is None passes stdout into _has_print_timeout_signal -> terminal CliBackendError
+    with pytest.raises(CliBackendError) as err_stdout_pt:
+        provider.parse_outcome(
+            stdout="print_timeout: timed out after 120s\n",
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+    assert not isinstance(err_stdout_pt.value, CliRetryableError)

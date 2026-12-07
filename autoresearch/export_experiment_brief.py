@@ -257,6 +257,9 @@ def export_from_coscientist(
         """
         cur = conn.execute(sql, params)
         data_dir = eff_cosci_db.parent
+        resolved_data_dir = (
+            eff_cosci_db.resolve().parent if eff_cosci_db.is_symlink() else None
+        )
         target_limit = max(1, int(limit))
         matched_rows: list[tuple[int, int, sqlite3.Row]] = []
         for idx, r in enumerate(cur):
@@ -290,7 +293,10 @@ def export_from_coscientist(
         out: list[dict[str, Any]] = []
         for _q_score, _idx, r in matched_rows:
             item_id = f"cosci:{r['id']}"
-            rec = _load_cosci_artifact_record(data_dir, str(r["artifact_path"] or ""))
+            artifact_rel = str(r["artifact_path"] or "")
+            rec = _load_cosci_artifact_record(data_dir, artifact_rel)
+            if not rec and resolved_data_dir is not None and resolved_data_dir != data_dir:
+                rec = _load_cosci_artifact_record(resolved_data_dir, artifact_rel)
             statement = str(rec.get("statement") or r["summary"] or r["title"] or "").strip()
             mechanism = str(rec.get("mechanism") or r["full_text"] or r["summary"] or "").strip()
             outcomes = str(rec.get("anticipated_outcomes") or "").strip()

@@ -5479,3 +5479,432 @@ def test_round2_p1_3_4_5_11_12_colab_ssh_and_acp_regressions(
         assert secret not in red1, f"Secret {secret!r} leaked in: {red1!r}"
     assert "Basic auth failed; basic check ok" in red1
     assert red1.count("http://[REDACTED]@127.0.0.1:7897") == 2
+
+
+def test_r3_p1_redaction_proxy_reconcile_sigterm_and_stdio_acp_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 P1 regressions: P1-1, P1-2, P1-3, P1-4 (sandbox), and P1-6."""
+    import os
+    import signal
+    import subprocess
+
+    from researchclaw.config import ColabCliConfig, SshRemoteConfig
+    from researchclaw.experiment import colab_cli_sandbox as colab_mod
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+        build_colab_cli_env,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+    from researchclaw.experiment.ssh_sandbox import SshRemoteSandbox
+    from researchclaw.llm.acp_client import ACPClient, ACPConfig
+
+    # ------------------------------------------------------------------
+    # R3-P1-1: `_STANDALONE_BASIC_TOKEN_RE` preserves ML metrics & ordinary
+    #          ML stdout while still redacting real Basic credentials.
+    # ------------------------------------------------------------------
+    ml_stdout = (
+        "SUMMARY condition=Basic metric=accuracy mean=0.85 std=0.02\n"
+        "condition=Basic seed=42 accuracy: 0.75\n"
+        "Basic MLP baseline\n"
+        "Basic 2-layer transformer\n"
+        "Basic val_loss=0.12\n"
+        "Basic ResNet50 epoch=3\n"
+        "Basic BaselineModel score=0.91\n"
+        "Basic Feature= None\n"
+    )
+    red_ml = _redact_colab_secrets(ml_stdout)
+    assert red_ml == ml_stdout, f"ML stdout corrupted by redaction: {red_ml!r}"
+    assert _redact_colab_secrets(red_ml) == red_ml
+    parsed_ml = parse_metrics(red_ml)
+    assert parsed_ml.get("Basic/accuracy_mean") == pytest.approx(0.85)
+    assert parsed_ml.get("accuracy") == pytest.approx(0.75)
+
+    # Real Basic credentials (standalone & headers) MUST still be redacted idempotently
+    basic_creds = (
+        "Basic dXNlcjpwYXNz "
+        "Basic dXNlcjpwYXNz== "
+        "Basic YWJjOmRlZg== "
+        "Basic dXNlcjo= "
+        "Basic YWRtaW46c2VjcmV0 "
+        "Basic dG9rZW4xMjM0NTY= "
+        "Basic AbCdEf12+34/56== "
+        "Authorization: Basic short; "
+        "Proxy-Authorization: Basic dXNlcjpwYXNz=="
+    )
+    red_bc1 = _redact_colab_secrets(basic_creds)
+    red_bc2 = _redact_colab_secrets(red_bc1)
+    assert red_bc1 == red_bc2
+    for leaked in (
+        "dXNlcjpwYXNz",
+        "YWJjOmRlZg==",
+        "dXNlcjo=",
+        "YWRtaW46c2VjcmV0",
+        "dG9rZW4xMjM0NTY=",
+        "AbCdEf12+34/56==",
+        "short",
+    ):
+        assert leaked not in red_bc1, f"Basic credential {leaked!r} leaked in: {red_bc1!r}"
+
+    # End-to-end ColabCliSandbox.run_project preserves Basic metrics in redacted stdout
+    fake_bin_r3 = tmp_path / "fake_colab_r3"
+    fake_bin_r3.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    fake_bin_r3.chmod(0o755)
+    sb_r3_ml = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin_r3), auto_proxy=False),
+        tmp_path / "w_r3_ml",
+    )
+    proj_r3 = tmp_path / "proj_r3"
+    proj_r3.mkdir()
+    (proj_r3 / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    with monkeypatch.context() as mp_r3:
+        mp_r3.setattr(sb_r3_ml, "_ensure_session", lambda: "rc-r3")
+        mp_r3.setattr(
+            sb_r3_ml,
+            "_upload_file",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        raw_exec_out = (
+            "SUMMARY condition=Basic metric=accuracy mean=0.85 std=0.02\n"
+            "condition=Basic seed=42 accuracy: 0.75\n"
+            "Basic MLP baseline Basic val_loss=0.12\n"
+            "debug Basic dXNlcjpwYXNz\n"
+            '__RC_COLAB_META__:{"returncode": 0, "timed_out": false, "elapsed_sec": 0.1}\n'
+        )
+        mp_r3.setattr(
+            sb_r3_ml,
+            "_run_colab",
+            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, raw_exec_out, ""),
+        )
+        res_ml = sb_r3_ml.run_project(proj_r3, entry_point="main.py", timeout_sec=15)
+    assert res_ml.returncode == 0
+    assert "SUMMARY condition=Basic metric=accuracy mean=0.85 std=0.02" in res_ml.stdout
+    assert "Basic MLP baseline Basic val_loss=0.12" in res_ml.stdout
+    assert "dXNlcjpwYXNz" not in res_ml.stdout
+    assert res_ml.metrics.get("Basic/accuracy_mean") == pytest.approx(0.85)
+    assert res_ml.metrics.get("accuracy") == pytest.approx(0.75)
+
+    # ------------------------------------------------------------------
+    # R3-P1-2: ALL_PROXY respected by build_colab_cli_env(), requests HTTPS
+    #          precedence + .strip(), widened _PROXY_CRED_RE, arbitrary auth headers
+    # ------------------------------------------------------------------
+    with monkeypatch.context() as mp_p:
+        for k in (
+            "COLAB_PROXY_URL",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ):
+            mp_p.delenv(k, raising=False)
+        mp_p.setenv("ALL_PROXY", "socks5h://u:p,a)ss@proxy.local:1080")
+        mp_p.setenv("HTTPS_PROXY", "   ")
+        mp_p.setenv("HTTP_PROXY", "http://fallback.local:8080")
+        probe_called = False
+
+        def _forbid_probe() -> str:
+            nonlocal probe_called
+            probe_called = True
+            return "http://127.0.0.1:7897"
+
+        mp_p.setattr(colab_mod, "_detect_local_proxy_if_needed", _forbid_probe)
+        env_built = build_colab_cli_env(ColabCliConfig(auto_proxy=True))
+        assert probe_called is False, "auto_proxy hijacked explicit ALL_PROXY!"
+        assert env_built.get("HTTPS_PROXY") == "   "
+        assert env_built.get("ALL_PROXY") == "socks5h://u:p,a)ss@proxy.local:1080"
+
+        ok_p, msg_p = ColabCliSandbox.check_colab_available(
+            ColabCliConfig(colab_binary=str(fake_bin_r3), auto_proxy=True)
+        )
+        assert ok_p is True
+        assert "socks5h://[REDACTED]@proxy.local:1080" in msg_p
+        assert "fallback.local" not in msg_p
+        assert "p,a)ss" not in msg_p
+
+    proxy_and_auth_sample = (
+        "http://user:p,a)s(s;!$&=+'@proxy:8080 "
+        "http://tokenonly@proxy:8080 "
+        "'http://127.0.0.1:7897','alice@example.com' "
+        "Proxy-Authorization: Negotiate YIIFsecretNeg== "
+        "Authorization: Token ghp_secretTok123 "
+        '{"Authorization": "ApiKey sk-secret99", "Proxy-Authorization": "NTLM TlRMTVNTUA=="} '
+        'Authorization: Digest username="u", response="deadbeef1234"; '
+        "Authorization: rawsecretvalue;"
+    )
+    pa1 = _redact_colab_secrets(proxy_and_auth_sample)
+    pa2 = _redact_colab_secrets(pa1)
+    assert pa1 == pa2, f"Not idempotent: {pa1!r} != {pa2!r}"
+    for leaked in (
+        "p,a)s(s",
+        "tokenonly",
+        "YIIFsecretNeg==",
+        "ghp_secretTok123",
+        "sk-secret99",
+        "TlRMTVNTUA==",
+        "deadbeef1234",
+        "rawsecretvalue",
+    ):
+        assert leaked not in pa1, f"Leaked {leaked!r} in: {pa1!r}"
+    assert pa1.count("http://[REDACTED]@proxy:8080") == 2
+    assert "'http://127.0.0.1:7897','alice@example.com'" in pa1
+    assert "Proxy-Authorization: Negotiate [REDACTED]" in pa1
+    assert "Authorization: Token [REDACTED]" in pa1
+
+    # ------------------------------------------------------------------
+    # R3-P1-3: `_reconcile_timed_out_allocation` honors `raw_pre_list_ep`
+    #          on `post_entries is not None` (including pre_entries=None on ephemeral store)
+    # ------------------------------------------------------------------
+    # Case A: ephemeral store + pre_entries=None + state_file wiped by `colab sessions`
+    #         which returns `[?] <raw_pre_list_ep>` -> MUST stop `raw_pre_list_ep`!
+    sb_eph_r3 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin_r3),
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r3_eph",
+    )
+    assert sb_eph_r3._ephemeral_state_file is True
+    assert sb_eph_r3._state_file is not None
+    sb_eph_r3._state_file.write_text(
+        json.dumps({"rc-eph-r3": {"endpoint": "m-s-eph-orphan"}}),
+        encoding="utf-8",
+    )
+    stopped_eph: list[str] = []
+
+    def _wipe_and_return_untracked(**_kw: object) -> list[tuple[str, str, str]]:
+        assert sb_eph_r3._state_file is not None
+        sb_eph_r3._state_file.write_text("{}", encoding="utf-8")
+        return [("?", "m-s-eph-orphan", "A100")]
+
+    with monkeypatch.context() as mp_r3e:
+        mp_r3e.setattr(sb_eph_r3, "_list_session_entries", _wipe_and_return_untracked)
+        mp_r3e.setattr(
+            sb_eph_r3,
+            "_stop_session_checked",
+            lambda target, **_kw: (stopped_eph.append(target) or True),
+        )
+        reusable_eph = sb_eph_r3._reconcile_timed_out_allocation(
+            "rc-eph-r3", pre_entries=None, requested_hw="A100"
+        )
+    assert reusable_eph is True
+    assert stopped_eph == ["m-s-eph-orphan"]
+    assert sb_eph_r3._session_endpoints.get("rc-eph-r3") == "m-s-eph-orphan"
+
+    # Case B: when stop of `raw_pre_list_ep` fails -> record pending stop & return False
+    sb_eph_r3._state_file.write_text(
+        json.dumps({"rc-eph-fail": {"endpoint": "m-s-eph-fail"}}),
+        encoding="utf-8",
+    )
+
+    def _wipe_and_return_fail(**_kw: object) -> list[tuple[str, str, str]]:
+        assert sb_eph_r3._state_file is not None
+        sb_eph_r3._state_file.write_text("{}", encoding="utf-8")
+        return [("?", "m-s-eph-fail", "A100")]
+
+    with monkeypatch.context() as mp_r3f:
+        mp_r3f.setattr(sb_eph_r3, "_list_session_entries", _wipe_and_return_fail)
+        mp_r3f.setattr(sb_eph_r3, "_stop_session_checked", lambda _t, **_kw: False)
+        reusable_fail = sb_eph_r3._reconcile_timed_out_allocation(
+            "rc-eph-fail", pre_entries=[], requested_hw="A100"
+        )
+    assert reusable_fail is False
+    assert "m-s-eph-fail" in sb_eph_r3._pending_stop_sessions
+    assert sb_eph_r3._session_endpoints.get("rc-eph-fail") == "m-s-eph-fail"
+    sb_eph_r3._pending_stop_sessions.clear()
+
+    # Case C: pre-existing endpoint in `pre_eps` MUST NOT be auto-stopped (returns False)
+    sb_eph_r3._state_file.write_text(
+        json.dumps({"rc-eph-pre": {"endpoint": "m-s-pre-existing"}}),
+        encoding="utf-8",
+    )
+    stopped_pre_r3: list[str] = []
+    with monkeypatch.context() as mp_r3p:
+        mp_r3p.setattr(
+            sb_eph_r3,
+            "_list_session_entries",
+            lambda **_kw: [("?", "m-s-pre-existing", "A100")],
+        )
+        mp_r3p.setattr(
+            sb_eph_r3,
+            "_stop_session_checked",
+            lambda target, **_kw: (stopped_pre_r3.append(target) or True),
+        )
+        assert (
+            sb_eph_r3._reconcile_timed_out_allocation(
+                "rc-eph-pre",
+                pre_entries=[("?", "m-s-pre-existing", "A100")],
+                requested_hw="A100",
+            )
+            is False
+        )
+    assert stopped_pre_r3 == []
+
+    # Case D: non-ephemeral named session with pre_entries=None (`refuse_unverified_named`)
+    sf_named = tmp_path / "named_r3.json"
+    sf_named.write_text(
+        json.dumps({"user-named": {"endpoint": "m-s-named-unverified"}}),
+        encoding="utf-8",
+    )
+    sb_named_r3 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin_r3),
+            session_name="user-named",
+            state_file=str(sf_named),
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r3_named",
+    )
+    stopped_named: list[str] = []
+    with monkeypatch.context() as mp_r3n:
+        mp_r3n.setattr(
+            sb_named_r3,
+            "_list_session_entries",
+            lambda **_kw: [("?", "m-s-named-unverified", "A100")],
+        )
+        mp_r3n.setattr(
+            sb_named_r3,
+            "_stop_session_checked",
+            lambda target, **_kw: (stopped_named.append(target) or True),
+        )
+        assert (
+            sb_named_r3._reconcile_timed_out_allocation(
+                "user-named", pre_entries=None, requested_hw="A100"
+            )
+            is False
+        )
+    assert stopped_named == []
+
+    # ------------------------------------------------------------------
+    # R3-P1-4 (sandbox): First SIGTERM during normal teardown is deferred
+    #          until SshRemoteSandbox cleanup / ColabCliSandbox.close() finishes
+    # ------------------------------------------------------------------
+    # 4a: ColabCliSandbox.close() stops ALL pending sessions + unlinks ephemeral sf before SystemExit(143)
+    sb_sig = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin_r3), auto_proxy=False),
+        tmp_path / "w_r3_sig",
+    )
+    assert sb_sig._state_file is not None
+    sb_sig._state_file.write_text("{}", encoding="utf-8")
+    sb_sig._pending_stop_sessions = ["sess-a", "sess-b"]
+    stopped_sig: list[str] = []
+
+    def _stop_with_sigterm(target: str, **_kw: object) -> bool:
+        stopped_sig.append(target)
+        if target == "sess-a":
+            os.kill(os.getpid(), signal.SIGTERM)
+        return True
+
+    prev_sig = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(
+            signal.SIGTERM,
+            lambda _s, _f: (_ for _ in ()).throw(SystemExit(143)),
+        )
+        with monkeypatch.context() as mp_sig:
+            mp_sig.setattr(sb_sig, "_stop_session_checked", _stop_with_sigterm)
+            with pytest.raises(SystemExit) as exc_sig:
+                sb_sig.close()
+        assert exc_sig.value.code == 143
+        assert stopped_sig == ["sess-a", "sess-b"]
+        assert not sb_sig._state_file.exists()
+    finally:
+        signal.signal(signal.SIGTERM, prev_sig)
+
+    # 4b: SshRemoteSandbox.run_project finally cleanup completes before raising SystemExit(143)
+    ssh_sb = SshRemoteSandbox(SshRemoteConfig(host="dummy-host"), tmp_path / "w_r3_ssh")
+    ssh_proj = tmp_path / "ssh_proj_r3"
+    ssh_proj.mkdir()
+    (ssh_proj / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    ssh_events: list[str] = []
+
+    def _fake_ssh_run(cmd: str, *, timeout_sec: int = 60) -> object:
+        if "mkdir -p" in cmd:
+            ssh_events.append("mkdir")
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False})()
+        if "rm -rf" in cmd:
+            ssh_events.append("cleanup_start")
+            os.kill(os.getpid(), signal.SIGTERM)
+            ssh_events.append("cleanup_done")
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False})()
+        ssh_events.append("exec")
+        return type("R", (), {"returncode": 0, "stdout": "accuracy: 0.5\n", "stderr": "", "timed_out": False})()
+
+    prev_sig2 = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(
+            signal.SIGTERM,
+            lambda _s, _f: (_ for _ in ()).throw(SystemExit(143)),
+        )
+        with monkeypatch.context() as mp_ssh:
+            mp_ssh.setattr(ssh_sb, "_ssh_run", _fake_ssh_run)
+            mp_ssh.setattr(ssh_sb, "_scp_upload", lambda *_a, **_kw: True)
+            with pytest.raises(SystemExit) as exc_ssh:
+                ssh_sb.run_project(ssh_proj, entry_point="main.py", timeout_sec=10)
+        assert exc_ssh.value.code == 143
+        assert ssh_events == ["mkdir", "exec", "cleanup_start", "cleanup_done"]
+    finally:
+        signal.signal(signal.SIGTERM, prev_sig2)
+
+    # ------------------------------------------------------------------
+    # R3-P1-6: Native stdio ACP preflight fails if session/close kills daemon,
+    #          and close() NEVER falls through to acpx in stdio mode
+    # ------------------------------------------------------------------
+    dying_agent = tmp_path / "fake_dying_acp"
+    dying_agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    mid = msg.get('id')\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}}), flush=True)\n"
+        "    elif m == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s1','models':{'currentModelId':'m1'}}}), flush=True)\n"
+        "    elif m == 'session/close':\n"
+        "        sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    dying_agent.chmod(0o755)
+    c_dying = ACPClient(
+        ACPConfig(
+            agent=str(dying_agent),
+            transport="stdio",
+            cwd=str(tmp_path),
+            keep_session=False,
+        )
+    )
+    ok_dying, msg_dying = c_dying.preflight()
+    assert ok_dying is False, f"Expected preflight failure when session/close kills daemon, got: {msg_dying}"
+    assert not c_dying._session_ready
+    c_dying.close()
+
+    # close() in stdio mode NEVER invokes acpx even when _stdio_proc is None & _session_ready=True
+    for agent_name in ("agy", str(dying_agent)):
+        c_stdio_none = ACPClient(
+            ACPConfig(
+                agent=agent_name,
+                transport="stdio",
+                cwd=str(tmp_path),
+                session_name="s-never-acpx",
+            )
+        )
+        c_stdio_none._stdio_proc = None
+        c_stdio_none._session_ready = True
+        acpx_invoked = False
+
+        def _forbid_acpx(*_a: object, **_kw: object) -> object:
+            nonlocal acpx_invoked
+            acpx_invoked = True
+            raise AssertionError("close() in stdio mode MUST NEVER invoke acpx!")
+
+        with monkeypatch.context() as mp_no_acpx:
+            mp_no_acpx.setattr(c_stdio_none, "_resolve_acpx", _forbid_acpx)
+            mp_no_acpx.setattr(subprocess, "run", _forbid_acpx)
+            c_stdio_none.close()
+        assert acpx_invoked is False
+        assert c_stdio_none._session_ready is False
