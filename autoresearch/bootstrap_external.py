@@ -304,9 +304,36 @@ def apply_external_patches(
                     f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
                 )
             patched_files_pre: dict[str, str] = rspec.get("patched_files", {})
-            already_patched_pre = all(
-                (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
-                for rel, sha in patched_files_pre.items()
+            dirty_tracked = {
+                line.strip()
+                for line in _run_git(repo_dir, ["diff", "--name-only"]).stdout.splitlines()
+                if line.strip()
+            }
+            dirty_unrelated = sorted(dirty_tracked - set(patched_files_pre))
+            if dirty_unrelated:
+                raise RuntimeError(
+                    f"{name}: unrelated modified tracked file(s) detected ({dirty_unrelated}); "
+                    "revert or re-run with --reset-modified."
+                )
+            spec_prefixes_pre: tuple[str, ...] = EXTERNAL_SPECS.get(name, {}).get(
+                "overlay_allow_prefixes", ()
+            )
+            if spec_prefixes_pre:
+                stray_pre = sorted(
+                    set(_discover_untracked_overlays(repo_dir, spec_prefixes_pre))
+                    - set(rspec.get("overlay_files", {}))
+                )
+                if stray_pre:
+                    raise RuntimeError(
+                        f"{name}: unexported overlay file(s) detected ({stray_pre}); "
+                        "remove or re-run with --reset-modified."
+                    )
+            already_patched_pre = (
+                bool(patched_files_pre)
+                and all(
+                    (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
+                    for rel, sha in patched_files_pre.items()
+                )
             )
             if not already_patched_pre and patch_file.stat().st_size > 0:
                 check_cp = _run_git(repo_dir, ["apply", "--check", str(patch_file)], check=False)

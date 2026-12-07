@@ -1011,6 +1011,28 @@ def test_agy_parse_outcome_honors_explicit_retryable_true_and_http_504(tmp_path:
             capture_dir=cap,
         )
 
+    # Branch 3 with empty stderr and JSON-escaped AGY_ERROR inside payload["error"] -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"status": "ERROR", "error": 'AGY_ERROR: {"status":"UNAVAILABLE","retryable":true}'}
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+
+    # Branch 3 with structured dict payload["error"] containing retryable=true -> CliRetryableError
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"status": "ERROR", "error": {"status": "UNAVAILABLE", "retryable": True}}
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap,
+        )
+
     # Non-retryable explicit false remains non-retryable CliBackendError
     with pytest.raises(CliBackendError) as non_ret:
         provider.parse_outcome(

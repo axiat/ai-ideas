@@ -154,19 +154,42 @@ stamp="$launch_root/tmp/agy.last-launch"
 lockd="$launch_root/tmp/agy.launch.lock"
 lock_held=0
 iso_home=""
+agy_pid=""
 cleanup() {
   if [ "$lock_held" -eq 1 ] && [ -n "${lockd:-}" ]; then
     rm -rf "$lockd"
     lock_held=0
   fi
   if [ -n "${iso_home:-}" ]; then
+    chmod -R u+rwX "$iso_home" 2>/dev/null || true
     rm -rf "$iso_home"
     iso_home=""
   fi
 }
+# shellcheck disable=SC2329
+on_signal() {
+  sig="$1"
+  exit_code="$2"
+  if [ -n "${agy_pid:-}" ]; then
+    kill "-$sig" "$agy_pid" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt 10 ]; do
+      kill -0 "$agy_pid" 2>/dev/null || break
+      sleep 0.2
+      _i=$((_i + 1))
+    done
+    if kill -0 "$agy_pid" 2>/dev/null; then
+      kill -KILL "$agy_pid" 2>/dev/null || true
+    fi
+    wait "$agy_pid" 2>/dev/null || true
+    agy_pid=""
+  fi
+  cleanup
+  exit "$exit_code"
+}
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 
 if [ "$gap" -gt 0 ]; then
   mkdir -p "$launch_root/tmp"
@@ -208,13 +231,22 @@ iso_home=$(umask 077 && mktemp -d "${tmp_base}/agy-worker-home.XXXXXX") || {
   echo "agy-worker: cannot create isolated HOME" >&2
   exit 1
 }
-chmod 700 "$iso_home"
-mkdir -m 700 "$iso_home/.gemini"
-mkdir -m 700 "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config"
-chmod 700 "$iso_home/.gemini" "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config"
+if ! chmod 700 "$iso_home"; then
+  echo "agy-worker: cannot chmod isolated HOME" >&2
+  exit 1
+fi
+if ! mkdir -m 700 "$iso_home/.gemini" \
+  || ! mkdir -m 700 "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config" \
+  || ! chmod 700 "$iso_home/.gemini" "$iso_home/.gemini/antigravity-cli" "$iso_home/.gemini/config"; then
+  echo "agy-worker: cannot prepare isolated .gemini directories" >&2
+  exit 1
+fi
 host_home="${HOME:-}"
 if [ -z "$host_home" ]; then
-  host_home="$(python3 -c 'import pathlib; print(pathlib.Path.home())' 2>/dev/null || true)"
+  host_home="$(env -u HOME python3 -c 'import pathlib; print(pathlib.Path.home())' 2>/dev/null || true)"
+fi
+if [ -n "$host_home" ] && [ -d "$host_home" ]; then
+  host_home="$(cd "$host_home" && pwd)"
 fi
 if [ -n "$host_home" ]; then
   for auth_fname in \
@@ -226,7 +258,7 @@ if [ -n "$host_home" ]; then
     for rel_dir in ".gemini" ".gemini/antigravity-cli"; do
       src_fp="$host_home/$rel_dir/$auth_fname"
       dst_fp="$iso_home/$rel_dir/$auth_fname"
-      if [ -e "$src_fp" ] && [ ! -e "$dst_fp" ]; then
+      if [ -e "$src_fp" ] && [ ! -e "$dst_fp" ] && [ ! -L "$dst_fp" ]; then
         ln -s "$src_fp" "$dst_fp" 2>/dev/null || true
       fi
     done
@@ -247,6 +279,9 @@ unset GEMINI_API_KEY GOOGLE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY CODEX_API_K
 rc=0
 HOME="$iso_home" agy "${agy_args[@]}" -p "${pre}
 
-${prompt}" || rc=$?
+${prompt}" &
+agy_pid=$!
+wait "$agy_pid" || rc=$?
+agy_pid=""
 cleanup
 exit "$rc"

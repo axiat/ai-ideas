@@ -186,9 +186,9 @@ def _parse_orphan_endpoints(clean_stdout: str) -> set[str]:
 
 _COLAB_SECRET_RE = re.compile(
     r"("
-    r"(?<![A-Za-z0-9_-])(?:colab-runtime-proxy-token|access_token)\s*[:=]\s*"
+    r"(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token[\"']?\s*[:=]\s*[\"']?"
+    r"|(?<![A-Za-z0-9_-])access_token[\"']?\s*[:=]\s*[\"']?"
     r"|[?&]token="
-    r"|(?<![A-Za-z0-9_-])x-colab-runtime-proxy-token\s*:\s*"
     r")([^&\s\"'<>)}\],]+)",
     re.IGNORECASE,
 )
@@ -958,7 +958,7 @@ class ColabCliSandbox:
             )
             return False, f"Colab CLI `sessions` timed out after 25s{proxy_hint}"
         except OSError as exc:
-            return False, f"Failed to invoke Colab CLI: {exc}"
+            return False, f"Failed to invoke Colab CLI: {_redact_colab_secrets(str(exc))}"
 
         combined = _redact_colab_secrets(f"{cp.stdout}\n{cp.stderr}".strip())
         lower = combined.lower()
@@ -1022,7 +1022,7 @@ class ColabCliSandbox:
                 "returncode": cp.returncode,
                 "error": _combine_colab_diag(clean_out, cp.stderr, max_chars=400),
             }
-        text_stripped = clean_out.strip()
+        text_stripped = _redact_colab_secrets(clean_out.strip())
         bal_match = re.search(
             r"(?mi)^(?:Current\s+)?balance:\s*([0-9]+(?:\.[0-9]+)?)",
             text_stripped,
@@ -1103,7 +1103,7 @@ class ColabCliSandbox:
         res_ok: dict[str, object] = {
             "ok": True,
             "email": email,
-            "whoami_text": clean_out.strip(),
+            "whoami_text": _redact_colab_secrets(clean_out.strip()),
         }
         if email:
             _WHOAMI_CACHE[cache_key] = res_ok
@@ -1855,7 +1855,7 @@ class ColabCliSandbox:
                 logger.warning(
                     "Colab session %s lost during bootstrap (%s); invalidating...",
                     self._active_session,
-                    exc,
+                    _redact_colab_secrets(str(exc)),
                 )
                 self._invalidate_dead_session()
 
@@ -1889,7 +1889,7 @@ class ColabCliSandbox:
                         logger.warning(
                             "Attached Colab session %s lost during bootstrap (%s); re-provisioning isolated session...",
                             self.config.session_name,
-                            exc,
+                            _redact_colab_secrets(str(exc)),
                         )
                         self._invalidate_dead_session()
             else:
@@ -1932,7 +1932,7 @@ class ColabCliSandbox:
                         logger.warning(
                             "Attached Colab session %s lost during bootstrap (%s); re-provisioning isolated session...",
                             self.config.session_name,
-                            exc,
+                            _redact_colab_secrets(str(exc)),
                         )
                         self._invalidate_dead_session()
 
@@ -2032,17 +2032,11 @@ class ColabCliSandbox:
                         self._record_pending_stop(sess_name)
                     elif not pre_has_sess:
                         try:
-                            reusable = self._reconcile_timed_out_allocation(
+                            self._reconcile_timed_out_allocation(
                                 sess_name,
                                 pre_entries,
                                 requested_hw=hw_val or "CPU",
                             )
-                            if (
-                                not reusable
-                                and self._ephemeral_state_file
-                                and sess_name not in self._pending_stop_sessions
-                            ):
-                                self._record_pending_stop(sess_name)
                         except BaseException:
                             if not (
                                 pre_entries is None
@@ -2083,7 +2077,7 @@ class ColabCliSandbox:
                         logger.warning(
                             "Newly provisioned Colab session %s lost during bootstrap (%s); invalidating...",
                             sess_name,
-                            exc,
+                            _redact_colab_secrets(str(exc)),
                         )
                         self._invalidate_dead_session()
                         raise
@@ -2626,7 +2620,7 @@ class ColabCliSandbox:
                     if attempt == 0:
                         logger.warning(
                             "Colab session lost during post-provision bootstrap (%s); retrying...",
-                            exc,
+                            _redact_colab_secrets(str(exc)),
                         )
                         continue
                     return SandboxResult(

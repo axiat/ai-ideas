@@ -1458,7 +1458,7 @@ def _create_isolated_agy_home(mirror, host_home):
         directory.mkdir(mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
     if host_home:
-        home_path = pathlib.Path(host_home)
+        home_path = pathlib.Path(host_home).resolve()
         src_gemini = home_path / ".gemini"
         src_app = src_gemini / "antigravity-cli"
         for fname in _AGY_ISOLATED_AUTH_FILES:
@@ -1488,10 +1488,18 @@ def _provider_environment(mirror, environment_delta, *, provider=None):
             environment.pop(key, None)
         host_home = environment.get("HOME")
         if not host_home:
-            try:
-                host_home = str(pathlib.Path.home())
-            except RuntimeError:
-                host_home = None
+            if os.environ.get("HOME") == "":
+                try:
+                    import pwd
+
+                    host_home = pwd.getpwuid(os.getuid()).pw_dir
+                except (ImportError, KeyError, AttributeError):
+                    host_home = None
+            else:
+                try:
+                    host_home = str(pathlib.Path.home())
+                except RuntimeError:
+                    host_home = None
         iso_home = _create_isolated_agy_home(mirror, host_home)
         environment["HOME"] = str(iso_home)
     temporary = pathlib.Path(mirror) / ".tmp"

@@ -356,6 +356,15 @@ class AgyCliProvider(AgentCliProvider):
             payload.get("finished_reason") or payload.get("finish_reason") or ""
         ).strip().lower()
         raw_error = payload.get("error")
+        if agy_err_meta is None and raw_error:
+            if isinstance(raw_error, dict):
+                agy_err_meta = raw_error
+            elif isinstance(raw_error, str):
+                agy_err_meta = _extract_agy_error_meta(raw_error)
+            if isinstance(agy_err_meta, dict):
+                explicitly_non_retryable = agy_err_meta.get("retryable") is False
+                explicitly_retryable = agy_err_meta.get("retryable") is True
+                agy_err_reason = str(agy_err_meta.get("reason") or "").strip().lower()
         has_payload_error = (
             bool(raw_error.strip()) if isinstance(raw_error, str) else bool(raw_error)
         )

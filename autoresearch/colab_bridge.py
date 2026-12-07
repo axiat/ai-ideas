@@ -42,16 +42,19 @@ def _drive_hint_matches(mount_path: pathlib.Path, hint: str) -> bool:
     cannot match `joann@example.org`; `local@` matches prefix, `@domain` matches
     suffix, and non-email partial hints use substring matching.
     """
+    norm_hint = (hint or "").strip().lower()
+    if not norm_hint:
+        return True
     key = _drive_account_match_key(mount_path)
-    if _is_email_hint(hint):
-        return key == hint
-    if "@" in hint:
-        if hint.count("@") == 1 and hint.endswith("@") and len(hint) > 1:
-            return key.startswith(hint)
-        if hint.count("@") == 1 and hint.startswith("@") and len(hint) > 1:
-            return key.endswith(hint)
-        return key == hint
-    return hint in key
+    if _is_email_hint(norm_hint):
+        return key == norm_hint
+    if "@" in norm_hint:
+        if norm_hint.count("@") == 1 and norm_hint.endswith("@") and len(norm_hint) > 1:
+            return key.startswith(norm_hint)
+        if norm_hint.count("@") == 1 and norm_hint.startswith("@") and len(norm_hint) > 1:
+            return key.endswith(norm_hint)
+        return key == norm_hint
+    return norm_hint in key
 
 
 def _drive_account_match_key(mount_path: pathlib.Path) -> str:

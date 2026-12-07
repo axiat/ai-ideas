@@ -239,7 +239,7 @@ def verify_candidate_invariants(
     """Mechanically enforce parameter cap, shape, finiteness, and strict prefix causality."""
     import torch
 
-    with torch.random.fork_rng():
+    with torch.random.fork_rng(devices=[]):
         return _verify_candidate_invariants_impl(
             cls_fn,
             max_params=max_params,
@@ -255,7 +255,7 @@ def _verify_candidate_invariants_impl(
 ) -> dict[str, Any]:
     import torch
 
-    torch.manual_seed(0)
+    torch.default_generator.manual_seed(0)
     net = cls_fn().eval()
     total_params = sum(int(p.numel()) for p in net.parameters())
     if total_params <= 0 or total_params > max_params:
@@ -355,11 +355,19 @@ def _verify_candidate_invariants_impl(
     demo_mask = torch.zeros(bsz, seq_len, dtype=torch.bool)
     demo_mask[:, :5] = True
 
+    def _clone_state_value(val: Any) -> Any:
+        if isinstance(val, torch.Tensor):
+            return val.detach().clone()
+        if isinstance(val, dict):
+            return {k: _clone_state_value(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_clone_state_value(v) for v in val]
+        if isinstance(val, tuple):
+            return tuple(_clone_state_value(v) for v in val)
+        return copy.deepcopy(val)
+
     def _clone_state_dict(sd: dict[str, Any]) -> dict[str, Any]:
-        return {
-            k: (v.detach().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
-            for k, v in sd.items()
-        }
+        return {k: _clone_state_value(v) for k, v in sd.items()}
 
     def _check_causality(
         model: Any,
@@ -370,9 +378,9 @@ def _verify_candidate_invariants_impl(
         max_p = 0.0
         max_t = 0.0
         pert_inputs: list[tuple[int, Any, Any, Any]] = []
-        with torch.random.fork_rng():
+        with torch.random.fork_rng(devices=[]):
             for t_cut in (1, 5, 11):
-                torch.manual_seed(100 + t_cut)
+                torch.default_generator.manual_seed(100 + t_cut)
                 vis_p = vis.clone()
                 st_p = states.clone()
                 dm_p = demo_mask.clone()
@@ -429,8 +437,8 @@ def _verify_candidate_invariants_impl(
             snap = _clone_state_dict(model.state_dict())
             model.train()
             try:
-                with torch.random.fork_rng(), torch.no_grad():
-                    torch.manual_seed(12345)
+                with torch.random.fork_rng(devices=[]), torch.no_grad():
+                    torch.default_generator.manual_seed(12345)
                     out_full_tr = model(vis, states, demo_mask)
                     if not bool(torch.isfinite(out_full_tr).all().item()):
                         raise RuntimeError(
@@ -439,7 +447,7 @@ def _verify_candidate_invariants_impl(
                     for t_cut, vis_p, st_p, dm_p in pert_inputs:
                         model.load_state_dict(_clone_state_dict(snap))
                         model.train()
-                        torch.manual_seed(12345)
+                        torch.default_generator.manual_seed(12345)
                         out_pert_tr = model(vis_p, st_p, dm_p)
                         pert_tr_diff = float(
                             (out_full_tr[:, :t_cut] - out_pert_tr[:, :t_cut]).abs().max().item()
@@ -461,8 +469,8 @@ def _verify_candidate_invariants_impl(
     # non-causal gates/projections/slices (`ZeroInitLeaky`) and BatchNorm/train-mode
     # leakage after parameter updates without corrupting valid non-zero constrained
     # parameters (e.g. small positive temperatures/scales) or frozen parameters.
-    with torch.random.fork_rng():
-        torch.manual_seed(7)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(7)
         net_probe = cls_fn()
         trainable_params = [p for p in net_probe.parameters() if p.requires_grad]
         with torch.no_grad():

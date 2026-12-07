@@ -1273,6 +1273,66 @@ class PortableAgentSmoke(unittest.TestCase):
             info_err = json.loads(cp_err.stdout.strip())
             self.assertFalse(pathlib.Path(info_err["home"]).exists())
 
+            # Direct SIGTERM to agy-worker.sh PID must immediately forward signal,
+            # terminate child agy, clean up iso_home, and exit 143 (no deferred trap leak)
+            import signal as sig_mod
+            import time as time_mod
+
+            sig_iso_marker = root / "sig_iso_home.txt"
+            sig_pid_marker = root / "sig_child_pid.txt"
+            slow_bin_dir = root / "slow_bin"
+            slow_bin_dir.mkdir()
+            slow_agy = slow_bin_dir / "agy"
+            slow_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(sig_pid_marker)!r}).write_text(str(os.getpid()))\n"
+                f"pathlib.Path({str(sig_iso_marker)!r}).write_text(os.environ['HOME'])\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            slow_agy.chmod(0o755)
+            sig_env = dict(
+                base_env,
+                PATH=f"{slow_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                AGY_LAUNCH_GAP_SEC="0",
+            )
+            with subprocess.Popen(
+                [str(ROOT / "agy-worker.sh"), "hello"],
+                env=sig_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as sig_proc:
+                try:
+                    for _ in range(100):
+                        if sig_iso_marker.is_file() and sig_pid_marker.is_file():
+                            break
+                        time_mod.sleep(0.05)
+                    self.assertTrue(sig_iso_marker.is_file())
+                    sig_iso_home = pathlib.Path(sig_iso_marker.read_text(encoding="utf-8").strip())
+                    sig_child_pid = int(sig_pid_marker.read_text(encoding="utf-8").strip())
+                    sig_proc.send_signal(sig_mod.SIGTERM)
+                    sig_rc = sig_proc.wait(timeout=5)
+                    self.assertEqual(sig_rc, 143)
+                    self.assertFalse(
+                        sig_iso_home.exists(),
+                        "Isolated temp HOME leaked on direct SIGTERM to agy-worker.sh",
+                    )
+                    child_dead = False
+                    for _ in range(30):
+                        try:
+                            os.kill(sig_child_pid, 0)
+                            time_mod.sleep(0.05)
+                        except ProcessLookupError:
+                            child_dead = True
+                            break
+                    self.assertTrue(child_dead, f"Child agy PID {sig_child_pid} orphaned after SIGTERM")
+                finally:
+                    if sig_proc.poll() is None:
+                        sig_proc.kill()
+                        sig_proc.wait()
+
     def test_portable_agent_agy_scrubs_vendor_api_keys_and_handles_unset_home(self):
         vendor_keys = {
             "GEMINI_API_KEY": "k1",
@@ -1321,6 +1381,23 @@ class PortableAgentSmoke(unittest.TestCase):
                 )
                 for key in vendor_keys:
                     self.assertNotIn(key, agy_env2)
+
+            # Empty HOME="" must fall back to pwd user home (not "/")
+            import pwd as pwd_mod
+
+            mirror3 = root / "attempt3" / "mirror"
+            mirror3.mkdir(parents=True)
+            fake_pw = mock.Mock(pw_dir=str(fake_home))
+            with (
+                mock.patch.dict(os.environ, {**vendor_keys, "HOME": ""}, clear=False),
+                mock.patch.object(pwd_mod, "getpwuid", return_value=fake_pw),
+            ):
+                agy_env3 = portable_agent._provider_environment(mirror3, {}, provider="agy")
+                self.assertTrue(
+                    (pathlib.Path(agy_env3["HOME"]) / ".gemini" / "oauth_creds.json").is_symlink()
+                )
+                for key in vendor_keys:
+                    self.assertNotIn(key, agy_env3)
 
 
 if __name__ == "__main__":

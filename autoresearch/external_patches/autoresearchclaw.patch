@@ -1,8 +1,8 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..92918a5 100644
+index 04bd730..13b312d 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
-@@ -16,6 +16,57 @@ DEFAULT_PYTHON_PATH = (
+@@ -16,6 +16,61 @@ DEFAULT_PYTHON_PATH = (
  CONFIG_SEARCH_ORDER: tuple[str, ...] = ("config.arc.yaml", "config.yaml")
  
  
@@ -35,8 +35,12 @@ index 04bd730..92918a5 100644
 +                    cleaned = part.strip()
 +                    if cleaned:
 +                        out.append(int(cleaned))
++            elif isinstance(item, int):
++                out.append(item)
 +            else:
-+                out.append(int(item))
++                raise TypeError(
++                    f"Expected integer element in sequence, got {type(item).__name__}"
++                )
 +        return tuple(out)
 +    raise TypeError(f"Expected integer or sequence of integers, got {type(raw).__name__}")
 +
@@ -60,7 +64,7 @@ index 04bd730..92918a5 100644
  def _safe_int(val: Any, default: int) -> int:
      """Convert value to int, handling None/null YAML values."""
      if val is None:
-@@ -101,6 +152,7 @@ EXPERIMENT_MODES = {
+@@ -101,6 +156,7 @@ EXPERIMENT_MODES = {
      "docker",
      "ssh_remote",
      "colab_drive",
@@ -68,7 +72,7 @@ index 04bd730..92918a5 100644
      "agentic",
      "collider_agent",  # Physics: ColliderAgent via Claude Code + Magnus
      "biology_agent",   # Biology: Biology-Agent (FBA / pFBA / FVA via COBRApy + BIGG) via Claude Code
-@@ -151,6 +203,7 @@ class RuntimeConfig:
+@@ -151,6 +207,7 @@ class RuntimeConfig:
      max_parallel_tasks: int = 1
      approval_timeout_hours: int = 12
      retry_limit: int = 0
@@ -76,7 +80,7 @@ index 04bd730..92918a5 100644
  
  
  @dataclass(frozen=True)
-@@ -189,6 +242,10 @@ class AcpConfig:
+@@ -189,6 +246,10 @@ class AcpConfig:
      session_name: str = "researchclaw"
      timeout_sec: int = 1800
      max_turns: int = 1
@@ -87,7 +91,7 @@ index 04bd730..92918a5 100644
  
  
  @dataclass(frozen=True)
-@@ -285,6 +342,9 @@ class SshRemoteConfig:
+@@ -285,6 +346,9 @@ class SshRemoteConfig:
      timeout_sec: int = 600  # default 10 min for experiment execution
      scp_timeout_sec: int = 300  # default 5 min for file uploads
      setup_timeout_sec: int = 300  # default 5 min for setup commands
@@ -97,7 +101,7 @@ index 04bd730..92918a5 100644
  
  
  @dataclass(frozen=True)
-@@ -295,6 +355,34 @@ class ColabDriveConfig:
+@@ -295,6 +359,34 @@ class ColabDriveConfig:
      poll_interval_sec: int = 30
      timeout_sec: int = 3600
      setup_script: str = ""  # commands to run before experiment, written to setup.sh
@@ -132,7 +136,7 @@ index 04bd730..92918a5 100644
  
  
  @dataclass(frozen=True)
-@@ -597,6 +685,7 @@ class ExperimentConfig:
+@@ -597,6 +689,7 @@ class ExperimentConfig:
      stat_agent: StatAgentConfig = field(default_factory=StatAgentConfig)
      ssh_remote: SshRemoteConfig = field(default_factory=SshRemoteConfig)
      colab_drive: ColabDriveConfig = field(default_factory=ColabDriveConfig)
@@ -140,7 +144,7 @@ index 04bd730..92918a5 100644
      code_agent: CodeAgentConfig = field(default_factory=CodeAgentConfig)
      opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
      benchmark_agent: BenchmarkAgentConfig = field(default_factory=BenchmarkAgentConfig)
-@@ -969,6 +1058,7 @@ class RCConfig:
+@@ -969,6 +1062,7 @@ class RCConfig:
                  max_parallel_tasks=int(runtime.get("max_parallel_tasks", 1)),
                  approval_timeout_hours=int(runtime.get("approval_timeout_hours", 12)),
                  retry_limit=int(runtime.get("retry_limit", 0)),
@@ -148,7 +152,7 @@ index 04bd730..92918a5 100644
              ),
              notifications=NotificationsConfig(
                  channel=notifications["channel"],
-@@ -1207,6 +1297,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
+@@ -1207,6 +1301,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
              session_name=acp_data.get("session_name", "researchclaw"),
              timeout_sec=int(acp_data.get("timeout_sec", 1800)),
              max_turns=_safe_int(acp_data.get("max_turns"), 1),
@@ -159,7 +163,7 @@ index 04bd730..92918a5 100644
          ),
      )
  
-@@ -1341,6 +1435,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1341,6 +1439,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
      docker_data = data.get("docker") or {}
      ssh_data = data.get("ssh_remote") or {}
      colab_data = data.get("colab_drive") or {}
@@ -167,7 +171,7 @@ index 04bd730..92918a5 100644
      return ExperimentConfig(
          mode=data.get("mode", "simulated"),
          time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
-@@ -1360,7 +1455,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1360,7 +1459,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
          docker=DockerSandboxConfig(
              image=docker_data.get("image", "researchclaw/experiment:latest"),
              gpu_enabled=bool(docker_data.get("gpu_enabled", True)),
@@ -176,7 +180,7 @@ index 04bd730..92918a5 100644
              memory_limit_mb=_safe_int(docker_data.get("memory_limit_mb"), 8192),
              network_policy=_validate_network_policy(
                  docker_data.get("network_policy", "setup_only"),
-@@ -1376,12 +1471,12 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1376,12 +1475,12 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              user=ssh_data.get("user", ""),
              port=_safe_int(ssh_data.get("port"), 22),
              key_path=ssh_data.get("key_path", ""),
@@ -191,7 +195,7 @@ index 04bd730..92918a5 100644
              use_docker=bool(ssh_data.get("use_docker", False)),
              docker_image=ssh_data.get("docker_image", "researchclaw/experiment:latest"),
              docker_network_policy=_validate_network_policy(
-@@ -1394,12 +1489,130 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1394,12 +1493,130 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
              setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
@@ -325,7 +329,7 @@ index 04bd730..92918a5 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..0f11117 100644
+index eec6ad7..e4ccc0f 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -18,8 +18,10 @@ Requirements:
@@ -443,7 +447,7 @@ index eec6ad7..0f11117 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -50,87 +140,614 @@ DONE = DRIVE_ROOT / "done"
+@@ -50,87 +140,617 @@ DONE = DRIVE_ROOT / "done"
  for d in [PENDING, RUNNING, DONE]:
      d.mkdir(parents=True, exist_ok=True)
  
@@ -828,16 +832,19 @@ index eec6ad7..0f11117 100644
 +    cannot match `joann@example.org`; `local@` matches prefix, `@domain` matches
 +    suffix, and non-email partial hints use substring matching.
 +    """
++    norm_hint = (hint or "").strip().lower()
++    if not norm_hint:
++        return True
 +    key = _drive_account_match_key(mount_path)
-+    if _is_email_hint(hint):
-+        return key == hint
-+    if "@" in hint:
-+        if hint.count("@") == 1 and hint.endswith("@") and len(hint) > 1:
-+            return key.startswith(hint)
-+        if hint.count("@") == 1 and hint.startswith("@") and len(hint) > 1:
-+            return key.endswith(hint)
-+        return key == hint
-+    return hint in key
++    if _is_email_hint(norm_hint):
++        return key == norm_hint
++    if "@" in norm_hint:
++        if norm_hint.count("@") == 1 and norm_hint.endswith("@") and len(norm_hint) > 1:
++            return key.startswith(norm_hint)
++        if norm_hint.count("@") == 1 and norm_hint.startswith("@") and len(norm_hint) > 1:
++            return key.endswith(norm_hint)
++        return key == norm_hint
++    return norm_hint in key
 +
 +
 +def _drive_account_match_key(mount_path: Path) -> str:
@@ -1111,7 +1118,7 @@ index eec6ad7..0f11117 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +766,7 @@ class ColabDriveSandbox:
+@@ -149,6 +769,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -1119,7 +1126,7 @@ index eec6ad7..0f11117 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +823,19 @@ class ColabDriveSandbox:
+@@ -205,8 +826,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -1139,7 +1146,7 @@ index eec6ad7..0f11117 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,25 +843,89 @@ class ColabDriveSandbox:
+@@ -214,25 +846,89 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -1238,7 +1245,7 @@ index eec6ad7..0f11117 100644
  
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
-@@ -245,13 +938,81 @@ class ColabDriveSandbox:
+@@ -245,13 +941,81 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -1322,7 +1329,7 @@ index eec6ad7..0f11117 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +1023,80 @@ class ColabDriveSandbox:
+@@ -262,41 +1026,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -1419,7 +1426,7 @@ index eec6ad7..0f11117 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +1113,100 @@ class ColabDriveSandbox:
+@@ -313,46 +1116,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -1618,30 +1625,21 @@ index 08073bf..c22e306 100644
          return ColabDriveSandbox(colab_cfg, workdir)
  
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
-index 768ad22..bc5387c 100644
+index 768ad22..4a8cba1 100644
 --- a/researchclaw/experiment/ssh_sandbox.py
 +++ b/researchclaw/experiment/ssh_sandbox.py
-@@ -239,6 +239,7 @@ class SshRemoteSandbox:
+@@ -239,10 +239,45 @@ class SshRemoteSandbox:
                  entry_point=entry_point,
                  args=entry_args,
                  env_overrides=env_overrides,
 +                run_tag=run_id,
              )
  
-         start = time.monotonic()
-@@ -250,8 +251,37 @@ class SshRemoteSandbox:
-         # 5. Parse metrics from stdout
-         metrics = parse_metrics(result.stdout)
- 
--        # 6. Clean up remote directory
--        self._ssh_run(f"rm -rf {remote_dir_q}", timeout_sec=15)
-+        # 6. Unconditionally sweep lingering remote workers (by cwd or RC_SSH_RUN_TAG
-+        #    in /proc/[0-9]*/environ) and remove remote_dir in a single SSH round-trip.
 +        run_tag_q = shlex.quote(f"RC_SSH_RUN_TAG={run_id}")
 +        cleanup_cmd = (
 +            f'_rd=$(readlink -f {remote_dir_q} 2>/dev/null || printf %s {remote_dir_q}); '
 +            f'_tag={run_tag_q}; '
-+            '_pids=""; '
++            'set --; '
 +            'for d in /proc/[0-9]*; do '
 +            '  [ -d "$d" ] || continue; '
 +            '  _pid=${d#/proc/}; '
@@ -1652,24 +1650,42 @@ index 768ad22..bc5387c 100644
 +            '    "$_rd"|"$_rd"/*) _match=1 ;; '
 +            '  esac; '
 +            '  if [ "$_match" = 0 ] && [ -r "$d/environ" ]; then '
-+            '    if tr "\\0" "\\n" < "$d/environ" 2>/dev/null | grep -Fqx "$_tag"; then '
++            '    if tr "\\000" "\\n" < "$d/environ" 2>/dev/null | grep -Fqx "$_tag"; then '
 +            '      _match=1; '
 +            '    fi; '
 +            '  fi; '
-+            '  if [ "$_match" = 1 ]; then _pids="$_pids $_pid"; fi; '
++            '  if [ "$_match" = 1 ]; then set -- "$@" "$_pid"; fi; '
 +            'done; '
-+            'if [ -n "$_pids" ]; then '
-+            '  kill -TERM $_pids 2>/dev/null || true; '
++            'if [ "$#" -gt 0 ]; then '
++            '  kill -TERM "$@" 2>/dev/null || true; '
 +            '  sleep 2; '
-+            '  kill -KILL $_pids 2>/dev/null || true; '
++            '  kill -KILL "$@" 2>/dev/null || true; '
 +            'fi; '
 +            f'rm -rf {remote_dir_q}'
 +        )
-+        self._ssh_run(cleanup_cmd, timeout_sec=20)
++
+         start = time.monotonic()
+-        result = self._ssh_run(exec_cmd, timeout_sec=timeout_sec)
++        try:
++            result = self._ssh_run(exec_cmd, timeout_sec=timeout_sec)
++        finally:
++            # 6. Unconditionally sweep lingering remote workers (by cwd or RC_SSH_RUN_TAG
++            #    in /proc/[0-9]*/environ) and remove remote_dir in a single SSH round-trip.
++            self._ssh_run(cleanup_cmd, timeout_sec=20)
+         elapsed = time.monotonic() - start
  
+         timed_out = result.timed_out
+@@ -250,9 +285,6 @@ class SshRemoteSandbox:
+         # 5. Parse metrics from stdout
+         metrics = parse_metrics(result.stdout)
+ 
+-        # 6. Clean up remote directory
+-        self._ssh_run(f"rm -rf {remote_dir_q}", timeout_sec=15)
+-
          return SandboxResult(
              returncode=result.returncode,
-@@ -269,6 +299,7 @@ class SshRemoteSandbox:
+             stdout=result.stdout,
+@@ -269,6 +301,7 @@ class SshRemoteSandbox:
          entry_point: str,
          args: list[str] | None = None,
          env_overrides: dict[str, str] | None = None,
@@ -1677,7 +1693,7 @@ index 768ad22..bc5387c 100644
      ) -> str:
          """Build command to run Python directly on remote host (with basic sandboxing)."""
          cfg = self.config
-@@ -278,36 +309,51 @@ class SshRemoteSandbox:
+@@ -278,36 +311,51 @@ class SshRemoteSandbox:
          arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
          arg_suffix = f" {arg_text}" if arg_text else ""
          _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1747,7 +1763,7 @@ index 768ad22..bc5387c 100644
          )
  
      def _build_docker_exec_cmd(
-@@ -350,11 +396,19 @@ class SshRemoteSandbox:
+@@ -350,11 +398,19 @@ class SshRemoteSandbox:
              parts.extend(["--gpus", "all"])
  
          _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1772,7 +1788,7 @@ index 768ad22..bc5387c 100644
          parts.append(shlex.quote(cfg.docker_image))
          parts.extend(["python3", "-u", shlex.quote(entry_point)])
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..400c451 100644
+index 20f0336..95a6cd5 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,23 @@ Key advantage: a single persistent session maintains context across all
@@ -1939,7 +1955,7 @@ index 20f0336..400c451 100644
          )
  
 +    def _is_agy_agent(self) -> bool:
-+        agent = self.config.agent
++        agent = os.path.expanduser(self.config.agent)
 +        if os.path.basename(agent) == "agy":
 +            return True
 +        resolved = shutil.which(agent) if not os.path.isabs(agent) else agent
@@ -2447,10 +2463,10 @@ index 20f0336..400c451 100644
 +        if self._stdio_proc is not None and self._stdio_proc.poll() is None:
 +            return
 +        self.close()
-+        agent = self.config.agent
++        agent = os.path.expanduser(self.config.agent)
 +        agent_bin = shutil.which(agent) if not os.path.isabs(agent) else agent
 +        if not agent_bin:
-+            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
++            raise RuntimeError(f"ACP agent binary not found: {self.config.agent!r}")
 +        agent_bin = os.path.abspath(agent_bin)
 +
 +        is_agy = (
@@ -2566,7 +2582,7 @@ index 20f0336..400c451 100644
 +                },
 +                timeout_sec=30,
 +            )
-+        except Exception:
++        except BaseException:
 +            self.close()
 +            raise
 +
@@ -2781,10 +2797,10 @@ index 2e58835..6b05e2f 100644
                  if pdf_file.exists():
                      packaged.append(f"{tex_path.stem}.pdf")
 diff --git a/tests/test_rc_config.py b/tests/test_rc_config.py
-index d6dc7c0..a735b1f 100644
+index d6dc7c0..e6ec75d 100644
 --- a/tests/test_rc_config.py
 +++ b/tests/test_rc_config.py
-@@ -396,3 +396,52 @@ def test_load_uses_file_parent_as_default_project_root(tmp_path: Path):
+@@ -396,3 +396,56 @@ def test_load_uses_file_parent_as_default_project_root(tmp_path: Path):
  
      assert config.project.name == "demo"
      assert config.knowledge_base.root == "docs/kb"
@@ -2804,6 +2820,10 @@ index d6dc7c0..a735b1f 100644
 +    assert _as_int_tuple([0, "2", "4,5", None]) == (0, 2, 4, 5)
 +    with pytest.raises(ValueError):
 +        _as_int_tuple(True)
++    with pytest.raises(TypeError):
++        _as_int_tuple(1.9)
++    with pytest.raises(TypeError):
++        _as_int_tuple([1.9])
 +
 +    assert _as_str_tuple(None) == ()
 +    assert _as_str_tuple("") == ()

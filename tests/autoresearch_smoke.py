@@ -5099,16 +5099,42 @@ def get_harness(): return MiniLm()
                 "            assert float(self.frozen_w.abs().max().item()) == 0.0, 'frozen_w mutated!'\n"
                 "        x = torch.cat([vis, states], dim=-1)\n"
                 "        return (x @ self.frozen_w).view(vis.shape[0], vis.shape[1], 20, 8)\n"
-                "torch.manual_seed(987654)\n"
-                "rng_before = torch.get_rng_state().clone()\n"
-                "expected_next = torch.randn(4)\n"
-                "torch.set_rng_state(rng_before)\n"
-                "rep1 = prepare_eval.verify_candidate_invariants(FrozenAndExtraStateCausal)\n"
-                "assert rep1['meta_device_verified'] is True\n"
-                "actual_next = torch.randn(4)\n"
-                "assert torch.equal(expected_next, actual_next), 'RNG state leaked out of verify_candidate_invariants!'\n"
-                "rep2 = prepare_eval.verify_candidate_invariants(AllFrozenCausal)\n"
-                "assert rep2['meta_device_verified'] is True\n"
+                "class TrainOnlyNonLeafExtraState(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.proj = nn.Linear(2056, 160)\n"
+                "        self._buf = None\n"
+                "    def get_extra_state(self):\n"
+                "        return {'tag': 'v1', 'buf': self._buf}\n"
+                "    def set_extra_state(self, state):\n"
+                "        self._buf = state.get('buf')\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        out = self.proj(torch.cat([vis, states], dim=-1))\n"
+                "        if self.training:\n"
+                "            self._buf = out[:, :1, :2]\n"
+                "        return out.view(vis.shape[0], vis.shape[1], 20, 8)\n"
+                "orig_fork = torch.random.fork_rng\n"
+                "fork_kw = []\n"
+                "def _spy_fork(*a, **kw):\n"
+                "    fork_kw.append((a, kw))\n"
+                "    return orig_fork(*a, **kw)\n"
+                "torch.random.fork_rng = _spy_fork\n"
+                "try:\n"
+                "    torch.manual_seed(987654)\n"
+                "    rng_before = torch.get_rng_state().clone()\n"
+                "    expected_next = torch.randn(4)\n"
+                "    torch.set_rng_state(rng_before)\n"
+                "    rep1 = prepare_eval.verify_candidate_invariants(FrozenAndExtraStateCausal)\n"
+                "    assert rep1['meta_device_verified'] is True\n"
+                "    actual_next = torch.randn(4)\n"
+                "    assert torch.equal(expected_next, actual_next), 'RNG state leaked out of verify_candidate_invariants!'\n"
+                "    rep2 = prepare_eval.verify_candidate_invariants(AllFrozenCausal)\n"
+                "    assert rep2['meta_device_verified'] is True\n"
+                "    rep3 = prepare_eval.verify_candidate_invariants(TrainOnlyNonLeafExtraState)\n"
+                "    assert rep3['meta_device_verified'] is True\n"
+                "    assert fork_kw and all(kw.get('devices') == [] for _a, kw in fork_kw), f'fork_rng must pass devices=[]: {fork_kw}'\n"
+                "finally:\n"
+                "    torch.random.fork_rng = orig_fork\n"
                 "print('P1_8_OK')\n"
             )
             cp_p18 = subprocess.run(
@@ -5178,6 +5204,15 @@ def get_harness(): return MiniLm()
                         target_root=tgt2, patch_root=pdir2, reset_modified=False
                     )
                 # Repo 1 MUST remain completely untouched!
+                self.assertEqual((r1_tgt / "pkg1" / "m.py").read_text(encoding="utf-8"), "v = 1\n")
+                self.assertFalse((r1_tgt / "pkg1" / "ov.py").exists())
+                # Restore m.py, add stray unexported overlay in repo2 -> preflight must reject before mutating repo1!
+                (r2_tgt / "pkg2" / "m.py").write_text("v = 1\n", encoding="utf-8")
+                (r2_tgt / "pkg2" / "stray_unexported.py").write_text("bad = 1\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "unexported overlay"):
+                    be_mod.apply_external_patches(
+                        target_root=tgt2, patch_root=pdir2, reset_modified=False
+                    )
                 self.assertEqual((r1_tgt / "pkg1" / "m.py").read_text(encoding="utf-8"), "v = 1\n")
                 self.assertFalse((r1_tgt / "pkg1" / "ov.py").exists())
 

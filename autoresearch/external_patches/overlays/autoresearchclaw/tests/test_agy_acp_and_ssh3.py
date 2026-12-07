@@ -4487,6 +4487,16 @@ def test_p1_2_3_4_5_7_9_13_colab_acp_and_ssh_regressions(
     assert "&token=[REDACTED]" in redacted
     assert tok1 not in _combine_colab_diag(raw_err, "", max_chars=200)
     assert tok1 not in _decode_timeout_stream(raw_err.encode("utf-8"))
+    # Quoted / JSON / Python-dict repr token formats must also be redacted
+    for quoted_raw in (
+        f'{{"access_token": "{tok2}"}}',
+        f"{{'X-Colab-Runtime-Proxy-Token': '{tok1}'}}",
+        f'colab-runtime-proxy-token="{tok1}"',
+        f"access_token='{tok2}'",
+    ):
+        q_red = _redact_colab_secrets(quoted_raw)
+        assert tok1 not in q_red and tok2 not in q_red, f"Quoted secret leaked: {q_red!r}"
+        assert "[REDACTED]" in q_red
 
     # End-to-end upload failure & exec failure & stop failure MUST not leak token in result or logs
     secret_bin = tmp_path / "secret_colab"
@@ -4694,6 +4704,27 @@ def test_p1_2_3_4_5_7_9_13_colab_acp_and_ssh_regressions(
     assert sb_ki._pending_stop_sessions == []
     assert not ki_sf.exists()
 
+    # KeyboardInterrupt during colab new MUST NOT override _reconcile_timed_out_allocation's
+    # refusal to stop a pre-existing endpoint in an ephemeral store
+    sb_ki_refuse = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(prune_bin), auto_proxy=False, keep_alive=False),
+        tmp_path / "ki_refuse_work",
+    )
+    monkeypatch.setattr(sb_ki_refuse, "_list_session_entries", lambda **_kw: [])
+    monkeypatch.setattr(
+        sb_ki_refuse,
+        "_reconcile_timed_out_allocation",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        sb_ki_refuse,
+        "_run_colab",
+        lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        sb_ki_refuse._ensure_session()
+    assert sb_ki_refuse._pending_stop_sessions == []
+
     # ------------------------------------------------------------------
     # P1-5: Missing upload paths containing "expired"/"pruned" MUST NOT
     #       kill a healthy owned VM
@@ -4855,6 +4886,26 @@ def test_p1_2_3_4_5_7_9_13_colab_acp_and_ssh_regressions(
     assert "export RC_SSH_RUN_TAG" not in cleanup_cmd
     assert "rm -rf" in cleanup_cmd
     assert cleanup_cmd.index("kill -KILL") < cleanup_cmd.index("rm -rf")
+    assert 'kill -TERM "$@"' in cleanup_cmd and 'kill -KILL "$@"' in cleanup_cmd
+
+    # Verify KeyboardInterrupt during remote execution STILL runs cleanup_cmd
+    ssh_ki_cmds: list[str] = []
+    sb_ssh_ki = SshRemoteSandbox(
+        SshRemoteConfig(host="fake-host", user="u", isolate_network=False),
+        tmp_path / "ssh_ki",
+    )
+    monkeypatch.setattr(sb_ssh_ki, "_scp_upload", lambda *_a, **_kw: True)
+
+    def _ki_ssh(command: str, *, timeout_sec: int | None = None) -> _SshResult:
+        ssh_ki_cmds.append(command)
+        if len(ssh_ki_cmds) == 2:
+            raise KeyboardInterrupt("simulated ctrl-c during remote run")
+        return _SshResult(0, "", "", timed_out=False)
+
+    monkeypatch.setattr(sb_ssh_ki, "_ssh_run", _ki_ssh)
+    with pytest.raises(KeyboardInterrupt):
+        sb_ssh_ki.run("print('ok')", timeout_sec=30)
+    assert len(ssh_ki_cmds) == 3 and "rm -rf" in ssh_ki_cmds[2] and "$d/environ" in ssh_ki_cmds[2]
 
     # Verify _build_inline_subproc_source kills grandchild after clean leader exit & has except BaseException
     gc_inline_pid = tmp_path / "inline_gc.pid"
