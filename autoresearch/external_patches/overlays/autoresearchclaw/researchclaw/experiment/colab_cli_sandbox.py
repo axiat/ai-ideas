@@ -31,6 +31,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import urllib.parse
 import uuid
 import weakref
 from pathlib import Path
@@ -151,10 +152,9 @@ _COLAB_UPDATE_BANNER_TOKENS = (
 )
 _SESSION_ALREADY_GONE_TOKENS = (
     "no active sessions",
-    "404 client error",
-    "404 not found",
     "appears to be lost",
 )
+_HTTP_404_STATUS_RE = re.compile(r"(?<![\w.,-])404(?![\w-])")
 
 
 def validate_colab_session_name(name: str) -> str:
@@ -260,12 +260,12 @@ _PROXY_URI_SCHEME = r"(?:https?|socks[45][ah]?)"
 _ANY_URI_SCHEME = r"[A-Za-z][A-Za-z0-9+.-]*"
 _PROXY_CRED_RE = re.compile(
     r"((?<=')" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"(?:[^/\s,:@?#'\"<>{}\[\]]+:[^/\s@?#'\"<>{}\[\]]*|:[^/\s@?#'\"<>{}\[\]]+)"
+    r"(?:[^/\s:@?#'\"<>{}\[\]]+:(?![0-9]+,)[^/\s@?#'\"<>{}\[\]]*|:(?![0-9]+,)[^/\s@?#'\"<>{}\[\]]+)"
     r"(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
     r"|((?<=')" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
     r"[^/\s,:@?#'\"<>{}\[\]]+(?:@[^/\s,@?#'\"<>{}\[\]]*)*@"
     r"|((?<![A-Za-z0-9+.'-])" + _ANY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
-    r"(?:[^/\s,:@?#\"<>{}\[\]]+:[^/\s@?#\"<>{}\[\]]*|:[^/\s@?#\"<>{}\[\]]+)"
+    r"(?:[^/\s:@?#\"<>{}\[\]]+:(?![0-9]+,)[^/\s@?#\"<>{}\[\]]*|:(?![0-9]+,)[^/\s@?#\"<>{}\[\]]+)"
     r"(?:@[^/\s,@?#\"<>{}\[\]]*)*@"
     r"|((?<![A-Za-z0-9+.'-])" + _PROXY_URI_SCHEME + r"://)(?!\[REDACTED\]@)"
     r"[^/\s,:@?#\"<>{}\[\]]+(?:@[^/\s,@?#\"<>{}\[\]]*)*@",
@@ -287,7 +287,57 @@ _AUTH_PARAM_VAL = (
     r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
     r")"
 )
-_AUTH_PARAM = rf"[A-Za-z_][A-Za-z0-9_.-]*={_AUTH_PARAM_VAL}"
+_AUTH_PARAM = rf"[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*{_AUTH_PARAM_VAL}"
+_AUTH_SINGLE_TOKEN = (
+    r'(?:"(?:[^"\\\r\n]|\\.)*"'
+    r"|'(?:[^'\\\r\n]|\\.)*'"
+    r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*)"
+)
+_AUTH_VAL_KNOWN = (
+    r"(?:"
+    + _AUTH_PARAM
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")*"
+    + r"|"
+    + _AUTH_SINGLE_TOKEN
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")+"
+    + r"|"
+    + _AUTH_SINGLE_TOKEN
+    + r")"
+)
+_AUTH_VAL_UNKNOWN = (
+    r"(?:"
+    + _AUTH_PARAM
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")*"
+    + r"|[A-Za-z][A-Za-z0-9_.-]*[ \t]+"
+    + _AUTH_PARAM
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")+"
+    + r'|[A-Za-z][A-Za-z0-9_.-]*[ \t]+(?:'
+    + r'"(?:[^"\\\r\n]|\\.)*"'
+    + r"|'(?:[^'\\\r\n]|\\.)*'"
+    + r"|(?!\[REDACTED\])(?!(?:Proxy-)?Authorization[ \t]*[:=])"
+    + r"(?![A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[^=\s])"
+    + r"[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
+    + r")"
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")*"
+    + r"|"
+    + _AUTH_SINGLE_TOKEN
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM
+    + r")+"
+    + r"|"
+    + _AUTH_SINGLE_TOKEN
+    + r")"
+)
 _AUTH_HEADER_RE = re.compile(
     rf'((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
@@ -295,36 +345,22 @@ _AUTH_HEADER_RE = re.compile(
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
     rf'|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
-    r"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*"
-    rf'(?:{_KNOWN_AUTH_SCHEMES}[ \t]+|(?!{_KNOWN_AUTH_SCHEMES}[ \t]+)(?!["\']|\\")))'
+    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_KNOWN_AUTH_SCHEMES}[ \t]+)"
     r"(?!\[REDACTED\])"
-    r"(?:"
-    + _AUTH_PARAM
-    + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
-    + r")*"
-    + r'|(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\'|[^&\s"\'<>)}\],;]+(?:;[^&\s"\'<>)}\],;]+)*)'
-    + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
-    + r")+"
-    + r'|[A-Za-z][A-Za-z0-9_.-]*[ \t]+(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^\'\\\r\n]|\\.)*\')'
-    + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
-    + r")*"
-    + r'|"(?:[^"\\\r\n]|\\.)*"'
-    + r"|'(?:[^'\\\r\n]|\\.)*'"
-    + r"|[^&\s\"'<>)}\],;]+(?:;[^&\s\"'<>)}\],;]+)*"
-    + r")",
+    + _AUTH_VAL_KNOWN
+    + r"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*)"
+    + rf'(?!{_KNOWN_AUTH_SCHEMES}[ \t]+)(?!["\']|\\")(?!\[REDACTED\])'
+    + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
 )
 _COLAB_SECRET_RE = re.compile(
     r"("
-    r"(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token[\"']?\s*[:=]\s*[\"']?"
-    r"|(?<![A-Za-z0-9_-])x-goog-colab-token[\"']?\s*[:=]\s*[\"']?"
-    r"|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)[\"']?\s*[:=]\s*[\"']?"
+    r'(?<![A-Za-z0-9_-])(?:x-)?colab-runtime-proxy-token(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
+    r'|(?<![A-Za-z0-9_-])x-goog-colab-token(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
+    r'|(?<![A-Za-z0-9_-])(?:access_token|refresh_token|id_token|client_secret)(?:\\"|["\'])?\s*[:=]\s*(?:\\"|["\'])?'
     r"|(?<![A-Za-z0-9_-])Bearer\s+"
     r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
-    r")(?!\[REDACTED\])([^&\s\"'<>)}\],;]+)",
+    r")(?!\[REDACTED\])([^&\s\"'\\<>)}\],;]+)",
     re.IGNORECASE,
 )
 _STANDALONE_BASIC_TOKEN_RE = re.compile(
@@ -404,7 +440,14 @@ def _replace_proxy_cred(match: re.Match[str]) -> str:
 
 
 def _replace_auth_header(match: re.Match[str]) -> str:
-    prefix = match.group(1) or match.group(2) or match.group(3) or match.group(4) or ""
+    prefix = (
+        match.group(1)
+        or match.group(2)
+        or match.group(3)
+        or match.group(4)
+        or match.group(5)
+        or ""
+    )
     return f"{prefix}[REDACTED]"
 
 
@@ -412,6 +455,30 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
     if _is_likely_basic_credential_token(match.group(2)):
         return f"{match.group(1)}[REDACTED]"
     return match.group(0)
+
+
+def _redact_proxy_url(url: str | None) -> str:
+    """Redact credentials from a structured single proxy URL via `urllib.parse.urlsplit`."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return _redact_colab_secrets(raw)
+    if parts.scheme and parts.netloc and "@" in parts.netloc:
+        _userinfo, _sep, hostport = parts.netloc.rpartition("@")
+        redacted = urllib.parse.urlunsplit(
+            (
+                parts.scheme,
+                f"[REDACTED]@{hostport}",
+                parts.path,
+                parts.query,
+                parts.fragment,
+            )
+        )
+        return _redact_colab_secrets(redacted)
+    return _redact_colab_secrets(raw)
 
 
 def _redact_colab_secrets(text: str | None) -> str:
@@ -433,7 +500,12 @@ def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
     if f"session '{sess_name.lower()}' not found" in diag_lower:
         return True
-    if "/unassign/" in diag_lower and ": not found" in diag_lower:
+    if "/unassign/" in diag_lower and (
+        ": not found" in diag_lower
+        or "404 client error" in diag_lower
+        or "404 not found" in diag_lower
+        or _HTTP_404_STATUS_RE.search(diag_lower) is not None
+    ):
         return True
     return any(tok in diag_lower for tok in _SESSION_ALREADY_GONE_TOKENS)
 
@@ -662,6 +734,21 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
                 env.pop(key, None)
     explicit_proxy = (config.proxy_url or env.get("COLAB_PROXY_URL", "")).strip()
     if explicit_proxy:
+        try:
+            parsed_proxy = urllib.parse.urlsplit(explicit_proxy)
+            proxy_scheme = parsed_proxy.scheme.lower()
+            proxy_host = parsed_proxy.hostname
+        except ValueError:
+            proxy_scheme = ""
+            proxy_host = None
+        if proxy_scheme != "http" or not proxy_host:
+            safe_url = _redact_proxy_url(explicit_proxy)
+            raise ValueError(
+                f"Unsupported Colab CLI proxy_url {safe_url!r}: only 'http://' proxy URLs "
+                "are supported for Colab CLI / websocket-client (injecting 'https://' or "
+                "'socks*://' into HTTPS_PROXY causes cleartext CONNECT/credential leakage "
+                "in websocket-client)."
+            )
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[key] = explicit_proxy
         return env
@@ -670,7 +757,7 @@ def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     )
     if not has_https_proxy:
         all_proxy_val = (env.get("all_proxy") or env.get("ALL_PROXY") or "").strip()
-        if all_proxy_val and all_proxy_val.lower().startswith(("http://", "https://")):
+        if all_proxy_val and all_proxy_val.lower().startswith("http://"):
             env["https_proxy"] = all_proxy_val
             env["HTTPS_PROXY"] = all_proxy_val
     has_env_proxy = bool(_select_proxy_from_env(env))
@@ -855,6 +942,42 @@ class _ColabCleanupState:
     ephemeral_state_files_to_clean: set[Path] = field(default_factory=set)
 
 
+def _resolve_stop_target(
+    sess: str,
+    *,
+    owned_ep: str | None,
+    state_file_path: Path | None,
+    is_ephemeral_store: bool,
+    allow_endpoint_fallback: bool,
+) -> tuple[str, str | None, bool]:
+    """Choose a rebound-safe `colab stop -s <target>` argument.
+
+    Returns `(target, fallback_ep, allow_fallback)`:
+    - If `owned_ep` is known and the store currently maps `sess` to a DIFFERENT endpoint
+      (rebound by user), targets `owned_ep` directly with fallback disabled so the rebound
+      VM is never killed and our owned VM is stopped.
+    - If `owned_ep` is known in a non-ephemeral shared store backed by a real sessions file
+      on disk, targets `owned_ep` directly to eliminate TOCTOU rebind races while still
+      letting `colab stop` clean matching store keys.
+    - Otherwise stops by `sess` with `fallback_ep` retained for 0.8.1 pruned-store fallback.
+    """
+    if not allow_endpoint_fallback:
+        return sess, None, False
+    store_ep = _read_session_endpoint_from_state_file(state_file_path, sess)
+    if owned_ep and owned_ep != sess:
+        if store_ep is not None and store_ep != owned_ep:
+            return owned_ep, None, False
+        state_target = (
+            state_file_path
+            if state_file_path is not None
+            else (Path.home() / ".config" / "colab-cli" / "sessions.json")
+        )
+        if not is_ephemeral_store and state_target.is_file():
+            return owned_ep, None, False
+        return sess, owned_ep, True
+    return sess, store_ep, True
+
+
 def _stop_session_for_state(
     state: _ColabCleanupState,
     sess: str,
@@ -872,11 +995,20 @@ def _stop_session_for_state(
         else state_file_override
     )
     eff_state_path = eff_state if isinstance(eff_state, Path) else None
-    fallback_ep = (
-        state.session_endpoints.get(sess)
-        or _read_session_endpoint_from_state_file(eff_state_path, sess)
-        if _allow_endpoint_fallback
-        else None
+    is_ephem = bool(
+        eff_state_path is not None
+        and (
+            (state.ephemeral_state_file and eff_state_path == state.state_file)
+            or eff_state_path in state.ephemeral_state_files_to_clean
+        )
+    )
+    owned_ep = state.session_endpoints.get(sess)
+    target, fallback_ep, allow_fallback = _resolve_stop_target(
+        sess,
+        owned_ep=owned_ep,
+        state_file_path=eff_state_path,
+        is_ephemeral_store=is_ephem,
+        allow_endpoint_fallback=_allow_endpoint_fallback,
     )
     cmd = [
         *ColabCliSandbox._base_global_args(
@@ -886,7 +1018,7 @@ def _stop_session_for_state(
         ),
         "stop",
         "-s",
-        sess,
+        target,
     ]
     manual_cmd = shlex.join(cmd)
     try:
@@ -904,7 +1036,7 @@ def _stop_session_for_state(
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Failed to stop Colab session %s during finalization (%s). Manual cleanup: %s",
-            sess,
+            target,
             _redact_colab_secrets(str(exc)),
             manual_cmd,
         )
@@ -914,24 +1046,24 @@ def _stop_session_for_state(
     if any(tok in diag_lower for tok in _AUTH_PROMPT_TOKENS):
         logger.warning(
             "Failed to stop Colab session %s during finalization (not authenticated, rc=%d: %s). Manual cleanup: %s",
-            sess,
+            target,
             cp.returncode,
             diag[-240:],
             manual_cmd,
         )
         return False
     if cp.returncode == 0:
-        logger.info("Finalizer stopped Colab session %s", sess)
+        logger.info("Finalizer stopped Colab session %s", target)
         return True
     if (
-        _allow_endpoint_fallback
+        allow_fallback
         and fallback_ep
-        and fallback_ep != sess
-        and _is_friendly_name_not_found(sess, diag_lower)
+        and fallback_ep != target
+        and _is_friendly_name_not_found(target, diag_lower)
     ):
         logger.info(
             "Finalizer stop for pruned Colab session %s returned not found; retrying via endpoint %s",
-            sess,
+            target,
             fallback_ep,
         )
         return _stop_session_for_state(
@@ -941,12 +1073,12 @@ def _stop_session_for_state(
             state_file_override=state_file_override,
             _allow_endpoint_fallback=False,
         )
-    if _is_session_already_gone(sess, diag_lower):
-        logger.info("Finalizer stopped Colab session %s", sess)
+    if _is_session_already_gone(target, diag_lower):
+        logger.info("Finalizer stopped Colab session %s", target)
         return True
     logger.warning(
         "Failed to stop Colab session %s during finalization (rc=%d: %s). Manual cleanup: %s",
-        sess,
+        target,
         cp.returncode,
         diag[-240:],
         manual_cmd,
@@ -1173,8 +1305,11 @@ class ColabCliSandbox:
                 f"Colab CLI binary {config.colab_binary!r} not found. "
                 "Install via `uv tool install google-colab-cli`.",
             )
-        env = build_colab_cli_env(config)
-        proxy_used = _redact_colab_secrets(_select_proxy_from_env(env))
+        try:
+            env = build_colab_cli_env(config)
+        except ValueError as exc:
+            return False, str(exc)
+        proxy_used = _redact_proxy_url(_select_proxy_from_env(env))
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
         cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "sessions"]
@@ -1232,7 +1367,10 @@ class ColabCliSandbox:
         colab_bin = resolve_colab_binary(config.colab_binary)
         if not colab_bin:
             return {"ok": False, "error": f"Colab CLI binary not found: {config.colab_binary!r}"}
-        env = build_colab_cli_env(config)
+        try:
+            env = build_colab_cli_env(config)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         cmd = [*cls._base_global_args(colab_bin, config), "usage"]
         try:
             cp = subprocess.run(
@@ -1291,7 +1429,10 @@ class ColabCliSandbox:
         colab_bin = resolve_colab_binary(config.colab_binary)
         if not colab_bin:
             return {"ok": False, "email": "", "error": f"Colab CLI binary not found: {config.colab_binary!r}"}
-        env = build_colab_cli_env(config)
+        try:
+            env = build_colab_cli_env(config)
+        except ValueError as exc:
+            return {"ok": False, "email": "", "error": str(exc)}
         proxy_eff = _select_proxy_from_env(env)
         cache_key = (
             colab_bin,
@@ -1364,16 +1505,25 @@ class ColabCliSandbox:
         if not colab_bin or not session_name:
             return False
         validate_colab_session_name(session_name)
-        env = build_colab_cli_env(config)
+        try:
+            env = build_colab_cli_env(config)
+        except ValueError as exc:
+            logger.warning("Failed to stop Colab session %s: %s", session_name, exc)
+            return False
         explicit_state = (getattr(config, "state_file", "") or "").strip()
         state_fp = Path(explicit_state).expanduser().resolve() if explicit_state else None
-        fb_ep: str | None = None
+        owned_ep: str | None = None
         if isinstance(fallback_endpoint, str) and fallback_endpoint.strip():
-            fb_ep = fallback_endpoint.strip()
-            validate_colab_session_name(fb_ep)
-        else:
-            fb_ep = _read_session_endpoint_from_state_file(state_fp, session_name)
-        cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "stop", "-s", session_name]
+            owned_ep = fallback_endpoint.strip()
+            validate_colab_session_name(owned_ep)
+        target, fb_ep, allow_fallback = _resolve_stop_target(
+            session_name,
+            owned_ep=owned_ep,
+            state_file_path=state_fp,
+            is_ephemeral_store=False,
+            allow_endpoint_fallback=True,
+        )
+        cmd = [*cls._base_global_args(colab_bin, config, state_file=state_fp), "stop", "-s", target]
         manual_cmd = shlex.join(cmd)
         try:
             cp = subprocess.run(
@@ -1390,7 +1540,7 @@ class ColabCliSandbox:
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Failed to stop Colab session %s (%s). Manual cleanup: %s",
-                session_name,
+                target,
                 _redact_colab_secrets(str(exc)),
                 manual_cmd,
             )
@@ -1400,32 +1550,33 @@ class ColabCliSandbox:
         if any(tok in diag_lower for tok in _AUTH_PROMPT_TOKENS):
             logger.warning(
                 "Failed to stop Colab session %s (not authenticated, rc=%d: %s). Manual cleanup: %s",
-                session_name,
+                target,
                 cp.returncode,
                 diag[-240:],
                 manual_cmd,
             )
             return False
         if cp.returncode == 0:
-            logger.info("Stopped Colab session %s", session_name)
+            logger.info("Stopped Colab session %s", target)
             return True
         if (
-            fb_ep
-            and fb_ep != session_name
-            and _is_friendly_name_not_found(session_name, diag_lower)
+            allow_fallback
+            and fb_ep
+            and fb_ep != target
+            and _is_friendly_name_not_found(target, diag_lower)
         ):
             logger.info(
                 "Colab session %s returned not found during stop; retrying via backend endpoint %s",
-                session_name,
+                target,
                 fb_ep,
             )
             return cls.stop_named_session(config, fb_ep, fallback_endpoint=None)
-        if _is_session_already_gone(session_name, diag_lower):
-            logger.info("Colab session %s already absent during stop (%s)", session_name, diag[-160:])
+        if _is_session_already_gone(target, diag_lower):
+            logger.info("Colab session %s already absent during stop (%s)", target, diag[-160:])
             return True
         logger.warning(
             "Failed to stop Colab session %s (rc=%d: %s). Manual cleanup: %s",
-            session_name,
+            target,
             cp.returncode,
             diag[-240:],
             manual_cmd,
@@ -1608,18 +1759,27 @@ class ColabCliSandbox:
             else state_file_override
         )
         eff_state_path = eff_state if isinstance(eff_state, Path) else None
-        fallback_ep = (
-            self._session_endpoints.get(sess)
-            or _read_session_endpoint_from_state_file(eff_state_path, sess)
-            if _allow_endpoint_fallback
-            else None
+        is_ephem = bool(
+            eff_state_path is not None
+            and (
+                (self._ephemeral_state_file and eff_state_path == self._state_file)
+                or eff_state_path in self._ephemeral_state_files_to_clean
+            )
+        )
+        owned_ep = self._session_endpoints.get(sess)
+        target, fallback_ep, allow_fallback = _resolve_stop_target(
+            sess,
+            owned_ep=owned_ep,
+            state_file_path=eff_state_path,
+            is_ephemeral_store=is_ephem,
+            allow_endpoint_fallback=_allow_endpoint_fallback,
         )
         manual_cmd = self._format_manual_stop_cmd(
-            sess, state_file_override=state_file_override
+            target, state_file_override=state_file_override
         )
         try:
             cp = self._run_colab(
-                ["stop", "-s", sess],
+                ["stop", "-s", target],
                 timeout_sec=timeout_sec,
                 state_file_override=state_file_override,
             )
@@ -1627,7 +1787,7 @@ class ColabCliSandbox:
             logger.warning(
                 "Failed to stop Colab session %s (%s); preserving state file for retry. "
                 "Manual cleanup: %s",
-                sess,
+                target,
                 _redact_colab_secrets(str(exc)),
                 manual_cmd,
             )
@@ -1638,24 +1798,24 @@ class ColabCliSandbox:
             logger.warning(
                 "Failed to stop Colab session %s (not authenticated, rc=%d: %s); preserving state file for retry. "
                 "Manual cleanup: %s",
-                sess,
+                target,
                 cp.returncode,
                 diag[-240:],
                 manual_cmd,
             )
             return False
         if cp.returncode == 0:
-            logger.info("Stopped Colab session %s", sess)
+            logger.info("Stopped Colab session %s", target)
             return True
         if (
-            _allow_endpoint_fallback
+            allow_fallback
             and fallback_ep
-            and fallback_ep != sess
-            and _is_friendly_name_not_found(sess, diag_lower)
+            and fallback_ep != target
+            and _is_friendly_name_not_found(target, diag_lower)
         ):
             logger.info(
                 "Colab session %s returned not found during stop; retrying via backend endpoint %s",
-                sess,
+                target,
                 fallback_ep,
             )
             return self._stop_session_checked(
@@ -1664,17 +1824,17 @@ class ColabCliSandbox:
                 state_file_override=state_file_override,
                 _allow_endpoint_fallback=False,
             )
-        if _is_session_already_gone(sess, diag_lower):
+        if _is_session_already_gone(target, diag_lower):
             logger.info(
                 "Colab session %s already absent during stop (%s)",
-                sess,
+                target,
                 diag[-160:],
             )
             return True
         logger.warning(
             "Failed to stop Colab session %s (rc=%d: %s); preserving state file for retry. "
             "Manual cleanup: %s",
-            sess,
+            target,
             cp.returncode,
             diag[-240:],
             manual_cmd,
@@ -2007,6 +2167,7 @@ class ColabCliSandbox:
             if ep == sess_name and name != sess_name
         ]
         if owned_post:
+            ep_candidates = owned_post
             if pre_entries is not None:
                 pre_pairs = {(name, ep) for name, ep, _hw in pre_entries}
                 pre_eps = {ep for _name, ep, _hw in pre_entries}
@@ -2023,6 +2184,7 @@ class ColabCliSandbox:
                         [ep for _n, ep, _h in owned_post],
                     )
                     return False
+                ep_candidates = newly_created
             elif sess_name == self.config.session_name and not self._ephemeral_state_file:
                 logger.warning(
                     "Timed-out `colab new -s %s` with unavailable pre-snapshot; "
@@ -2031,7 +2193,7 @@ class ColabCliSandbox:
                 )
                 return False
 
-            for _n, _ep, _hw in owned_post:
+            for _n, _ep, _hw in ep_candidates:
                 if _ep and _ep != "?":
                     try:
                         validate_colab_session_name(_ep)
@@ -2328,6 +2490,10 @@ class ColabCliSandbox:
                         }
                     )
 
+                # Clear any stale endpoint recorded from an earlier reconciled attempt
+                # before provisioning a fresh VM under `sess_name`.
+                self._session_endpoints.pop(sess_name, None)
+
                 new_args = ["new", "-s", sess_name]
                 if hw_kind == "gpu" and hw_val:
                     new_args.extend(["--gpu", hw_val])
@@ -2336,16 +2502,65 @@ class ColabCliSandbox:
                 if use_high_mem:
                     new_args.append("--high-mem")
 
+                registered_active = False
+                reconciled_attempt = False
+                lower_attempt = ""
                 try:
                     cp_new = self._run_colab(new_args, timeout_sec=180)
+                    if cp_new.returncode == 0:
+                        with _defer_sigterm_exit():
+                            self._active_session = sess_name
+                            self._owns_session = True
+                            registered_active = True
+                            if sess_name not in self._provisioned_sessions:
+                                self._provisioned_sessions.append(sess_name)
+                            self._allocated_hardware = hw_val or "CPU"
+                            self._capture_session_endpoint(
+                                sess_name, query_cli_fallback=True
+                            )
+                            logger.info(
+                                "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
+                                sess_name,
+                                self._allocated_hardware,
+                                use_high_mem,
+                            )
+                    else:
+                        with _defer_sigterm_exit():
+                            last_detail = _combine_colab_diag(
+                                cp_new.stdout, cp_new.stderr, max_chars=800
+                            )
+                            lower_attempt = last_detail.lower()
+                            pre_has_sess = bool(
+                                pre_entries is not None
+                                and any(
+                                    sess_name in (name, ep)
+                                    for name, ep, _hw in pre_entries
+                                )
+                            )
+                            should_reconcile = _is_new_reconcile_error(
+                                lower_attempt
+                            ) or (
+                                not pre_has_sess
+                                and _state_file_has_session(self._state_file, sess_name)
+                            )
+                            if should_reconcile:
+                                reusable = self._reconcile_timed_out_allocation(
+                                    sess_name,
+                                    pre_entries,
+                                    requested_hw=hw_val or "CPU",
+                                )
+                                if not reusable:
+                                    sess_name = self._fresh_session_name()
+                            reconciled_attempt = True
                 except subprocess.TimeoutExpired:
-                    reusable = self._reconcile_timed_out_allocation(
-                        sess_name,
-                        pre_entries,
-                        requested_hw=hw_val or "CPU",
-                    )
-                    if not reusable:
-                        sess_name = self._fresh_session_name()
+                    with _defer_sigterm_exit():
+                        reusable = self._reconcile_timed_out_allocation(
+                            sess_name,
+                            pre_entries,
+                            requested_hw=hw_val or "CPU",
+                        )
+                        if not reusable:
+                            sess_name = self._fresh_session_name()
                     last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"
                     shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                     errors.append(f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail}")
@@ -2353,60 +2568,58 @@ class ColabCliSandbox:
                         continue
                     break
                 except BaseException:
-                    pre_has_sess = bool(
-                        pre_entries is not None
-                        and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
-                    )
-                    pre_eps = (
-                        {ep for _name, ep, _hw in pre_entries}
-                        if pre_entries is not None
-                        else set()
-                    )
-                    refuse_unverified_named = bool(
-                        pre_entries is None
-                        and sess_name == self.config.session_name
-                        and not self._ephemeral_state_file
-                    )
-                    if not pre_has_sess and _state_file_has_session(self._state_file, sess_name):
-                        ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
-                        if not refuse_unverified_named and not (ep and ep in pre_eps):
-                            if ep:
-                                self._session_endpoints[sess_name] = ep
-                            self._record_pending_stop(sess_name)
-                    elif not pre_has_sess:
-                        reconcile_done = False
-                        try:
-                            with _defer_sigterm_exit():
-                                self._reconcile_timed_out_allocation_unlocked(
-                                    sess_name,
-                                    pre_entries,
-                                    requested_hw=hw_val or "CPU",
+                    with _defer_sigterm_exit():
+                        if not registered_active and not reconciled_attempt:
+                            pre_has_sess = bool(
+                                pre_entries is not None
+                                and any(
+                                    sess_name in (name, ep)
+                                    for name, ep, _hw in pre_entries
                                 )
-                                reconcile_done = True
-                        except BaseException:
-                            if not reconcile_done and not refuse_unverified_named:
+                            )
+                            pre_eps = (
+                                {ep for _name, ep, _hw in pre_entries}
+                                if pre_entries is not None
+                                else set()
+                            )
+                            refuse_unverified_named = bool(
+                                pre_entries is None
+                                and sess_name == self.config.session_name
+                                and not self._ephemeral_state_file
+                            )
+                            if not pre_has_sess and _state_file_has_session(
+                                self._state_file, sess_name
+                            ):
                                 ep = _read_session_endpoint_from_state_file(
                                     self._state_file, sess_name
                                 )
-                                if not (ep and ep in pre_eps):
+                                if not refuse_unverified_named and not (
+                                    ep and ep in pre_eps
+                                ):
                                     if ep:
                                         self._session_endpoints[sess_name] = ep
                                     self._record_pending_stop(sess_name)
+                            elif not pre_has_sess:
+                                reconcile_done = False
+                                try:
+                                    self._reconcile_timed_out_allocation(
+                                        sess_name,
+                                        pre_entries,
+                                        requested_hw=hw_val or "CPU",
+                                    )
+                                    reconcile_done = True
+                                except BaseException:
+                                    if not reconcile_done and not refuse_unverified_named:
+                                        ep = _read_session_endpoint_from_state_file(
+                                            self._state_file, sess_name
+                                        )
+                                        if not (ep and ep in pre_eps):
+                                            if ep:
+                                                self._session_endpoints[sess_name] = ep
+                                            self._record_pending_stop(sess_name)
                     raise
 
                 if cp_new.returncode == 0:
-                    self._active_session = sess_name
-                    self._owns_session = True
-                    if sess_name not in self._provisioned_sessions:
-                        self._provisioned_sessions.append(sess_name)
-                    self._allocated_hardware = hw_val or "CPU"
-                    self._capture_session_endpoint(sess_name, query_cli_fallback=True)
-                    logger.info(
-                        "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
-                        sess_name,
-                        self._allocated_hardware,
-                        use_high_mem,
-                    )
                     if (
                         self.config.keep_alive
                         and self.config.session_name
@@ -2431,24 +2644,6 @@ class ColabCliSandbox:
                         raise
                     return sess_name
 
-                last_detail = _combine_colab_diag(cp_new.stdout, cp_new.stderr, max_chars=800)
-                lower_attempt = last_detail.lower()
-                pre_has_sess = bool(
-                    pre_entries is not None
-                    and any(sess_name in (name, ep) for name, ep, _hw in pre_entries)
-                )
-                should_reconcile = _is_new_reconcile_error(lower_attempt) or (
-                    not pre_has_sess
-                    and _state_file_has_session(self._state_file, sess_name)
-                )
-                if should_reconcile:
-                    reusable = self._reconcile_timed_out_allocation(
-                        sess_name,
-                        pre_entries,
-                        requested_hw=hw_val or "CPU",
-                    )
-                    if not reusable:
-                        sess_name = self._fresh_session_name()
                 shape_tag = "(high_mem)" if use_high_mem and len(shape_attempts) > 1 else ""
                 errors.append(
                     f"{hw_kind}={hw_val or 'CPU'}{shape_tag}: {last_detail[-300:]}"

@@ -6050,15 +6050,25 @@ def test_r4_p1_colab_proxy_auth_redaction_sigterm_and_hf_uri_metrics(
         assert env_all_case.get("https_proxy") == "http://lower-all.local:8083"
         assert env_all_case.get("HTTPS_PROXY") == "http://lower-all.local:8083"
 
-    # (3) HTTP(S) `ALL_PROXY`-only mirrors into `HTTPS_PROXY`/`https_proxy` for websocket-client
+    # (3) HTTP-only `ALL_PROXY` mirrors into `HTTPS_PROXY`/`https_proxy` for websocket-client,
+    #     while `https://` `ALL_PROXY` MUST NOT mirror (would trigger cleartext CONNECT leak in websocket-client)
     with monkeypatch.context() as mp_all_http:
         _clear_proxy_env(mp_all_http)
         mp_all_http.setenv("HTTPS_PROXY", "   ")
-        mp_all_http.setenv("ALL_PROXY", "https://u:p@all-tls.local:8443")
+        mp_all_http.setenv("ALL_PROXY", "http://u:p@all-http.local:8080")
         env_all_http = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
-        assert env_all_http.get("https_proxy") == "https://u:p@all-tls.local:8443"
-        assert env_all_http.get("HTTPS_PROXY") == "https://u:p@all-tls.local:8443"
-        assert _select_proxy_from_env(env_all_http) == "https://u:p@all-tls.local:8443"
+        assert env_all_http.get("https_proxy") == "http://u:p@all-http.local:8080"
+        assert env_all_http.get("HTTPS_PROXY") == "http://u:p@all-http.local:8080"
+        assert _select_proxy_from_env(env_all_http) == "http://u:p@all-http.local:8080"
+
+    with monkeypatch.context() as mp_all_https:
+        _clear_proxy_env(mp_all_https)
+        mp_all_https.setenv("HTTPS_PROXY", "   ")
+        mp_all_https.setenv("ALL_PROXY", "https://u:p@all-tls.local:8443")
+        env_all_https = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+        assert "https_proxy" not in env_all_https
+        assert "HTTPS_PROXY" not in env_all_https
+        assert _select_proxy_from_env(env_all_https) == "https://u:p@all-tls.local:8443"
 
     # ------------------------------------------------------------------
     # R4-P1-6: `_AUTH_HEADER_RE` handles raw tokens + log fields, Digest
@@ -6369,20 +6379,26 @@ def test_r4_p1_colab_proxy_auth_redaction_sigterm_and_hf_uri_metrics(
     w5_stops: list[list[str]] = []
     w5_calls = {"n": 0}
 
+    w5_pre_out = "[manual-vm] m-existing | Hardware: A100 | Shape: STANDARD | Variant: GPU\n"
+    w5_post_out = (
+        "[manual-vm] m-existing | Hardware: A100 | Shape: STANDARD | Variant: GPU\n"
+        "[rc-sig5-coll] m-existing | Hardware: A100 | Shape: STANDARD | Variant: GPU\n"
+    )
+    assert colab_mod._parse_session_entries(w5_pre_out) == [
+        ("manual-vm", "m-existing", "A100")
+    ]
+    assert colab_mod._parse_session_entries(w5_post_out) == [
+        ("manual-vm", "m-existing", "A100"),
+        ("rc-sig5-coll", "m-existing", "A100"),
+    ]
+
     def _w5_run_colab(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         w5_calls["n"] += 1
         if sub_args[0] == "sessions":
             if w5_calls["n"] == 1:
-                return subprocess.CompletedProcess(
-                    sub_args, 0, "manual-vm  m-existing  A100\n", ""
-                )
+                return subprocess.CompletedProcess(sub_args, 0, w5_pre_out, "")
             os.kill(os.getpid(), signal.SIGTERM)
-            return subprocess.CompletedProcess(
-                sub_args,
-                0,
-                "manual-vm  m-existing  A100\nrc-sig5-coll  m-existing  A100\n",
-                "",
-            )
+            return subprocess.CompletedProcess(sub_args, 0, w5_post_out, "")
         if sub_args[0] == "new":
             raise SystemExit(143)
         if sub_args[0] == "stop":
@@ -6403,3 +6419,491 @@ def test_r4_p1_colab_proxy_auth_redaction_sigterm_and_hf_uri_metrics(
         _run_armed_sigterm(_call_w5)
     assert sb_w5._pending_stop_sessions == []
     assert w5_stops == [], f"Double-SIGTERM wrongly stopped pre-existing VM: {w5_stops}"
+
+
+def test_r5_p1_colab_proxy_injection_redaction_sigterm_windows_and_rebound_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 6 regressions for `R5-P1-7`..`R5-P1-10` in `colab_cli_sandbox.py` and `colab_bridge.py`."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment import colab_cli_sandbox as colab_mod
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _finalize_colab_cli_state,
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        _redact_proxy_url,
+        build_colab_cli_env,
+    )
+
+    fake_bin = tmp_path / "fake_colab_r5"
+    fake_bin.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    def _clear_proxy_env(mp: pytest.MonkeyPatch) -> None:
+        for k in (
+            "COLAB_PROXY_URL",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ):
+            mp.delenv(k, raising=False)
+
+    # ------------------------------------------------------------------
+    # R5-P1-7: Non-http explicit proxy_url / COLAB_PROXY_URL rejected with redacted
+    #          ValueError (never injected into HTTPS_PROXY / https_proxy for websocket-client)
+    # ------------------------------------------------------------------
+    for bad_proxy in (
+        "https://demo,user:CANARY_PW@proxy.test:8443",
+        "socks5h://u,1:CANARY_PW@proxy.test:1080",
+        "socks5://u:CANARY_PW@proxy.test:1080",
+    ):
+        with monkeypatch.context() as mp_bad:
+            _clear_proxy_env(mp_bad)
+            with pytest.raises(ValueError) as exc_bad:
+                build_colab_cli_env(ColabCliConfig(proxy_url=bad_proxy, auto_proxy=False))
+            assert "CANARY_PW" not in str(exc_bad.value)
+            assert "[REDACTED]" in str(exc_bad.value)
+
+            mp_bad.setenv("COLAB_PROXY_URL", bad_proxy)
+            with pytest.raises(ValueError) as exc_env:
+                build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+            assert "CANARY_PW" not in str(exc_env.value)
+
+            ok_bad, detail_bad = ColabCliSandbox.check_colab_available(
+                ColabCliConfig(colab_binary=str(fake_bin), proxy_url=bad_proxy, auto_proxy=False)
+            )
+            assert ok_bad is False
+            assert "CANARY_PW" not in detail_bad
+            assert "only 'http://'" in detail_bad
+
+            usage_bad = ColabCliSandbox.query_usage(
+                ColabCliConfig(colab_binary=str(fake_bin), proxy_url=bad_proxy, auto_proxy=False)
+            )
+            assert usage_bad["ok"] is False and "CANARY_PW" not in str(usage_bad)
+            who_bad = ColabCliSandbox.query_whoami(
+                ColabCliConfig(colab_binary=str(fake_bin), proxy_url=bad_proxy, auto_proxy=False)
+            )
+            assert who_bad["ok"] is False and "CANARY_PW" not in str(who_bad)
+            assert (
+                ColabCliSandbox.stop_named_session(
+                    ColabCliConfig(
+                        colab_binary=str(fake_bin), proxy_url=bad_proxy, auto_proxy=False
+                    ),
+                    "rc-bad-proxy",
+                )
+                is False
+            )
+
+    # ------------------------------------------------------------------
+    # R5-P1-8: C7a comma-in-username, C8a unknown auth scheme, C8b Digest spaced `=`,
+    #          C9 double-encoded JSON tokens & backslash preservation, plus `_redact_proxy_url`
+    # ------------------------------------------------------------------
+    redaction_cases = [
+        ("http://demo,user:CANARY@proxy.test:8080", "http://[REDACTED]@proxy.test:8080"),
+        ("socks5h://u,1:SECRET@proxy.test:1080", "socks5h://[REDACTED]@proxy.test:1080"),
+        (
+            "http://example.test:8080,alice@example.test",
+            "http://example.test:8080,alice@example.test",
+        ),
+        (
+            "https://one.invalid,owner@example.invalid",
+            "https://one.invalid,owner@example.invalid",
+        ),
+        (
+            "http://demo,user:CANARY@proxy.test:8080,alice@example.test",
+            "http://[REDACTED]@proxy.test:8080,alice@example.test",
+        ),
+        ("Authorization: PrivateToken DEMO_SECRET", "Authorization: [REDACTED]"),
+        ("Proxy-Authorization: XCustom SECRET_TOKEN_123", "Proxy-Authorization: [REDACTED]"),
+        ("Proxy-Authorization: XCustom c2VjcmV0==", "Proxy-Authorization: [REDACTED]"),
+        (
+            "Authorization: PrivateToken DEMO_SECRET status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "Authorization: sk-live_abc123.xyz status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            'Authorization: Digest username = "demo", response = "DEMO_SECRET"',
+            "Authorization: Digest [REDACTED]",
+        ),
+        (
+            'Authorization: PrivateToken key=val, sig="DEMO_HMAC"',
+            "Authorization: [REDACTED]",
+        ),
+        (
+            json.dumps(json.dumps({"refresh_token": "DEMO_REFRESH"})),
+            json.dumps(json.dumps({"refresh_token": "[REDACTED]"})),
+        ),
+        (
+            r'\"X-Colab-Runtime-Proxy-Token\": \"DEMO_TOK\"',
+            r'\"X-Colab-Runtime-Proxy-Token\": \"[REDACTED]\"',
+        ),
+        (
+            json.dumps(json.dumps({"hdr": "Bearer DEMO_BEARER_123"})),
+            json.dumps(json.dumps({"hdr": "Bearer [REDACTED]"})),
+        ),
+        (
+            json.dumps(json.dumps({"url": "https://x.test/cb?access_token=DEMO_Q"})),
+            json.dumps(json.dumps({"url": "https://x.test/cb?access_token=[REDACTED]"})),
+        ),
+    ]
+    for raw_s, exp_s in redaction_cases:
+        red1 = _redact_colab_secrets(raw_s)
+        red2 = _redact_colab_secrets(red1)
+        assert red1 == exp_s, f"Unexpected redaction: {raw_s!r} -> {red1!r} (expected {exp_s!r})"
+        assert red2 == red1, f"Not idempotent: {red1!r} -> {red2!r}"
+
+    # Verify double-encoded JSON remains valid double-encoded JSON after redaction
+    dbl_in = json.dumps(
+        json.dumps(
+            {
+                "refresh_token": "DEMO_REFRESH",
+                "hdr": "Bearer DEMO_BEARER_123",
+                "url": "https://x.test/cb?access_token=DEMO_Q",
+            }
+        )
+    )
+    dbl_parsed = json.loads(json.loads(_redact_colab_secrets(dbl_in)))
+    assert dbl_parsed == {
+        "refresh_token": "[REDACTED]",
+        "hdr": "Bearer [REDACTED]",
+        "url": "https://x.test/cb?access_token=[REDACTED]",
+    }
+
+    assert (
+        _redact_proxy_url("http://demo,user:123,456@proxy.test:8080")
+        == "http://[REDACTED]@proxy.test:8080"
+    )
+    assert (
+        _redact_proxy_url("http://u:p@[::1]:7897?access_token=DEMO_TOK")
+        == "http://[REDACTED]@[::1]:7897?access_token=[REDACTED]"
+    )
+
+    # ------------------------------------------------------------------
+    # R5-P1-9: SIGTERM windows in `_ensure_session` (C1a, C1b, TimeoutExpired, non-zero cp_new)
+    # ------------------------------------------------------------------
+    def _run_armed_sigterm(fn: object) -> None:
+        prev_h = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(
+                signal.SIGTERM,
+                lambda _s, _f: (_ for _ in ()).throw(SystemExit(143)),
+            )
+            with pytest.raises(SystemExit) as exc_s:
+                fn()  # type: ignore[operator]
+            assert exc_s.value.code == 143
+        finally:
+            signal.signal(signal.SIGTERM, prev_h)
+
+    # C1a: SIGTERM during `cp_new.returncode == 0` registration MUST commit `_owns_session`
+    #      and preserve tracking/ephemeral state file on stop failure
+    sb_c1a = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r5_c1a",
+    )
+    assert sb_c1a._state_file is not None
+    c1a_stops: list[str] = []
+
+    def _c1a_run(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            sess = sub_args[sub_args.index("-s") + 1]
+            assert sb_c1a._state_file is not None
+            sb_c1a._state_file.write_text(
+                json.dumps({sess: {"endpoint": "m-r5-c1a"}}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(sub_args, 0, "[colab] READY", "")
+        if sub_args[0] == "stop":
+            c1a_stops.append(sub_args[-1])
+            return subprocess.CompletedProcess(sub_args, 1, "", "503 Service Unavailable")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    orig_cap = sb_c1a._capture_session_endpoint
+
+    def _c1a_cap(*a: object, **kw: object) -> str | None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return orig_cap(*a, **kw)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp_c1a:
+        mp_c1a.setattr(sb_c1a, "_run_colab", _c1a_run)
+        mp_c1a.setattr(sb_c1a, "_capture_session_endpoint", _c1a_cap)
+
+        def _call_c1a() -> None:
+            try:
+                sb_c1a._ensure_session()
+            finally:
+                sb_c1a.close()
+
+        _run_armed_sigterm(_call_c1a)
+    assert len(c1a_stops) == 1
+    assert len(sb_c1a._pending_stop_sessions) == 1
+    assert sb_c1a._state_file.exists()
+    sb_c1a._pending_stop_sessions.clear()
+
+    # C1b: double-SIGTERM inside `_state_file_has_session` in `except BaseException:`
+    sb_c1b = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r5_c1b",
+    )
+    assert sb_c1b._state_file is not None
+    c1b_stops: list[str] = []
+
+    def _c1b_run(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            sess = sub_args[sub_args.index("-s") + 1]
+            assert sb_c1b._state_file is not None
+            sb_c1b._state_file.write_text(
+                json.dumps({sess: {"endpoint": "m-r5-c1b"}}), encoding="utf-8"
+            )
+            raise SystemExit(143)
+        if sub_args[0] == "stop":
+            c1b_stops.append(sub_args[-1])
+            return subprocess.CompletedProcess(sub_args, 1, "", "503 Service Unavailable")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    orig_sf_has = colab_mod._state_file_has_session
+
+    def _c1b_sf_has(sf: Path | None, s: str) -> bool:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return orig_sf_has(sf, s)
+
+    with monkeypatch.context() as mp_c1b:
+        mp_c1b.setattr(sb_c1b, "_run_colab", _c1b_run)
+        mp_c1b.setattr(colab_mod, "_state_file_has_session", _c1b_sf_has)
+
+        def _call_c1b() -> None:
+            try:
+                sb_c1b._ensure_session()
+            finally:
+                sb_c1b.close()
+
+        _run_armed_sigterm(_call_c1b)
+    assert len(c1b_stops) == 1
+    assert len(sb_c1b._pending_stop_sessions) == 1
+    assert sb_c1b._state_file.exists()
+    sb_c1b._pending_stop_sessions.clear()
+
+    # Non-zero `cp_new` window: SIGTERM inside `_state_file_has_session` before reconcile
+    sb_c1c = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(fake_bin), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_r5_c1c",
+    )
+    assert sb_c1c._state_file is not None
+    c1c_stops: list[str] = []
+
+    def _c1c_run(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            if sb_c1c._state_file is not None and sb_c1c._state_file.is_file():
+                d = json.loads(sb_c1c._state_file.read_text(encoding="utf-8"))
+                out = "".join(
+                    f"[{k}] {v['endpoint']} | Hardware: A100 | Shape: STANDARD | Variant: GPU\n"
+                    for k, v in d.items()
+                )
+                return subprocess.CompletedProcess(sub_args, 0, out, "")
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            sess = sub_args[sub_args.index("-s") + 1]
+            assert sb_c1c._state_file is not None
+            sb_c1c._state_file.write_text(
+                json.dumps({sess: {"endpoint": "m-r5-c1c"}}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(sub_args, 1, "", "unexpected cli crash")
+        if sub_args[0] == "stop":
+            c1c_stops.append(sub_args[-1])
+            return subprocess.CompletedProcess(sub_args, 1, "", "503 Service Unavailable")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    with monkeypatch.context() as mp_c1c:
+        mp_c1c.setattr(sb_c1c, "_run_colab", _c1c_run)
+        mp_c1c.setattr(colab_mod, "_state_file_has_session", _c1b_sf_has)
+
+        def _call_c1c() -> None:
+            try:
+                sb_c1c._ensure_session()
+            finally:
+                sb_c1c.close()
+
+        _run_armed_sigterm(_call_c1c)
+    assert len(c1c_stops) >= 1
+    assert len(sb_c1c._pending_stop_sessions) == 1
+    assert sb_c1c._state_file.exists()
+    sb_c1c._pending_stop_sessions.clear()
+
+    # ------------------------------------------------------------------
+    # R5-P1-10: Rebound-safe stop across ALL 3 entry points, stale `_session_endpoints`
+    #           clear before retry `colab new`, and non-`/unassign/` 404 safety
+    # ------------------------------------------------------------------
+    assert (
+        _is_session_already_gone(
+            "rc-1", "404 client error: not found for url: https://proxy.test/identity"
+        )
+        is False
+    )
+    assert (
+        _is_session_already_gone(
+            "rc-1", "404 not found for url: https://proxy.test/identity"
+        )
+        is False
+    )
+    assert (
+        _is_session_already_gone(
+            "rc-1",
+            "404 client error: not found for url: https://colab.research.google.com/tun/m/unassign/m-s-1",
+        )
+        is True
+    )
+    assert (
+        _is_session_already_gone(
+            "rc-1",
+            "colabrequesterror: failed to issue request get https://colab.research.google.com/tun/m/unassign/m-s-1: not found",
+        )
+        is True
+    )
+    assert _is_session_already_gone("rc-1", "[colab] session 'rc-1' not found.") is True
+    assert _is_session_already_gone("rc-1", "[colab] no active sessions.") is True
+
+    srv_fp = tmp_path / "r5_srv.json"
+    shared_store_fp = tmp_path / "r5_shared_sessions.json"
+    rebound_bin = tmp_path / "rebound_colab"
+    rebound_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"SRV = pathlib.Path({str(srv_fp)!r})\n"
+        "srv = json.loads(SRV.read_text(encoding='utf-8'))\n"
+        "args = sys.argv[1:]\n"
+        "cfg = ''\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] in ('--config', '-c'): cfg = args[i+1]; i += 2\n"
+        "    elif args[i] in ('--auth', '--client-oauth-config'): i += 2\n"
+        "    elif args[i] in ('--public-api', '--no-public-api'): i += 1\n"
+        "    else: break\n"
+        "sub = args[i] if i < len(args) else ''\n"
+        "rest = args[i+1:]\n"
+        "sess = rest[rest.index('-s') + 1] if '-s' in rest else ''\n"
+        "store = json.loads(pathlib.Path(cfg).read_text()) if (cfg and pathlib.Path(cfg).is_file()) else {}\n"
+        "if sub == 'stop':\n"
+        "    srv['stop_calls'].append(sess)\n"
+        "    if sess in store:\n"
+        "        ep = store[sess]['endpoint']\n"
+        "        if ep in srv['live']: srv['live'].remove(ep)\n"
+        "        store.pop(sess, None)\n"
+        "        pathlib.Path(cfg).write_text(json.dumps(store))\n"
+        "        SRV.write_text(json.dumps(srv))\n"
+        "        sys.exit(0)\n"
+        "    if sess in srv['live']:\n"
+        "        srv['live'].remove(sess)\n"
+        "        for k in [k for k, v in store.items() if isinstance(v, dict) and v.get('endpoint') == sess]:\n"
+        "            store.pop(k, None)\n"
+        "        pathlib.Path(cfg).write_text(json.dumps(store))\n"
+        "        SRV.write_text(json.dumps(srv))\n"
+        "        sys.exit(0)\n"
+        "    SRV.write_text(json.dumps(srv))\n"
+        "    sys.stderr.write(f\"[colab] Session '{sess}' not found.\\n\")\n"
+        "    sys.exit(1)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    rebound_bin.chmod(0o755)
+
+    for stop_mode in ("checked", "finalizer", "stop_named"):
+        srv_fp.write_text(
+            json.dumps({"live": ["m-owned", "m-manual"], "stop_calls": []}),
+            encoding="utf-8",
+        )
+        shared_store_fp.write_text(
+            json.dumps({"job": {"name": "job", "endpoint": "m-manual"}}),
+            encoding="utf-8",
+        )
+        cfg_reb = ColabCliConfig(
+            colab_binary=str(rebound_bin),
+            state_file=str(shared_store_fp),
+            auto_proxy=False,
+            keep_alive=False,
+        )
+        if stop_mode == "checked":
+            sb_reb = ColabCliSandbox(cfg_reb, tmp_path / f"w_reb_{stop_mode}")
+            sb_reb._session_endpoints["job"] = "m-owned"
+            assert sb_reb._stop_session_checked("job") is True
+        elif stop_mode == "finalizer":
+            sb_reb = ColabCliSandbox(cfg_reb, tmp_path / f"w_reb_{stop_mode}")
+            sb_reb._active_session = "job"
+            sb_reb._owns_session = True
+            sb_reb._session_endpoints["job"] = "m-owned"
+            _finalize_colab_cli_state(sb_reb._cleanup_state)
+        else:
+            assert (
+                ColabCliSandbox.stop_named_session(
+                    cfg_reb, "job", fallback_endpoint="m-owned"
+                )
+                is True
+            )
+        srv_after = json.loads(srv_fp.read_text(encoding="utf-8"))
+        store_after = json.loads(shared_store_fp.read_text(encoding="utf-8"))
+        assert srv_after["live"] == ["m-manual"], f"{stop_mode}: {srv_after}"
+        assert srv_after["stop_calls"] == ["m-owned"], f"{stop_mode}: {srv_after}"
+        assert store_after == {"job": {"name": "job", "endpoint": "m-manual"}}
+
+    # Stale `_session_endpoints` from reconciled attempt 1 MUST be cleared before attempt 2 `colab new`
+    sb_stale = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            gpu="H100",
+            gpu_fallbacks=("A100",),
+            high_mem=False,
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r5_stale_ep",
+    )
+    stale_attempt = {"n": 0}
+
+    def _stale_run_colab(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            if stale_attempt["n"] == 1:
+                return subprocess.CompletedProcess(
+                    sub_args, 0, "[rc-reuse] m-ep1 | Hardware: H100 | Shape: STANDARD | Variant: GPU\n", ""
+                )
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            stale_attempt["n"] += 1
+            if stale_attempt["n"] == 1:
+                assert sb_stale._state_file is not None
+                sb_stale._state_file.write_text(
+                    json.dumps({"rc-reuse": {"endpoint": "m-ep1"}}), encoding="utf-8"
+                )
+                raise subprocess.TimeoutExpired(sub_args, 180)
+            # Attempt 2 succeeds without writing state file or sessions output -> stale m-ep1 MUST be gone!
+            assert sb_stale._state_file is not None
+            sb_stale._state_file.write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(sub_args, 0, "[colab] READY", "")
+        if sub_args[0] == "stop":
+            if sb_stale._state_file is not None:
+                sb_stale._state_file.write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(sub_args, 0, "[colab] Session terminated.", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    with monkeypatch.context() as mp_st:
+        mp_st.setattr(sb_stale, "_run_colab", _stale_run_colab)
+        mp_st.setattr(
+            sb_stale, "_fresh_session_name", lambda exclude=frozenset(): "rc-reuse"
+        )
+        assert sb_stale._ensure_session() == "rc-reuse"
+        assert (
+            sb_stale._session_endpoints.get("rc-reuse") is None
+        ), f"Stale attempt-1 endpoint survived into attempt 2: {sb_stale._session_endpoints}"
+        sb_stale.close()

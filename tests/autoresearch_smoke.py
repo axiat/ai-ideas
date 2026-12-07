@@ -6178,6 +6178,50 @@ def get_harness(): return MiniLm()
                     rep_lower = cb_mod.colab_preflight_report(auto_proxy=False)
                 self.assertEqual(rep_lower["proxy_url"], "http://lower.example:8081")
 
+            # R5-P1-7 / R5-P1-8 (colab_bridge): comma-in-username http proxy redacts cleanly via urlsplit
+            # and explicit https:// / socks5h:// proxy fails fast without leaking credentials
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_PROXY_URL": "",
+                        "HTTPS_PROXY": "",
+                        "https_proxy": "",
+                        "ALL_PROXY": "",
+                        "all_proxy": "",
+                        "HTTP_PROXY": "",
+                        "http_proxy": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(cb_mod, "discover_local_google_drives", return_value=[]),
+                mock.patch.object(cb_mod, "normalize_colab_drive_queue_dir", return_value=None),
+            ):
+                with (
+                    mock.patch.object(
+                        ColabCliSandbox, "check_colab_available", return_value=(False, "mocked")
+                    ),
+                    mock.patch(
+                        "researchclaw.experiment.colab_cli_sandbox.resolve_colab_binary",
+                        return_value="/usr/bin/colab",
+                    ),
+                ):
+                    rep_comma = cb_mod.colab_preflight_report(
+                        proxy_url="http://demo,user:CANARY_CB@proxy.example:8080",
+                        auto_proxy=False,
+                    )
+                    rep_bad_scheme = cb_mod.colab_preflight_report(
+                        proxy_url="https://demo,user:CANARY_CB@proxy.example:8443",
+                        auto_proxy=False,
+                    )
+                self.assertEqual(rep_comma["proxy_url"], "http://[REDACTED]@proxy.example:8080")
+                self.assertFalse(rep_bad_scheme["colab_cli_ready"])
+                self.assertEqual(
+                    rep_bad_scheme["proxy_url"], "https://[REDACTED]@proxy.example:8443"
+                )
+                self.assertNotIn("CANARY_CB", rep_bad_scheme["colab_cli_detail"])
+                self.assertIn("only 'http://'", rep_bad_scheme["colab_cli_detail"])
+
             # ----------------------------------------------------------
             # R3-P1-4a: prepare_eval.run_sim_proxy_eval finally: defers first SIGTERM
             #           until server_proc killpg(SIGKILL) + wait finish, then exits 143

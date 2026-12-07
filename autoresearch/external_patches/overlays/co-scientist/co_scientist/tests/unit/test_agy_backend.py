@@ -1804,3 +1804,337 @@ def test_r4_p1_agy_parser_timeout_stream_allowlist_and_err_meta_merge(
             capture_dir=cap_stream,
         )
     assert not isinstance(err_stream_warn_ev.value, CliRetryableError)
+
+
+def test_r5_p1_agy_exit0_errors_chronological_framing_structured_classification_and_prose_isolation(
+    tmp_path: Path,
+) -> None:
+    """Round 6 regressions for `R5-P1-1`..`R5-P1-6` in `agy.py`."""
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError, is_rate_limit
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    def _mkcap(name: str, meta: dict[str, Any]) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "_agy_mode.json").write_text(json.dumps(meta), encoding="utf-8")
+        return d
+
+    cap_txt = _mkcap("r5_txt", {"mode": "text"})
+    cap_stream = _mkcap("r5_stream", {"mode": "text", "stream_json": True})
+    cap_ft = _mkcap("r5_ft", {"mode": "forced_tool", "tool_name": "record_item"})
+    cap_mt = _mkcap("r5_mt", {"mode": "multi_tool", "tool_names": ["search_docs"]})
+
+    # ------------------------------------------------------------------
+    # R5-P1-1: Fatal AGY_ERROR on exit-0 SUCCESS (partial or empty, text & forced_tool)
+    # ------------------------------------------------------------------
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"partial"}\n',
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","structured_output":{"page":1}}\n',
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n',
+            returncode=0,
+            capture_dir=cap_ft,
+        )
+    for cap_empty in (cap_txt, cap_ft):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout='{"status":"SUCCESS","response":""}\nAGY_ERROR: RESOURCE_EXHAUSTED: rate limit\n',
+                stderr="",
+                returncode=0,
+                capture_dir=cap_empty,
+            )
+    # Complete plain-text fatal AGY_ERROR on non-empty SUCCESS also fails (while bare/truncated JSON stays OK)
+    with pytest.raises(CliBackendError) as err_plain_nonempty:
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"partial"}\nAGY_ERROR: Fatal authentication failure (401)\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_plain_nonempty.value, CliRetryableError)
+    # Recovered stream-json turn (transient event=="error" followed by clean result SUCCESS) still succeeds
+    ok_rec = provider.parse_outcome(
+        stdout=(
+            '{"event":"error","code":503,"retryable":true}\n'
+            '{"event":"result","result":{"status":"SUCCESS","response":"RECOVERED"}}\n'
+        ),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_stream,
+    )
+    assert ok_rec.text == "RECOVERED"
+
+    # ------------------------------------------------------------------
+    # R5-P1-2: Span-aware chronological result framing (P1-2a..f, HUNT-1, HUNT-6)
+    # ------------------------------------------------------------------
+    # P1-2a: same-line WARNING AGY_ERROR immediately followed by JSON result
+    ok_2a = provider.parse_outcome(
+        stdout='AGY_ERROR: {"status":"WARNING","message":"retrying"}{"status":"SUCCESS","response":"GOOD"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_2a.text == "GOOD"
+
+    # P1-2b: same-line multiline AGY_ERROR followed by trailing telemetry JSON event
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"result","result":{"status":"ERROR"}}AGY_ERROR: {\n'
+                '  "status":"RESOURCE_EXHAUSTED",\n'
+                '  "code":429\n'
+                "}\n"
+                '{"event":"telemetry","ok":true}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+
+    # HUNT-1 / HUNT-6: chronological order preserved when multiple AGY_ERRORs follow result before telemetry
+    with pytest.raises(CliBackendError) as err_hunt16:
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"result","result":{"status":"ERROR"}}'
+                'AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n'
+                'AGY_ERROR: {"status":"INVALID_ARGUMENT","code":400,"retryable":false}\n'
+                '{"event":"telemetry","ok":true}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_hunt16.value, CliRetryableError)
+
+    # P1-2c / P1-2d: nested example inside multiline AGY_ERROR never extracted in JSON or stream-json
+    nested_example = (
+        "AGY_ERROR: {\n"
+        '  "example": {"event":"result","result":{"status":"SUCCESS","response":"diagnostic example"}}\n'
+        "}\n"
+    )
+    assert agy_mod._extract_agy_result_payload(nested_example, require_stream_result=False) is None
+    assert agy_mod._extract_agy_result_payload(nested_example, require_stream_result=True) is None
+    for cap_ex in (cap_txt, cap_stream):
+        with pytest.raises(CliBackendError) as err_ex:
+            provider.parse_outcome(stdout=nested_example, stderr="", returncode=0, capture_dir=cap_ex)
+        assert not isinstance(err_ex.value, CliRetryableError)
+
+    # P1-2e: trailing non-result JSON log after valid JSON result still returns OK
+    ok_2e = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"GOOD"}\n{"level":"info","message":"finished"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_2e.text == "GOOD"
+
+    # P1-2f: `{"level":"debug","response":""}` rejected as non-result log
+    assert agy_mod._extract_agy_result_payload('{"level":"debug","response":""}\n') is None
+    with pytest.raises(CliBackendError) as err_2f:
+        provider.parse_outcome(
+            stdout='{"level":"debug","response":""}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_2f.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # R5-P1-3: Filtered stderr_deadline + `structured is None` (HUNT-9, NEW-5)
+    # ------------------------------------------------------------------
+    ok_ft_empty = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","structured_output":{}}\n',
+        stderr='AGY_ERROR: {"status":"WARNING","message":"deadline_exceeded threshold"}\n',
+        returncode=0,
+        capture_dir=cap_ft,
+    )
+    assert ok_ft_empty.raw["tool_uses"] == [{"name": "record_item", "input": {}}]
+
+    ok_mt_empty = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","structured_output":{}}\n',
+        stderr='AGY_ERROR: {"status":"WARNING","message":"deadline_exceeded threshold"}\n',
+        returncode=0,
+        capture_dir=cap_mt,
+    )
+    assert ok_mt_empty.raw["tool_uses"] == []
+
+    ok_new5 = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":""}\n',
+        stderr="AGY_ERROR: WARNING: deadline_exceeded\n",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_new5.text == ""
+
+    # ------------------------------------------------------------------
+    # R5-P1-4: Unified structured classification across ALL 3 failure branches
+    #          (HUNT-2, HUNT-3, NEW-13, NEW-14, long-message 429, plain-text 401)
+    # ------------------------------------------------------------------
+    with pytest.raises(CliBackendError) as err_dl_401:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":401}}\n',
+            stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_dl_401.value, CliRetryableError)
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"status":"UNAVAILABLE"}}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    with pytest.raises(CliRetryableError) as err_long_429:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":429,"message":"' + ("x" * 1200) + '"}}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert is_rate_limit(str(err_long_429.value))
+
+    with pytest.raises(CliBackendError) as err_stream_429_400:
+        provider.parse_outcome(
+            stdout='{"event":"error","code":429}\nAGY_ERROR: {"status":"INVALID_ARGUMENT","code":400}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_stream_429_400.value, CliRetryableError)
+
+    # NEW-13: terminal payload error overrides non-AGY_ERROR stderr HTTP 503
+    with pytest.raises(CliBackendError) as err_new13:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"status":"INVALID_ARGUMENT","code":400}}\n',
+            stderr="attempt 1 failed with HTTP 503\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_new13.value, CliRetryableError)
+
+    # Stale 429 retryable=true superseded by later plain-text 401 AGY_ERROR
+    with pytest.raises(CliBackendError) as err_stale_plain401:
+        provider.parse_outcome(
+            stdout="",
+            stderr=(
+                'AGY_ERROR: {"code":429,"retryable":true}\n'
+                "AGY_ERROR: Fatal authentication failure (401)\n"
+            ),
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_stale_plain401.value, CliRetryableError)
+
+    # HUNT-2: Branch 2 timeout path respects terminal payload error (400 INVALID_ARGUMENT)
+    with pytest.raises(CliBackendError) as err_hunt2:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","finished_reason":"deadline_exceeded","error":{"status":"INVALID_ARGUMENT","code":400}}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_hunt2.value, CliRetryableError)
+
+    # HUNT-3 / NEW-14: plain-text DEADLINE_EXCEEDED superseded by later JSON 401 UNAUTHENTICATED
+    with pytest.raises(CliBackendError) as err_hunt3:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR"}\n',
+            stderr=(
+                "AGY_ERROR: DEADLINE_EXCEEDED: timed out\n"
+                'AGY_ERROR: {"status":"UNAUTHENTICATED","code":401}\n'
+            ),
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_hunt3.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # R5-P1-5: stream-json `event == "error"` metadata/diagnostics & `[cli] AGY_ERROR:` parity
+    # ------------------------------------------------------------------
+    with pytest.raises(CliBackendError) as err_5a:
+        provider.parse_outcome(
+            stdout='{"event":"error","message":"HTTP 503","retryable":false}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_5a.value, CliRetryableError)
+
+    # NEW-2: nested `obj["error"]` dict inside `event == "error"`
+    with pytest.raises(CliBackendError) as err_new2:
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"error","error":{"status":"INVALID_ARGUMENT",'
+                '"code":400,"retryable":false,"message":"HTTP 503"}}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_new2.value, CliRetryableError)
+
+    # Preceding `event == "error"` retained as failure diagnostic when result has status=ERROR
+    with pytest.raises(CliRetryableError) as err_5b:
+        provider.parse_outcome(
+            stdout='{"event":"error","message":"HTTP 503"}\n{"event":"result","result":{"status":"ERROR"}}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert "unknown agy error" not in str(err_5b.value)
+    assert "503" in str(err_5b.value)
+
+    # `[cli] AGY_ERROR: print_timeout` parity in stream-json
+    with pytest.raises(CliBackendError) as err_5c:
+        provider.parse_outcome(
+            stdout=(
+                "[cli] AGY_ERROR: print_timeout: timed out\n"
+                '{"event":"result","result":{"status":"SUCCESS","response":"half"}}\n'
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(err_5c.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # R5-P1-6: JSON-mode prose leakage (P1-6a, truncated JSON, payload.response prose)
+    # ------------------------------------------------------------------
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"level":"info","msg":"print_timeout=580s"}\n',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"documenting print_timeout',
+            stderr="HTTP 503 Service Unavailable\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as err_6c:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","response":"explain HTTP 429"}\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_6c.value, CliRetryableError)
