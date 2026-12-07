@@ -1639,7 +1639,7 @@ external_stage_prompt() {
 run_external_stage() {
   local command_string=$1 prompt=$2 stage=$3 attempt_tag=${4:-}
   local -a argv=()
-  local item rc started ended mirror input_manifest stage_log compatibility_log final_prompt
+  local item rc started ended mirror input_manifest stage_log compatibility_log final_prompt agy_out_hint agy_model_eff agy_effort_eff
   stage_log="$RD/logs/$stage.log"
   input_manifest="$RD/logs/$stage.input-manifest.json"
   if [ -n "$attempt_tag" ]; then
@@ -1685,13 +1685,19 @@ run_external_stage() {
   # Wrapper root overrides keep every documented backend in the disposable mirror.
   agy_out_hint="tmp/round/"
   [ "$stage" = report ] && agy_out_hint="ideas/"
+  agy_model_eff=${AGY_MODEL:-}
+  agy_effort_eff=${AGY_EFFORT:-}
+  if [ "${HUNT_PROVIDER:-codex}" = agy ]; then
+    [ -n "$agy_model_eff" ] || agy_model_eff=${HUNT_MODEL:-}
+    [ -n "$agy_effort_eff" ] || agy_effort_eff=${HUNT_REASONING_EFFORT:-}
+  fi
   if (
     cd "$mirror" \
       && PWD="$mirror" OLDPWD="$mirror" \
         GROK_REPO="$mirror" CLAUDE_REPO="$mirror" AGY_REPO="$mirror" \
         AGY_OUT_HINT="$agy_out_hint" \
-        AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-}}" \
-        AGY_EFFORT="${AGY_EFFORT:-${HUNT_REASONING_EFFORT:-}}" \
+        AGY_MODEL="$agy_model_eff" \
+        AGY_EFFORT="$agy_effort_eff" \
         "${argv[@]}" "$final_prompt"
   ) > "$stage_log" 2>&1; then
     rc=0

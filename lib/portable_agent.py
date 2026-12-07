@@ -1419,7 +1419,53 @@ def _environment_is_scrubbed(name):
     )
 
 
-def _provider_environment(mirror, environment_delta):
+_AGY_ISOLATED_AUTH_FILES = (
+    "antigravity-oauth-token",
+    "oauth_creds.json",
+    "gemini-credentials.json",
+    "google_accounts.json",
+    "installation_id",
+)
+
+
+def _create_isolated_agy_home(mirror, host_home):
+    """Create a private per-attempt HOME outside `mirror` with only OAuth symlinks.
+
+    Prevents `agy --dangerously-skip-permissions` from loading host
+    `~/.gemini/GEMINI.md`, `~/.gemini/plugins/*`, or `~/.gemini/config/hooks.json`.
+    Placed beside `mirror` inside the per-attempt directory so `_remove_attempt`
+    removes it deterministically on both success and failure.
+    """
+    iso_home = pathlib.Path(mirror).parent / "agy-home"
+    try:
+        iso_home.mkdir(mode=0o700)
+    except FileExistsError:
+        info = iso_home.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+            raise PortableAgentError("unsafe_environment")
+    iso_gemini = iso_home / ".gemini"
+    iso_app = iso_gemini / "antigravity-cli"
+    iso_cfg = iso_gemini / "config"
+    for directory in (iso_gemini, iso_app, iso_cfg):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+    if host_home:
+        home_path = pathlib.Path(host_home)
+        src_gemini = home_path / ".gemini"
+        src_app = src_gemini / "antigravity-cli"
+        for fname in _AGY_ISOLATED_AUTH_FILES:
+            for src_base, dst_base in ((src_gemini, iso_gemini), (src_app, iso_app)):
+                src_fp = src_base / fname
+                dst_fp = dst_base / fname
+                try:
+                    if src_fp.exists() and not dst_fp.exists():
+                        dst_fp.symlink_to(src_fp)
+                except OSError:
+                    pass
+    return iso_home
+
+
+def _provider_environment(mirror, environment_delta, *, provider=None):
     environment = {
         name: value
         for name, value in os.environ.items()
@@ -1429,6 +1475,9 @@ def _provider_environment(mirror, environment_delta):
         if _environment_is_scrubbed(name):
             raise PortableAgentError("unsafe_environment")
         environment[name] = value
+    if provider == "agy":
+        iso_home = _create_isolated_agy_home(mirror, environment.get("HOME"))
+        environment["HOME"] = str(iso_home)
     temporary = pathlib.Path(mirror) / ".tmp"
     try:
         temporary.mkdir(mode=0o700)
@@ -1981,7 +2030,9 @@ def run_portable_stdout_attempt(
             response_schema=response_schema,
             output_last_message_path=final_message_path,
         )
-        environment = _provider_environment(mirror, environment_delta)
+        environment = _provider_environment(
+            mirror, environment_delta, provider=capability.provider
+        )
         _revalidate_provider_model_authority(capability)
         try:
             provider_adapters.require_portable_output_token_budget(
@@ -2140,7 +2191,9 @@ def run_portable_attempt(
                 else None
             ),
         )
-        environment = _provider_environment(mirror, environment_delta)
+        environment = _provider_environment(
+            mirror, environment_delta, provider=capability.provider
+        )
         try:
             provider_adapters.require_portable_output_token_budget(
                 capability, bound_max_output_tokens

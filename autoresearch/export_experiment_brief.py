@@ -6,16 +6,79 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import sqlite3
+import sys
 from typing import Any
 
-from autoresearch.harnesses import HarnessPlugin, load_harness, normalize_backend
-from autoresearch.memory_index import DEFAULT_COMPACT_DB, open_db, search_memory
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from autoresearch.harnesses import HarnessPlugin, load_harness, normalize_backend  # noqa: E402
+from autoresearch.memory_index import DEFAULT_COMPACT_DB, open_db, search_memory  # noqa: E402
+
 DEFAULT_COSCI_DB = ROOT / "tmp" / "coscientist_data" / "co_scientist.db"
 LEGACY_COSCI_DB = ROOT / "tmp" / "coscientist_vla_data" / "co_scientist.db"
 DEFAULT_MAX_ERROR_RETRIES = 3
+
+
+def _cosci_relative_anchor() -> pathlib.Path:
+    """Mirror `co_scientist.config._relative_path_anchor()` for relative `storage.data_dir`."""
+    cosci_proj = ROOT / "external" / "co-scientist"
+    if (cosci_proj / "pyproject.toml").is_file():
+        return cosci_proj
+    return pathlib.Path.home() / ".co-scientist"
+
+
+def _normalize_err_cap(max_error_retries: int | None) -> int | None:
+    """Translate `max_error_retries` to minimum ERROR count that excludes an item.
+
+    - `None` or `< 0`: unlimited retries (returns `None`).
+    - `0`: zero retries after an initial ERROR (excludes when ERROR count >= 1).
+    - `N >= 1`: excludes when ERROR count >= N.
+    """
+    if max_error_retries is None:
+        return None
+    val = int(max_error_retries)
+    if val < 0:
+        return None
+    return 1 if val == 0 else val
+
+
+def _effective_plugin_keywords(plugin: HarnessPlugin) -> tuple[str, ...]:
+    """Return non-empty domain keywords for *plugin* so empty `awr_theme_keywords` never leaks across domains."""
+    kws = tuple(
+        k.strip()
+        for k in (getattr(plugin, "awr_theme_keywords", ()) or ())
+        if isinstance(k, str) and k.strip()
+    )
+    if kws:
+        return kws
+    fallback: list[str] = []
+    pname = str(getattr(plugin, "name", "") or "").strip()
+    if pname:
+        fallback.append(pname)
+    theme = str(getattr(plugin, "default_theme", "") or "").strip()
+    if theme and theme.lower() != "general" and theme not in fallback:
+        fallback.append(theme)
+    return tuple(fallback)
+
+
+def _query_match_score(query: str, text: str) -> int:
+    """Return positive relevance score if *text* matches *query*, else 0."""
+    q = (query or "").strip().lower()
+    if not q:
+        return 1
+    hay = (text or "").lower()
+    if q in hay:
+        return 100
+    tokens = [tok for tok in re.findall(r"[a-z0-9_+-]+", q) if len(tok) >= 2]
+    if not tokens:
+        return 1 if q in hay else 0
+    matched = sum(1 for tok in tokens if tok in hay)
+    min_needed = len(tokens) if len(tokens) <= 3 else max(2, (len(tokens) + 1) // 2)
+    return matched if matched >= min_needed else 0
 
 
 def resolve_default_cosci_db() -> pathlib.Path:
@@ -32,8 +95,9 @@ def cosci_db_from_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
     except ModuleNotFoundError:  # pragma: no cover
         import tomli as tomllib  # type: ignore[no-redef]
     raw = tomllib.loads(cosci_cfg_path.read_text(encoding="utf-8"))
-    rel = str((raw.get("storage") or {}).get("data_dir") or "../../tmp/coscientist_data")
-    data_dir = (cosci_cfg_path.parent / rel).resolve()
+    rel = str((raw.get("storage") or {}).get("data_dir") or "./data")
+    p = pathlib.Path(rel).expanduser()
+    data_dir = p.resolve() if p.is_absolute() else (_cosci_relative_anchor() / p).resolve()
     return data_dir / "co_scientist.db"
 
 
@@ -115,6 +179,7 @@ def export_from_coscientist(
     *,
     session_id: str | None = None,
     expected_goal: str | None = None,
+    query: str | None = None,
     limit: int = 5,
     only_untested: bool = False,
     max_error_retries: int | None = DEFAULT_MAX_ERROR_RETRIES,
@@ -132,15 +197,12 @@ def export_from_coscientist(
         return []
 
     h_fields = _brief_harness_fields(plugin, backend)
-    eff_err_cap = (
-        int(max_error_retries)
-        if (max_error_retries is not None and int(max_error_retries) > 0)
-        else 0
-    )
+    eff_err_cap = _normalize_err_cap(max_error_retries)
     tested_hyp_ids: list[str] = []
     if only_untested and pathlib.Path(compact_db).is_file():
         mconn = open_db(compact_db)
         try:
+            err_sql_cap = eff_err_cap if eff_err_cap is not None else 0
             tested_hyp_ids = sorted(
                 {
                     str(r["item_id"]).removeprefix("cosci:")
@@ -154,7 +216,7 @@ def export_from_coscientist(
                         HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
                             OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
                         """,
-                        (plugin.name, eff_err_cap, eff_err_cap),
+                        (plugin.name, err_sql_cap, err_sql_cap),
                     )
                     if r["item_id"]
                 }
@@ -162,6 +224,7 @@ def export_from_coscientist(
         finally:
             mconn.close()
 
+    norm_query = query.strip() if isinstance(query, str) and query.strip() else None
     conn = sqlite3.connect(f"file:{eff_cosci_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -174,9 +237,9 @@ def export_from_coscientist(
             placeholders = ",".join("?" for _ in tested_hyp_ids)
             where += f" AND h.id NOT IN ({placeholders})"
             params.extend(tested_hyp_ids)
-        fetch_cap = max(1, int(limit)) if session_id else max(25, int(limit) * 8)
-        rows = conn.execute(
-            f"""
+        # Stream rows ordered by Elo without a premature SQL LIMIT so multi-domain DBs
+        # or `--query` filters never starve matching hypotheses behind unrelated rows.
+        sql = f"""
             SELECT h.id, h.session_id, h.created_at, h.strategy, h.title, h.summary,
                    h.full_text, h.artifact_path, h.elo, h.matches_played, h.state,
                    COALESCE(s.research_goal, '') AS research_goal
@@ -187,13 +250,12 @@ def export_from_coscientist(
                      h.elo DESC,
                      h.matches_played DESC,
                      h.created_at DESC
-            LIMIT ?
-            """,
-            [*params, fetch_cap],
-        ).fetchall()
+        """
+        cur = conn.execute(sql, params)
         data_dir = eff_cosci_db.parent
-        out: list[dict[str, Any]] = []
-        for r in rows:
+        target_limit = max(1, int(limit))
+        matched_rows: list[tuple[int, int, sqlite3.Row]] = []
+        for idx, r in enumerate(cur):
             if session_id is None and not _hypothesis_matches_plugin(
                 plugin,
                 research_goal=str(r["research_goal"] or ""),
@@ -202,6 +264,25 @@ def export_from_coscientist(
                 expected_goal=expected_goal,
             ):
                 continue
+            q_score = 1
+            if norm_query is not None:
+                q_hay = (
+                    f"{r['research_goal'] or ''}\n{r['title'] or ''}\n"
+                    f"{r['summary'] or ''}\n{r['full_text'] or ''}"
+                )
+                q_score = _query_match_score(norm_query, q_hay)
+                if q_score <= 0:
+                    continue
+            matched_rows.append((q_score, idx, r))
+            if norm_query is None and len(matched_rows) >= target_limit:
+                break
+
+        if norm_query is not None:
+            matched_rows.sort(key=lambda item: (-item[0], item[1]))
+            matched_rows = matched_rows[:target_limit]
+
+        out: list[dict[str, Any]] = []
+        for _q_score, _idx, r in matched_rows:
             item_id = f"cosci:{r['id']}"
             rec = _load_cosci_artifact_record(data_dir, str(r["artifact_path"] or ""))
             statement = str(rec.get("statement") or r["summary"] or r["title"] or "").strip()
@@ -224,8 +305,6 @@ def export_from_coscientist(
                     **h_fields,
                 }
             )
-            if len(out) >= max(1, int(limit)):
-                break
         return out
     finally:
         conn.close()
@@ -249,11 +328,8 @@ def export_from_compact_memory(
     eff_query = raw_query or plugin.default_query.strip()
     excluded_ids: set[str] = set()
     if only_untested and pathlib.Path(db_path).is_file():
-        eff_err_cap = (
-            int(max_error_retries)
-            if (max_error_retries is not None and int(max_error_retries) > 0)
-            else 0
-        )
+        eff_err_cap = _normalize_err_cap(max_error_retries)
+        err_sql_cap = eff_err_cap if eff_err_cap is not None else 0
         mconn = open_db(db_path)
         try:
             excluded_ids = {
@@ -268,7 +344,7 @@ def export_from_compact_memory(
                     HAVING SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) != 'ERROR' THEN 1 ELSE 0 END) > 0
                         OR (? > 0 AND SUM(CASE WHEN UPPER(COALESCE(stage15_decision, '')) = 'ERROR' THEN 1 ELSE 0 END) >= ?)
                     """,
-                    (plugin.name, eff_err_cap, eff_err_cap),
+                    (plugin.name, err_sql_cap, err_sql_cap),
                 )
                 if r["item_id"]
             }
@@ -289,7 +365,7 @@ def export_from_compact_memory(
     )
     kw_lower = [
         k.strip().lower()
-        for k in (plugin.awr_theme_keywords if enforce_domain_keywords else ())
+        for k in (_effective_plugin_keywords(plugin) if enforce_domain_keywords else ())
         if k and k.strip()
     ]
     briefs: list[dict[str, Any]] = []
@@ -337,15 +413,12 @@ def list_untested_awr_candidates(
     plugin = load_harness(harness)
     h_fields = _brief_harness_fields(plugin, backend)
     keywords = (
-        plugin.awr_theme_keywords
+        _effective_plugin_keywords(plugin)
         if theme_keywords is None
         else tuple(k for k in theme_keywords if k)
     )
-    eff_err_cap = (
-        int(max_error_retries)
-        if (max_error_retries is not None and int(max_error_retries) > 0)
-        else 0
-    )
+    eff_err_cap = _normalize_err_cap(max_error_retries)
+    err_sql_cap = eff_err_cap if eff_err_cap is not None else 0
 
     conn = open_db(db_path)
     try:
@@ -387,7 +460,7 @@ def list_untested_awr_candidates(
             ORDER BY m.row_number DESC
             LIMIT ?
             """,
-            [plugin.name, eff_err_cap, plugin.name, eff_err_cap, *params, max(1, int(limit))],
+            [plugin.name, err_sql_cap, plugin.name, err_sql_cap, *params, max(1, int(limit))],
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -420,19 +493,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     plugin = load_harness(args.harness)
-    briefs: list[dict[str, Any]] = []
-    if args.source in ("auto", "coscientist"):
-        briefs = export_from_coscientist(
-            limit=args.limit,
-            only_untested=True,
-            harness=plugin,
-            backend=args.backend,
-        )
     norm_query = (
         args.query.strip()
         if isinstance(args.query, str) and args.query.strip()
         else None
     )
+    briefs: list[dict[str, Any]] = []
+    if args.source in ("auto", "coscientist"):
+        briefs = export_from_coscientist(
+            query=norm_query,
+            limit=args.limit,
+            only_untested=True,
+            harness=plugin,
+            backend=args.backend,
+        )
     if not briefs and args.source in ("auto", "awr"):
         if norm_query is not None:
             briefs = export_from_compact_memory(

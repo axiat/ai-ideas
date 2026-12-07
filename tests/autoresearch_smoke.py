@@ -4077,6 +4077,495 @@ def get_harness(): return MiniLm()
             self.assertIs(cfg_reused.auto_proxy, False)
             self.assertTrue(str(cfg_reused.state_file).endswith("_colab_sessions.json"))
 
+    def test_audit_p0_and_p1_regressions(self) -> None:
+        import io
+        import sqlite3
+        import subprocess
+        import tarfile
+        from unittest import mock
+
+        from autoresearch import bootstrap_external as be_mod
+        from autoresearch import colab_bridge as cb_mod
+        from autoresearch import export_experiment_brief as eeb_mod
+        from autoresearch import loop_controller as lc_mod
+        from autoresearch import memory_index as mi_mod
+        from autoresearch.harnesses import load_harness
+        from autoresearch.harnesses.robomme import plugin as robomme_plugin_mod
+        from autoresearch.harnesses.robomme import prepare_eval
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 1. P0-5 & P1-1 & P1-12: Colab setup_script fails on corrupt tar without deleting archive,
+            #    uses stat (not wc -c), and supports both MyDrive/autoresearch/datasets and MyDrive/datasets.
+            cb_mod.ensure_rc_importable()
+            import yaml
+
+            for yname in ("researchclaw.colab.robomme.yaml", "researchclaw.colab_drive.robomme.yaml"):
+                ydata = yaml.safe_load((ROOT / "autoresearch" / "configs" / yname).read_text(encoding="utf-8"))
+                exp = ydata["experiment"]
+                ss = exp["colab_cli"]["setup_script"] if "colab_cli" in exp else exp["colab_drive"]["setup_script"]
+                self.assertIn("set -euo pipefail", ss)
+                self.assertNotIn("wc -c", ss)
+                self.assertIn("MyDrive/autoresearch/datasets/robomme-proxy.tar.gz", ss)
+                self.assertIn("MyDrive/datasets/robomme-proxy.tar.gz", ss)
+
+            cli_y = yaml.safe_load(
+                (ROOT / "autoresearch" / "configs" / "researchclaw.colab.robomme.yaml").read_text(encoding="utf-8")
+            )
+            fake_content = root / "content"
+            (fake_content / "datasets").mkdir(parents=True)
+            corrupt_tar = fake_content / "datasets" / "robomme-proxy.tar.gz"
+            corrupt_tar.write_bytes(b"NOT_A_VALID_GZIP_TAR")
+            ss_corrupt = cli_y["experiment"]["colab_cli"]["setup_script"].replace(
+                "/content", str(fake_content)
+            )
+            cp_bad = subprocess.run(["bash", "-lc", ss_corrupt], capture_output=True, text=True, check=False)
+            self.assertNotEqual(cp_bad.returncode, 0, "Corrupt tar must fail setup_script")
+            self.assertTrue(corrupt_tar.is_file(), "Failed tar must NOT delete uploaded archive")
+            corrupt_tar.unlink()
+
+            # Valid tar at alternative Drive path MyDrive/datasets/robomme-proxy.tar.gz succeeds
+            alt_drive_tar = fake_content / "drive" / "MyDrive" / "datasets" / "robomme-proxy.tar.gz"
+            alt_drive_tar.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(alt_drive_tar, "w:gz") as tf:
+                info = tarfile.TarInfo("PatternLock/train/episode_000.npz")
+                payload = b"dummy"
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            cp_ok = subprocess.run(["bash", "-lc", ss_corrupt], capture_output=True, text=True, check=False)
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+            self.assertTrue((fake_content / "datasets" / "robomme-tttrm-all" / "PatternLock" / "train").is_dir())
+            self.assertTrue((fake_content / "datasets" / ".robomme-proxy.staged").is_file())
+
+            # P1-1: doctor_check on colab_cli accepts remote dataset_root without checking local Mac fs
+            robo = load_harness("robomme")
+            rc_cli = lc_mod._load_and_customize_rc_config(
+                robo,
+                "colab_cli",
+                eval_options={"dataset_root": "/content/datasets/robomme-tttrm-all"},
+                project_root=root,
+            )
+            doc_cli = robo.doctor_check("colab_cli", rc_cli)
+            self.assertTrue(doc_cli["local_proxy_dataset_staged"])
+            self.assertFalse(doc_cli["local_proxy_dataset_unpacked"])
+
+            # 2. P0-8: Direct script invocation works + ~ path is NOT an email hint
+            for script_rel in ("autoresearch/export_experiment_brief.py", "autoresearch/colab_bridge.py"):
+                cp_h = subprocess.run(
+                    [sys.executable, str(ROOT / script_rel), "--help"],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cp_h.returncode, 0, f"{script_rel} --help failed: {cp_h.stderr}")
+            self.assertFalse(
+                cb_mod._is_email_hint("~/Library/CloudStorage/GoogleDrive-user@gmail.com/My Drive/new_queue")
+            )
+            self.assertTrue(cb_mod._is_email_hint("user@gmail.com"))
+
+            # 3. P1-6: _build_empirical_preferences_text preserves scoreless PIVOT & suppresses stale PROCEED
+            pref_db = root / "prefs.sqlite3"
+            mi_mod.open_db(pref_db).close()
+            mi_mod.record_empirical_outcome(
+                run_id="r-old-proceed",
+                item_id="cosci:h_stale",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.95,
+                hypothesis_title="Flaky Memory Gate",
+                source_framework="co-scientist",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PROCEED",
+                failure_diagnosis="Old passing run",
+                db_path=pref_db,
+            )
+            mi_mod.record_empirical_outcome(
+                run_id="r-new-pivot",
+                item_id="cosci:h_stale",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=None,
+                hypothesis_title="Flaky Memory Gate",
+                source_framework="co-scientist",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="CAUSAL_LEAKAGE_DETECTED in train mode",
+                db_path=pref_db,
+            )
+            prefs_txt = lc_mod._build_empirical_preferences_text(pref_db, domain="robomme")
+            self.assertIn("[PIVOT]", prefs_txt)
+            self.assertIn("CAUSAL_LEAKAGE_DETECTED", prefs_txt)
+            self.assertNotIn("0.95000", prefs_txt)
+            self.assertNotIn("[PROCEED]", prefs_txt)
+
+            # 4. P1-7 & P1-8 & P1-19: --query under --source auto, empty --brief-json,
+            #    multi-domain Co-Scientist SQL starvation, empty awr_theme_keywords, max_error_retries=0,
+            #    and cosci_db_from_config relative anchor.
+            cosci_dir = root / "cosci_multi"
+            cosci_dir.mkdir()
+            cosci_db = cosci_dir / "co_scientist.db"
+            schema_sql = (
+                ROOT / "external" / "co-scientist" / "co_scientist" / "storage" / "schema.sql"
+            ).read_text(encoding="utf-8")
+            cconn = sqlite3.connect(cosci_db)
+            cconn.executescript(schema_sql)
+            now = "2026-12-07T00:00:00+00:00"
+            cconn.execute(
+                "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                "VALUES ('s_other', ?, ?, 'done', 'Quantum chemistry catalysis', '{}', '{}', 1000, 1.0)",
+                (now, now),
+            )
+            cconn.execute(
+                "INSERT INTO sessions (id, created_at, updated_at, status, research_goal, research_plan, config_snapshot, budget_tokens, budget_usd) "
+                "VALUES ('s_robo', ?, ?, 'done', 'RoboMME VLA episodic memory', '{}', '{}', 1000, 1.0)",
+                (now, now),
+            )
+            for i in range(30):
+                cconn.execute(
+                    "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                    "VALUES (?, 's_other', ?, 'generation', 'lit', '[]', ?, ?, ?, '', ?, 5, 'active')",
+                    (f"h_other_{i}", now, f"Catalyst {i}", "Quantum catalyst", "Catalysis details", 1800.0 - i),
+                )
+            cconn.execute(
+                "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                "VALUES ('h_robo_1', 's_robo', ?, 'generation', 'lit', '[]', 'RoboMME Alpha Slot', 'VLA episodic slot', 'alpha bottleneck', '', 1200.0, 2, 'active')",
+                (now,),
+            )
+            cconn.execute(
+                "INSERT INTO hypotheses (id, session_id, created_at, created_by, strategy, parent_ids, title, summary, full_text, artifact_path, elo, matches_played, state) "
+                "VALUES ('h_robo_2', 's_robo', ?, 'generation', 'lit', '[]', 'RoboMME Beta Slot', 'VLA temporal gate', 'unique_query_token_xyz', '', 1190.0, 2, 'active')",
+                (now,),
+            )
+            cconn.commit()
+            cconn.close()
+
+            # Starvation check: 30 unrelated higher-Elo rows must NOT starve robomme rows
+            got_robo = eeb_mod.export_from_coscientist(
+                cosci_db=cosci_db, limit=2, only_untested=False, harness="robomme"
+            )
+            self.assertEqual([b["item_id"] for b in got_robo], ["cosci:h_robo_1", "cosci:h_robo_2"])
+
+            # --query filtering in export_from_coscientist
+            got_q = eeb_mod.export_from_coscientist(
+                cosci_db=cosci_db, query="unique_query_token_xyz", limit=2, harness="robomme"
+            )
+            self.assertEqual([b["item_id"] for b in got_q], ["cosci:h_robo_2"])
+            self.assertEqual(
+                eeb_mod.export_from_coscientist(
+                    cosci_db=cosci_db, query="totally_absent_query_999", limit=2, harness="robomme"
+                ),
+                [],
+            )
+
+            # Empty --brief-json exits cleanly via SystemExit (never IndexError)
+            empty_brief = root / "empty_brief.json"
+            empty_brief.write_text("[]\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                lc_mod.main(["evaluate", "--brief-json", str(empty_brief)])
+
+            # max_error_retries=0 excludes item after 1 ERROR (not infinite retries!)
+            err0_db = root / "err0.sqlite3"
+            ledger0 = root / "ledger0.tsv"
+            ledger0.write_text(
+                "date\tsource\ttheme\tidea\tverdict\treason\toverlap\tcategory\n"
+                "2026-12-01\thunt\tVLA\tErrorZero Candidate A\taccept-w-rev\tR\tlow\tcat\n"
+                "2026-12-01\thunt\tChemistry\tUnrelated Catalyst B\taccept-w-rev\tR\tlow\tcat\n",
+                encoding="utf-8",
+            )
+            awr_dir0 = root / "awr0"
+            awr_dir0.mkdir()
+            (awr_dir0 / "r000002.md").write_text(
+                "Status: ready\nTheme: VLA\nOriginal Idea: ErrorZero Candidate A\n\n## Revised Idea\nVLA episodic memory.\n",
+                encoding="utf-8",
+            )
+            (awr_dir0 / "r000003.md").write_text(
+                "Status: ready\nTheme: Chemistry\nOriginal Idea: Unrelated Catalyst B\n\n## Revised Idea\nQuantum chemistry.\n",
+                encoding="utf-8",
+            )
+            mi_mod.build_compact_index(db_path=err0_db, ledger_path=ledger0, awr_dir=awr_dir0)
+            mi_mod.record_empirical_outcome(
+                run_id="r-err0-1",
+                item_id="ledger:r000002",
+                domain="robomme",
+                backend="ssh3",
+                hypothesis_title="ErrorZero Candidate A",
+                source_framework="ai-ideas-awr",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="ERROR",
+                failure_diagnosis="transient",
+                db_path=err0_db,
+            )
+            self.assertEqual(
+                eeb_mod.list_untested_awr_candidates(
+                    db_path=err0_db, limit=5, harness="robomme", max_error_retries=0
+                ),
+                [],
+            )
+            self.assertEqual(
+                len(
+                    eeb_mod.list_untested_awr_candidates(
+                        db_path=err0_db, limit=5, harness="robomme", max_error_retries=None
+                    )
+                ),
+                1,
+            )
+
+            # Plugin with awr_theme_keywords=() does NOT export cross-domain candidates
+            class _EmptyKwPlugin(robomme_plugin_mod.RobommeHarnessPlugin):
+                name = "robotics_only"
+                default_theme = "RoboticsOnly"
+                awr_theme_keywords = ()
+
+            self.assertEqual(
+                eeb_mod.list_untested_awr_candidates(
+                    db_path=err0_db, limit=5, harness=_EmptyKwPlugin(), max_error_retries=None
+                ),
+                [],
+            )
+
+            # P1-19: cosci_db_from_config anchors relative data_dir at external/co-scientist
+            rel_toml = root / "nested" / "sub" / "custom.toml"
+            rel_toml.parent.mkdir(parents=True)
+            rel_toml.write_text('[storage]\ndata_dir = "../../tmp/coscientist_data"\n', encoding="utf-8")
+            self.assertEqual(
+                eeb_mod.cosci_db_from_config(rel_toml),
+                (ROOT / "tmp" / "coscientist_data" / "co_scientist.db").resolve(),
+            )
+
+            # 5. P1-9: verify_candidate_invariants catches ZeroInitLeaky & BatchNormLeaky, accepts Dropout causal model
+            py_env = ROOT / "external" / "autoresearchclaw" / ".venv" / "bin" / "python"
+            if not py_env.is_file():
+                py_env = pathlib.Path(sys.executable)
+            p19_probe = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "import torch, torch.nn as nn\n"
+                "from autoresearch.harnesses.robomme import prepare_eval\n"
+                "class ZeroInitLeaky(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.base = nn.Linear(2056, 160)\n"
+                "        self.leak = nn.Linear(2048, 160)\n"
+                "        nn.init.zeros_(self.leak.weight)\n"
+                "        nn.init.zeros_(self.leak.bias)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        b, t, _ = vis.shape\n"
+                "        x = torch.cat([vis, states], dim=-1)\n"
+                "        fut = vis.mean(dim=1, keepdim=True).expand_as(vis)\n"
+                "        return (self.base(x) + self.leak(fut)).view(b, t, 20, 8)\n"
+                "class BatchNormLeaky(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.proj = nn.Linear(2056, 32)\n"
+                "        self.bn = nn.BatchNorm1d(32)\n"
+                "        self.head = nn.Linear(32, 160)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        b, t, _ = vis.shape\n"
+                "        h = self.proj(torch.cat([vis, states], dim=-1))\n"
+                "        h = self.bn(h.transpose(1, 2)).transpose(1, 2)\n"
+                "        return self.head(h).view(b, t, 20, 8)\n"
+                "class CausalWithDropout(nn.Module):\n"
+                "    def __init__(self):\n"
+                "        super().__init__()\n"
+                "        self.proj = nn.Linear(2056, 32)\n"
+                "        self.drop = nn.Dropout(0.2)\n"
+                "        self.head = nn.Linear(32, 160)\n"
+                "    def forward(self, vis, states, demo_mask):\n"
+                "        b, t, _ = vis.shape\n"
+                "        h = self.drop(torch.relu(self.proj(torch.cat([vis, states], dim=-1))))\n"
+                "        return self.head(h).view(b, t, 20, 8)\n"
+                "for bad in (ZeroInitLeaky, BatchNormLeaky):\n"
+                "    try:\n"
+                "        prepare_eval.verify_candidate_invariants(bad)\n"
+                "    except RuntimeError as exc:\n"
+                "        assert 'CAUSAL_LEAKAGE' in str(exc) or 'STREAMING_PREFIX' in str(exc), str(exc)\n"
+                "    else:\n"
+                "        raise AssertionError(f'{bad.__name__} bypassed causality check')\n"
+                "rep = prepare_eval.verify_candidate_invariants(CausalWithDropout)\n"
+                "assert rep['meta_device_verified'] is True\n"
+                "print('P1_9_OK')\n"
+            )
+            cp_p19 = subprocess.run([str(py_env), "-c", p19_probe], capture_output=True, text=True, check=False)
+            if cp_p19.returncode == 0:
+                self.assertIn("P1_9_OK", cp_p19.stdout)
+            elif "No module named 'torch'" not in cp_p19.stderr:
+                self.fail(f"P1-9 causality probe failed: {cp_p19.stdout}\n{cp_p19.stderr}")
+
+            # 6. P1-10: query_gpu_free_mb respects CUDA_VISIBLE_DEVICES
+            with (
+                mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False),
+                mock.patch.object(prepare_eval.subprocess, "run") as m_smi,
+            ):
+                self.assertEqual(prepare_eval.query_gpu_free_mb(), (0, 0, "none"))
+                m_smi.assert_not_called()
+            with (
+                mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}, clear=False),
+                mock.patch.object(
+                    prepare_eval.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="12000, 24000, RTX\n", stderr=""),
+                ) as m_smi2,
+            ):
+                self.assertEqual(prepare_eval.query_gpu_free_mb(), (12000, 24000, "RTX"))
+                called_cmd = m_smi2.call_args[0][0]
+                self.assertIn("--id=2", called_cmd)
+
+            # 7. P1-11: run_sim_proxy has bounded reset loop, SIGKILL process-group cleanup, dynamic ckpt label
+            pe_src = (ROOT / "autoresearch" / "harnesses" / "robomme" / "prepare_eval.py").read_text(encoding="utf-8")
+            self.assertNotIn("ckpt79999\t", pe_src)
+            self.assertIn("os.killpg(server_proc.pid, signal.SIGKILL)", pe_src)
+            self.assertNotIn('while isinstance(resp, dict) and not resp.get("reset_finished", True):', pe_src)
+
+            # 8. P1-13: load_harness accepts Path & picks subclass over imported RobommeHarnessPlugin
+            sub_dir = root / "sub_harness"
+            sub_dir.mkdir()
+            (sub_dir / "plugin.py").write_text(
+                "from autoresearch.harnesses.robomme.plugin import RobommeHarnessPlugin\n"
+                "class CustomSubPlugin(RobommeHarnessPlugin):\n"
+                "    name = 'custom_sub_leaf'\n",
+                encoding="utf-8",
+            )
+            loaded_sub = load_harness(sub_dir)
+            self.assertEqual(loaded_sub.name, "custom_sub_leaf")
+
+            # P1-13: run_ideate passes temp config overriding data_dir when explicit cosci_db differs
+            captured_cmds: list[list[str]] = []
+            seen_cfg_text: list[str] = []
+
+            class _FakePopen:
+                def __init__(self, cmd: list[str], **_kw: Any) -> None:
+                    captured_cmds.append(list(cmd))
+                    cfg_p = pathlib.Path(cmd[cmd.index("--config") + 1])
+                    seen_cfg_text.append(cfg_p.read_text(encoding="utf-8"))
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+                def poll(self) -> int:
+                    return 0
+
+            with mock.patch.object(lc_mod.subprocess, "Popen", side_effect=_FakePopen):
+                lc_mod.run_ideate(
+                    "goal", harness="robomme", cosci_db=cosci_db, compact_db=pref_db
+                )
+            self.assertEqual(len(captured_cmds), 1)
+            used_cfg = pathlib.Path(captured_cmds[0][captured_cmds[0].index("--config") + 1])
+            self.assertFalse(used_cfg.exists(), "Temporary override TOML must be cleaned up")
+            self.assertIn(str(cosci_db.parent.resolve()), seen_cfg_text[0])
+
+            # P1-13: export_robomme_proxy_slice atomic scp leaves no partial dest on scp failure
+            atomic_dest = root / "atomic.tar.gz"
+            with mock.patch.object(
+                robomme_plugin_mod.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess(args=[], returncode=0, stdout='{"episodes":1}\n', stderr=""),
+                    subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="broken pipe"),
+                    subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+                ],
+            ):
+                with self.assertRaises(RuntimeError):
+                    robomme_plugin_mod.export_robomme_proxy_slice(dest_tar_gz=atomic_dest)
+            self.assertFalse(atomic_dest.exists())
+
+            # 9. P1-14: record_empirical_outcome updates summary/reason/FTS/vector atomically on re-eval
+            mi_mod.record_empirical_outcome(
+                run_id="r-reeval-1",
+                item_id="cosci:h_reeval",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.40,
+                hypothesis_title="Reeval Idea",
+                hypothesis_summary="Initial summary alpha",
+                source_framework="co-scientist",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PIVOT",
+                failure_diagnosis="old_token_alpha",
+                db_path=pref_db,
+            )
+            mi_mod.record_empirical_outcome(
+                run_id="r-reeval-2",
+                item_id="cosci:h_reeval",
+                domain="robomme",
+                backend="ssh3",
+                primary_metric_key="proxy_score",
+                primary_metric_value=0.98,
+                hypothesis_title="Reeval Idea",
+                hypothesis_summary="Updated summary beta_magic_token",
+                source_framework="co-scientist",
+                target_repo="ssh3:/r",
+                eval_mode="feature-proxy",
+                stage15_decision="PROCEED",
+                failure_diagnosis="new_token_beta_diag",
+                db_path=pref_db,
+            )
+            hits_beta = mi_mod.search_memory("new_token_beta_diag", db_path=pref_db, top_k=3)
+            self.assertTrue(any(h["item_id"] == "cosci:h_reeval" for h in hits_beta))
+            hits_sum = mi_mod.search_memory("beta_magic_token", db_path=pref_db, top_k=3)
+            self.assertTrue(any(h["item_id"] == "cosci:h_reeval" for h in hits_sum))
+
+            # 10. P1-17: bootstrap_external verifies patch_sha256 before writing, resets dirty index & stray overlays
+            be_root = root / "be_test"
+            fake_repo = be_root / "external" / "co-scientist"
+            fake_repo.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(fake_repo)], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "t"], check=True)
+            (fake_repo / "co_scientist").mkdir()
+            (fake_repo / "co_scientist" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (fake_repo / "co_scientist" / "b.py").write_text("y = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(fake_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
+            (fake_repo / "co_scientist" / "a.py").write_text("x = 2\n", encoding="utf-8")
+            (fake_repo / "co_scientist" / "ov.py").write_text("z = 1\n", encoding="utf-8")
+            mini_specs = {
+                "co-scientist": {
+                    "rel_path": "external/co-scientist",
+                    "upstream_url": str(fake_repo),
+                    "overlay_allow_prefixes": ("co_scientist/",),
+                }
+            }
+            patch_dir = root / "be_patches"
+            with mock.patch.object(be_mod, "EXTERNAL_SPECS", mini_specs):
+                # Dirty index rejected on export
+                subprocess.run(["git", "-C", str(fake_repo), "add", "co_scientist/a.py"], check=True)
+                with self.assertRaises(RuntimeError):
+                    be_mod.export_external_patches(source_root=be_root, patch_root=patch_dir)
+                subprocess.run(["git", "-C", str(fake_repo), "reset", "-q"], check=True)
+                be_mod.export_external_patches(source_root=be_root, patch_root=patch_dir)
+
+                # Tampered patch rejected BEFORE modifying target repo
+                target_root = root / "be_target"
+                target_repo = target_root / "external" / "co-scientist"
+                subprocess.run(["git", "clone", "-q", str(fake_repo), str(target_repo)], check=True)
+                orig_a = (target_repo / "co_scientist" / "a.py").read_text(encoding="utf-8")
+                pf = patch_dir / "co-scientist.patch"
+                orig_patch = pf.read_text(encoding="utf-8")
+                pf.write_text(orig_patch + "# tampered\n", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    be_mod.apply_external_patches(target_root=target_root, patch_root=patch_dir)
+                self.assertEqual((target_repo / "co_scientist" / "a.py").read_text(encoding="utf-8"), orig_a)
+                self.assertFalse((target_repo / "co_scientist" / "ov.py").exists())
+                pf.write_text(orig_patch, encoding="utf-8")
+
+                # Dirty index + extra modified file + stray overlay cleaned up by --reset-modified
+                (target_repo / "co_scientist" / "b.py").write_text("y = 999\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(target_repo), "add", "co_scientist/b.py"], check=True)
+                (target_repo / "co_scientist" / "stray.py").write_text("bad\n", encoding="utf-8")
+                app_res = be_mod.apply_external_patches(
+                    target_root=target_root, patch_root=patch_dir, reset_modified=True
+                )
+                self.assertTrue(app_res["ok"])
+                self.assertFalse((target_repo / "co_scientist" / "stray.py").exists())
+                self.assertEqual((target_repo / "co_scientist" / "b.py").read_text(encoding="utf-8"), "y = 1\n")
+
 
 if __name__ == "__main__":
     unittest.main()

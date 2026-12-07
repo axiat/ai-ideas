@@ -81,11 +81,21 @@ def export_external_patches(
     patch_root: pathlib.Path = PATCH_ROOT,
 ) -> dict[str, Any]:
     """Export unified diffs, untracked overlays, and SHA-256 manifest from `external/`."""
-    # Validate all source repositories exist before touching tracked patches or overlays.
-    for _name, spec in EXTERNAL_SPECS.items():
+    # Validate all source repositories exist and have clean git indexes before touching tracked patches or overlays.
+    for name, spec in EXTERNAL_SPECS.items():
         repo_dir = source_root / spec["rel_path"]
         if not (repo_dir / ".git").exists():
             raise FileNotFoundError(f"Missing git repository: {repo_dir}")
+        staged = [
+            line.strip()
+            for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
+            if line.strip()
+        ]
+        if staged:
+            raise RuntimeError(
+                f"{name}: dirty git index detected ({staged}); unstage with "
+                f"`git -C {repo_dir} reset` before exporting patches."
+            )
 
     patch_root.mkdir(parents=True, exist_ok=True)
     overlays_base = patch_root / "overlays"
@@ -189,6 +199,15 @@ def verify_external_tree(
             repo_status["ok"] = False
             repo_status["mismatches"].append(f"patch digest mismatch for {patch_file}")
 
+        staged_files = [
+            line.strip()
+            for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
+            if line.strip()
+        ]
+        for staged_rel in sorted(staged_files):
+            repo_status["ok"] = False
+            repo_status["mismatches"].append(f"dirty git index: {staged_rel}")
+
         actual_mod_names = {
             line.strip()
             for line in _run_git(
@@ -248,6 +267,20 @@ def apply_external_patches(
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     results: dict[str, Any] = {}
 
+    # Verify all tracked patch and overlay SHA-256 digests BEFORE mutating any external repository.
+    for name, rspec in manifest.get("repos", {}).items():
+        patch_file = (patch_root / rspec["patch_file"]).resolve()
+        if not patch_file.is_file() or _sha256_file(patch_file) != rspec["patch_sha256"]:
+            raise RuntimeError(
+                f"{name}: tracked patch digest mismatch before apply ({patch_file})"
+            )
+        for rel, expected_sha in rspec.get("overlay_files", {}).items():
+            src_fp = patch_root / rspec["overlay_dir"] / rel
+            if not src_fp.is_file() or _sha256_file(src_fp) != expected_sha:
+                raise RuntimeError(
+                    f"{name}: tracked overlay missing/corrupt before apply ({src_fp})"
+                )
+
     for name, rspec in manifest.get("repos", {}).items():
         repo_dir = target_root / rspec["rel_path"]
         if not (repo_dir / ".git").exists():
@@ -270,6 +303,31 @@ def apply_external_patches(
                 f"{name}: HEAD {head} does not match pinned base_commit {rspec['base_commit']}"
             )
 
+        spec_prefixes: tuple[str, ...] = EXTERNAL_SPECS.get(name, {}).get(
+            "overlay_allow_prefixes", ()
+        )
+        expected_overlays = set(rspec.get("overlay_files", {}))
+        if reset_modified:
+            # Hard-reset tracked files AND git index to pinned base_commit, and remove
+            # any stray unexported overlay files under allowed overlay prefixes.
+            _run_git(repo_dir, ["reset", "--hard", rspec["base_commit"]])
+            if spec_prefixes:
+                for stray in _discover_untracked_overlays(repo_dir, spec_prefixes):
+                    if stray not in expected_overlays:
+                        stray_fp = repo_dir / stray
+                        if stray_fp.is_file() or stray_fp.is_symlink():
+                            stray_fp.unlink()
+        else:
+            staged = [
+                line.strip()
+                for line in _run_git(repo_dir, ["diff", "--cached", "--name-only"]).stdout.splitlines()
+                if line.strip()
+            ]
+            if staged:
+                raise RuntimeError(
+                    f"{name}: dirty git index detected ({staged}); unstage or re-run with --reset-modified."
+                )
+
         patched_files: dict[str, str] = rspec.get("patched_files", {})
         already_patched = all(
             (repo_dir / rel).is_file() and _sha256_file(repo_dir / rel) == sha
@@ -278,8 +336,6 @@ def apply_external_patches(
         patch_file = (patch_root / rspec["patch_file"]).resolve()
         patch_action = "already_applied"
         if not already_patched and patch_file.stat().st_size > 0:
-            if reset_modified and patched_files:
-                _run_git(repo_dir, ["checkout", "--", *sorted(patched_files)])
             check_cp = _run_git(repo_dir, ["apply", "--check", str(patch_file)], check=False)
             if check_cp.returncode != 0:
                 raise RuntimeError(

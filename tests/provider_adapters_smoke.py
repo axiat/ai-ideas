@@ -1054,11 +1054,15 @@ class PortableAgentSmoke(unittest.TestCase):
 
     def test_agy_worker_and_hunt_effort_forwarding_and_max_rejection(self):
         hunt_txt = (ROOT / "hunt.sh").read_text(encoding="utf-8")
-        self.assertIn('AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-}}"', hunt_txt)
-        self.assertIn(
-            'AGY_EFFORT="${AGY_EFFORT:-${HUNT_REASONING_EFFORT:-}}"',
-            hunt_txt,
-        )
+        # Hunt only forwards HUNT_MODEL / HUNT_REASONING_EFFORT into AGY_MODEL / AGY_EFFORT
+        # when HUNT_PROVIDER=agy, so mixed backends (e.g. HUNT_PROVIDER=codex + AGENT_CMD=./agy-worker.sh)
+        # never leak Codex models like gpt-6-astra into agy-worker.sh.
+        self.assertIn('if [ "${HUNT_PROVIDER:-codex}" = agy ]; then', hunt_txt)
+        self.assertIn('agy_model_eff=${HUNT_MODEL:-}', hunt_txt)
+        self.assertIn('agy_effort_eff=${HUNT_REASONING_EFFORT:-}', hunt_txt)
+        self.assertIn('AGY_MODEL="$agy_model_eff"', hunt_txt)
+        self.assertIn('AGY_EFFORT="$agy_effort_eff"', hunt_txt)
+        self.assertNotIn('AGY_MODEL="${AGY_MODEL:-${HUNT_MODEL:-}}"', hunt_txt)
 
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

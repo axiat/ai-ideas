@@ -5,9 +5,9 @@
 - Bash with arrays, process substitution, `PIPESTATUS`, and indirect variable expansion
 - Git with a writable checkout and a configured `origin`
 - An authenticated Codex CLI for the default Hunt path
-- For Kimi, Grok, or Claude internal stages: that authenticated CLI plus either authenticated Codex for external stages or explicit compatible `AGENT_CMD` / `FRONT_CMD` / `BACK_CMD`; with `HUNT_PROVIDER=kimi` and no Codex on `PATH`, external stages fall back to the kimi CLI
+- For Kimi, Grok, agy, or Claude internal stages: that authenticated CLI plus either authenticated Codex for external stages or explicit compatible `AGENT_CMD` / `FRONT_CMD` / `BACK_CMD`; with `HUNT_PROVIDER=agy` and unset `AGENT_CMD`, external stages default to `./agy-worker.sh` (forwarding `HUNT_MODEL`/`HUNT_REASONING_EFFORT` to `AGY_MODEL`/`AGY_EFFORT`); with `HUNT_PROVIDER=kimi` and no Codex on `PATH`, external stages fall back to the kimi CLI
 - An authenticated supported CLI for AwR; AwR accepts Codex, Kimi, Grok, OpenCode, agy, and Claude
-- AwR with agy requires Agy 1.1.8+ and an explicit catalog model; Claude uses grammar `claude-portable-v2`; [docs/backends.md](backends.md) defines both structured-JSON transports
+- Hunt and AwR with agy require Agy 1.1.8+ and an explicit catalog model; Claude uses grammar `claude-portable-v2`; [docs/backends.md](backends.md) defines both structured-JSON transports
 - Network access for model search, repository publication, and settlement fetches
 - `gh auth status` passing for pull-request creation
 - A writable archive root; the default is `$HOME/.ai-ideas-runs/$(basename "$PWD")`
@@ -38,7 +38,10 @@ cd ai-ideas
 Selecting `HUNT_PROVIDER=kimi`, `HUNT_PROVIDER=grok`, or `HUNT_PROVIDER=claude`
 changes only internal generation, comparison, and review. Selector, prescreen,
 external prior-work research, and report assembly keep their Codex command
-default. A host without Codex must configure compatible external commands as
+default (except `HUNT_PROVIDER=agy`, which defaults unset `AGENT_CMD` to
+`./agy-worker.sh` and forwards `HUNT_MODEL`/`HUNT_REASONING_EFFORT`, and
+`HUNT_PROVIDER=kimi` on hosts without Codex, which falls back to `kimi`). A
+host without Codex must otherwise configure compatible external commands as
 described in [`backends.md`](backends.md).
 
 Primary defaults:
@@ -64,6 +67,7 @@ SA_TARGET=3 ./hunt.sh
 ./hunt.sh 30
 HISTORY_NEAR_SA=tmp/near-sa-queue.tsv ./hunt.sh
 HUNT_PROVIDER=kimi ./hunt.sh
+HUNT_PROVIDER=agy HUNT_MODEL=gemini-4-neon-high ./hunt.sh
 HUNT_PROVIDER=claude HUNT_MODEL=sonnet ./hunt.sh
 ```
 

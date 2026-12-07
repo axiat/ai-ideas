@@ -202,9 +202,10 @@ def export_robomme_proxy_slice(
         raise RuntimeError(
             f"Remote proxy export on {ssh_host} failed: {(cp_pack.stderr or cp_pack.stdout)[-500:]}"
         )
+    tmp_dest = dest_tar_gz.parent / f".{dest_tar_gz.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         cp_scp = subprocess.run(
-            ["scp", "-q", f"{ssh_host}:{remote_tar}", str(dest_tar_gz)],
+            ["scp", "-q", f"{ssh_host}:{remote_tar}", str(tmp_dest)],
             capture_output=True,
             text=True,
             timeout=1800,
@@ -212,6 +213,13 @@ def export_robomme_proxy_slice(
         )
         if cp_scp.returncode != 0:
             raise RuntimeError(f"scp failed: {cp_scp.stderr.strip()}")
+        os.replace(tmp_dest, dest_tar_gz)
+    except BaseException:
+        try:
+            tmp_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         subprocess.run(
             ["ssh", "-o", "BatchMode=yes", ssh_host, f"rm -f -- {remote_tar_q}"],
@@ -829,10 +837,10 @@ class RobommeHarnessPlugin(HarnessPlugin):
                             configured_tar = p_s.resolve()
                             break
                 local_tar = configured_tar
-                staged_ok = local_tar is not None or (
-                    bool(cfg_ds_root)
-                    and (pathlib.Path(cfg_ds_root).expanduser() / "PatternLock" / "train").is_dir()
-                )
+                # On `colab_cli`, `cfg_ds_root` refers to a remote path inside the Colab VM
+                # (e.g. `/content/datasets/...`), never a local Mac directory.
+                staged_ok = local_tar is not None or bool(cfg_ds_root)
+                unpacked_ok = False
             else:
                 cd_cfg = getattr(getattr(rc_cfg, "experiment", None), "colab_drive", None)
                 eff_hint = (

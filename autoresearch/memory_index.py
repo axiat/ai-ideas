@@ -592,7 +592,7 @@ def record_empirical_outcome(
         dec_upper = (stage15_decision or "").strip().upper()
         is_infra_error = dec_upper == "ERROR"
         existing_row = conn.execute(
-            "SELECT item_id, source, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
+            "SELECT item_id, source, theme, title, summary, reason, revised_markdown FROM memory_items WHERE item_id = ?",
             (effective_item_id,),
         ).fetchone()
         gain_part = f" gain={memory_gain_pct}%" if memory_gain_pct is not None else ""
@@ -601,16 +601,21 @@ def record_empirical_outcome(
             f"{gain_part} decision={stage15_decision}"
         )
         default_reason = f"evaluated on {target_repo} ({eval_mode})"
-        if not is_infra_error:
-            if existing_row is None:
-                summary = (
-                    f"{hypothesis_summary.strip() or hypothesis_title} | {emp_tag}"
-                )[:600]
-                body_md = revised_markdown[:12000]
-                vec_blob, norm = embed_text(
-                    f"{eff_theme}\n{hypothesis_title}\n{summary}\n{failure_diagnosis}\n{body_md[:2000]}"
+        with conn:
+            if not is_infra_error:
+                new_verdict = (
+                    "empirical-pass" if dec_upper == "PROCEED" else "empirical-tested"
                 )
-                with conn:
+                new_category = stage15_decision.lower() or "empirical"
+                if existing_row is None:
+                    summary = (
+                        f"{hypothesis_summary.strip() or hypothesis_title} | {emp_tag}"
+                    )[:600]
+                    body_md = revised_markdown[:12000]
+                    new_reason = failure_diagnosis[:400] or default_reason
+                    vec_blob, norm = embed_text(
+                        f"{eff_theme}\n{hypothesis_title}\n{summary}\n{new_reason}\n{body_md[:2000]}"
+                    )
                     conn.execute(
                         """
                         INSERT INTO memory_items (
@@ -626,9 +631,9 @@ def record_empirical_outcome(
                             eff_theme,
                             hypothesis_title[:180],
                             summary,
-                            "empirical-pass" if dec_upper == "PROCEED" else "empirical-tested",
-                            stage15_decision.lower() or "empirical",
-                            failure_diagnosis[:400] or default_reason,
+                            new_verdict,
+                            new_category,
+                            new_reason,
                             body_md,
                             vec_blob,
                             norm,
@@ -647,34 +652,68 @@ def record_empirical_outcome(
                             hypothesis_title[:180],
                             summary,
                             eff_theme,
-                            failure_diagnosis[:400] or default_reason,
+                            new_reason,
                             body_md[:4000],
                         ),
                     )
-            else:
-                is_curated_item = (
-                    effective_item_id.startswith(("ledger:", "awr:"))
-                    or existing_row["source"] in ("hunt", "weekly", "awr-side")
-                )
-                with conn:
+                else:
+                    is_curated_item = (
+                        effective_item_id.startswith(("ledger:", "awr:"))
+                        or existing_row["source"] in ("hunt", "weekly", "awr-side")
+                    )
                     if not is_curated_item:
-                        new_verdict = (
-                            "empirical-pass"
-                            if dec_upper == "PROCEED"
-                            else "empirical-tested"
+                        upd_title = (hypothesis_title or str(existing_row["title"] or ""))[:180]
+                        upd_theme = eff_theme if (theme or "").strip() else (str(existing_row["theme"] or "") or eff_theme)
+                        base_summary = hypothesis_summary.strip()
+                        if not base_summary:
+                            prev_sum = str(existing_row["summary"] or "").strip()
+                            base_summary = prev_sum.split(" | mode=", 1)[0].strip() if prev_sum else upd_title
+                        upd_summary = f"{base_summary or upd_title} | {emp_tag}"[:600]
+                        upd_reason = failure_diagnosis[:400] or str(existing_row["reason"] or "") or default_reason
+                        upd_body = (
+                            revised_markdown[:12000]
+                            if revised_markdown.strip()
+                            else str(existing_row["revised_markdown"] or "")[:12000]
+                        )
+                        vec_blob, norm = embed_text(
+                            f"{upd_theme}\n{upd_title}\n{upd_summary}\n{upd_reason}\n{upd_body[:2000]}"
                         )
                         conn.execute(
                             """
                             UPDATE memory_items
-                            SET verdict = ?, category = ?, reason = ?, updated_at = ?
+                            SET theme = ?, title = ?, summary = ?, verdict = ?,
+                                category = ?, reason = ?, revised_markdown = ?,
+                                vector = ?, norm = ?, updated_at = ?
                             WHERE item_id = ?
                             """,
                             (
+                                upd_theme,
+                                upd_title,
+                                upd_summary,
                                 new_verdict,
-                                stage15_decision.lower() or "empirical",
-                                failure_diagnosis[:400] or existing_row["reason"],
+                                new_category,
+                                upd_reason,
+                                upd_body,
+                                vec_blob,
+                                norm,
                                 now,
                                 effective_item_id,
+                            ),
+                        )
+                        conn.execute("DELETE FROM memory_fts WHERE item_id = ?", (effective_item_id,))
+                        conn.execute(
+                            """
+                            INSERT INTO memory_fts (
+                                item_id, title, summary, theme, reason, revised_markdown
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                effective_item_id,
+                                upd_title,
+                                upd_summary,
+                                upd_theme,
+                                upd_reason,
+                                upd_body[:4000],
                             ),
                         )
                     else:
@@ -683,7 +722,6 @@ def record_empirical_outcome(
                             (now, effective_item_id),
                         )
 
-        with conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO empirical_runs (

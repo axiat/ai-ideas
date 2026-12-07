@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 
@@ -12,6 +13,12 @@ from ..base import ToolCtx, ToolResult
 from ._http import get_with_retry
 
 OPENALEX_URL = "https://api.openalex.org/works"
+
+
+def _redact(text: str, api_key: str | None) -> str:
+    """Strip the OpenAlex API key from text that may carry a request URL."""
+    text = re.sub(r"(api_key=)[^&\s'\"]+", r"\1[redacted]", text)
+    return text.replace(api_key, "[redacted]") if api_key else text
 
 
 def _reconstruct_abstract(inverted: dict[str, list[int]] | None) -> str:
@@ -72,8 +79,17 @@ class OpenAlexSearchTool:
             async with httpx.AsyncClient(timeout=25.0) as client:
                 resp = await get_with_retry(client, OPENALEX_URL, params=params)
                 data = resp.json()
+        except httpx.HTTPStatusError as exc:
+            r = exc.response
+            return ToolResult(
+                is_error=True,
+                error_message=f"openalex failed: HTTP {r.status_code} {r.reason_phrase}".rstrip(),
+            )
         except Exception as exc:
-            return ToolResult(is_error=True, error_message=f"openalex failed: {exc}")
+            return ToolResult(
+                is_error=True,
+                error_message=f"openalex failed: {_redact(str(exc) or type(exc).__name__, api_key)}",
+            )
 
         out: list[dict[str, Any]] = []
         for item in data.get("results") or []:

@@ -518,6 +518,7 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
     )
 
     # 1. Live-reproduced agy 1.5.25 stream-json print_timeout returns RC=0 + status=SUCCESS + empty response
+    #    with retryable=false; MUST fail as terminal CliBackendError (never amplify 6x retry!).
     timeout_stdout = (
         json.dumps(
             {
@@ -531,8 +532,8 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
         )
         + "\n"
     )
-    timeout_stderr = 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n'
-    with pytest.raises(CliRetryableError, match="timed out"):
+    timeout_stderr = 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n'
+    with pytest.raises(CliBackendError, match="timed out"):
         provider.parse_outcome(
             stdout=timeout_stdout,
             stderr=timeout_stderr,
@@ -540,7 +541,7 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
             capture_dir=cap_stream,
         )
 
-    # 1b. print_timeout with partial non-empty response MUST still reject as CliRetryableError
+    # 1b. print_timeout with partial non-empty response MUST still reject as terminal CliBackendError
     # and preserve AGY_ERROR / DEADLINE_EXCEEDED stderr diagnostics!
     partial_timeout_stdout = (
         json.dumps(
@@ -555,7 +556,7 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
         )
         + "\n"
     )
-    with pytest.raises(CliRetryableError, match="DEADLINE_EXCEEDED"):
+    with pytest.raises(CliBackendError, match="DEADLINE_EXCEEDED"):
         provider.parse_outcome(
             stdout=partial_timeout_stdout,
             stderr=timeout_stderr,
@@ -787,3 +788,116 @@ def test_agy_parse_outcome_rejects_print_timeout_payload_error_and_validates_mul
             capture_dir=cap_stream,
         )
     assert is_rate_limit(str(exc_info_nopayload.value))
+
+
+@pytest.mark.asyncio
+async def test_agy_isolated_home_print_timeout_headroom_and_openalex_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from co_scientist.llm.retry import CliBackendError
+    from co_scientist.tools.builtins.openalex import OpenAlexSearchTool
+
+    # 1. Create a fake host HOME containing OAuth token AND host hooks/GEMINI.md/plugins
+    fake_host_home = tmp_path / "host_home"
+    (fake_host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (fake_host_home / ".gemini" / "config").mkdir(parents=True)
+    (fake_host_home / ".gemini" / "plugins").mkdir(parents=True)
+    (fake_host_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        "tok", encoding="utf-8"
+    )
+    (fake_host_home / ".gemini" / "GEMINI.md").write_text("HOST INSTRUCTIONS", encoding="utf-8")
+    (fake_host_home / ".gemini" / "config" / "hooks.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_host_home))
+
+    seen_home_file = tmp_path / "seen_home.json"
+    fake_bin = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, pathlib, sys
+if "--version" in sys.argv:
+    print("1.5.25")
+    sys.exit(0)
+home = pathlib.Path(os.environ.get("HOME", ""))
+info = {{
+    "home": str(home),
+    "has_oauth": (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_symlink(),
+    "has_gemini_md": (home / ".gemini" / "GEMINI.md").exists(),
+    "has_hooks_json": (home / ".gemini" / "config" / "hooks.json").exists(),
+    "has_plugins": (home / ".gemini" / "plugins").exists(),
+    "argv": sys.argv[1:],
+}}
+pathlib.Path({str(seen_home_file)!r}).write_text(json.dumps(info), encoding="utf-8")
+print(json.dumps({{"status": "SUCCESS", "response": "ISO_OK"}}))
+""",
+    )
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    cfg.llm.agy_cli.timeout_seconds = 600
+    cfg.models.generation = "gemini-4-neon-high"
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    spec = AgentCallSpec(
+        route=route(cfg, "generation", "literature"),
+        system_blocks=[CachedBlock("sys")],
+        user_blocks=[CachedBlock("hi")],
+        tools=[],
+        max_output_tokens=256,
+    )
+    ctx = CallContext(session_id="s1", task_id="t1", agent="generation", action="gen")
+    cap_dir = tmp_path / "cap_iso"
+    cap_dir.mkdir()
+    inv = provider.build_invocation(spec, ctx, cap_dir)
+    pt_idx = inv.argv.index("--print-timeout")
+    assert inv.argv[pt_idx + 1] == "580s"
+    iso_home = Path(inv.env["HOME"])
+    assert iso_home.is_dir() and iso_home != fake_host_home
+    stdout, stderr, rc = await provider._spawn(inv)
+    assert rc == 0
+    assert not iso_home.exists(), "Isolated HOME must be removed after _spawn()"
+    seen = json.loads(seen_home_file.read_text(encoding="utf-8"))
+    assert seen["has_oauth"] is True
+    assert seen["has_gemini_md"] is False
+    assert seen["has_hooks_json"] is False
+    assert seen["has_plugins"] is False
+
+    # 2. Explicitly non-retryable AGY_ERROR raises terminal CliBackendError even on payload=None
+    with pytest.raises(CliBackendError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout","retryable":false}\n',
+            returncode=1,
+            capture_dir=cap_dir,
+        )
+
+    # 3. OpenAlex tool redacts OPENALEX_API_KEY on both HTTPStatusError and generic RequestError
+    secret_key = "SUPER_SECRET_OPENALEX_KEY_999"
+    monkeypatch.setenv("OPENALEX_API_KEY", secret_key)
+    tool = OpenAlexSearchTool()
+    tctx = ToolCtx(cfg=cfg, session_id="s1")
+
+    async def _raise_http_err(*_a: object, **_kw: object) -> object:
+        req = httpx.Request("GET", f"https://api.openalex.org/works?api_key={secret_key}&search=test")
+        resp = httpx.Response(503, request=req)
+        raise httpx.HTTPStatusError(
+            f"Server error for url https://api.openalex.org/works?api_key={secret_key}",
+            request=req,
+            response=resp,
+        )
+
+    monkeypatch.setattr("co_scientist.tools.builtins.openalex.get_with_retry", _raise_http_err)
+    res_http = await tool.call({"query": "test"}, tctx)
+    assert res_http.is_error is True
+    assert secret_key not in (res_http.error_message or "")
+    assert "HTTP 503" in (res_http.error_message or "")
+
+    async def _raise_generic_err(*_a: object, **_kw: object) -> object:
+        raise RuntimeError(f"boom https://api.openalex.org/works?api_key={secret_key}&q=1")
+
+    monkeypatch.setattr("co_scientist.tools.builtins.openalex.get_with_retry", _raise_generic_err)
+    res_gen = await tool.call({"query": "test"}, tctx)
+    assert res_gen.is_error is True
+    assert secret_key not in (res_gen.error_message or "")
+    assert "api_key=[redacted]" in (res_gen.error_message or "")

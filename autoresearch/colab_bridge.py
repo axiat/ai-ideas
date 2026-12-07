@@ -16,8 +16,31 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RC_DIR = ROOT / "external" / "autoresearchclaw"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 _WHOAMI_EMAIL_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _is_email_hint(raw: str) -> bool:
+    """Return True iff *raw* is a pure account email hint (not a filesystem path)."""
+    s = (raw or "").strip()
+    if not s or s.lower() == "auto":
+        return False
+    if s.startswith(("~", ".")) or "/" in s or "\\" in s or os.path.isabs(s):
+        return False
+    if "@" not in s or any(ch.isspace() for ch in s):
+        return False
+    local_part, _, domain = s.partition("@")
+    return bool(local_part and domain and "@" not in domain)
+
+
+def _drive_account_match_key(mount_path: pathlib.Path) -> str:
+    """Extract account directory label (e.g. `GoogleDrive-user@gmail.com`) without ancestor paths."""
+    for part in (mount_path.name, mount_path.parent.name):
+        if part.lower().startswith("googledrive-"):
+            return part[len("googledrive-"):].lower()
+    return mount_path.parent.name.lower()
 
 
 def ensure_rc_importable() -> None:
@@ -69,7 +92,8 @@ def query_colab_whoami_email(
             email = str(info["email"]).strip()
     except Exception:  # noqa: BLE001
         email = ""
-    _WHOAMI_EMAIL_CACHE[cache_key] = email
+    if email:
+        _WHOAMI_EMAIL_CACHE[cache_key] = email
     return email
 
 
@@ -120,13 +144,15 @@ def discover_local_google_drives(
             hint = who_email
 
     if hint and found:
-        prioritized = [p for p in found if hint in str(p).lower()]
+        prioritized = [p for p in found if hint in _drive_account_match_key(p)]
         if strict_hint:
             if prioritized:
                 return prioritized
-            has_named_accounts = any("googledrive-" in str(p).lower() for p in found)
+            has_named_accounts = any(
+                p.parent.name.lower().startswith("googledrive-") for p in found
+            )
             return [] if has_named_accounts else found
-        others = [p for p in found if hint not in str(p).lower()]
+        others = [p for p in found if hint not in _drive_account_match_key(p)]
         return prioritized + others
     return found
 
@@ -139,13 +165,7 @@ def resolve_drive_mount_root(
 ) -> pathlib.Path | None:
     """Resolve a target Google Drive `My Drive` mount from `--drive-root`, `--account-hint`, or `whoami`."""
     raw = str(drive_root or "").strip()
-    is_email_hint = (
-        bool(raw)
-        and raw.lower() != "auto"
-        and "@" in raw
-        and not os.path.isabs(raw)
-        and not pathlib.Path(raw).expanduser().exists()
-    )
+    is_email_hint = _is_email_hint(raw) and not pathlib.Path(raw).expanduser().exists()
     if not raw or raw.lower() == "auto" or is_email_hint:
         eff_hint = raw if is_email_hint else account_hint
         strict = bool(is_email_hint or (account_hint or "").strip())
@@ -188,13 +208,7 @@ def normalize_colab_drive_queue_dir(
 ) -> pathlib.Path | None:
     """Normalize a Drive root / queue path so bare `My Drive` roots map to `autoresearch/colab_queue`."""
     raw = str(raw_drive_root or "").strip()
-    is_email_hint = (
-        bool(raw)
-        and raw.lower() != "auto"
-        and "@" in raw
-        and not os.path.isabs(raw)
-        and not pathlib.Path(raw).expanduser().exists()
-    )
+    is_email_hint = _is_email_hint(raw) and not pathlib.Path(raw).expanduser().exists()
     if not raw or raw.lower() == "auto" or is_email_hint:
         eff_hint = raw if is_email_hint else account_hint
         strict = bool(is_email_hint or (account_hint or "").strip())

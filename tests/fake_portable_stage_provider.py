@@ -946,7 +946,33 @@ def main():
         ):
             if name in os.environ:
                 return 33
-        if os.environ.get("HOME") != os.environ.get("EXPECTED_PROVIDER_HOME"):
+        if mode == "agy-portable-audit":
+            expected_host_home = os.environ.get("EXPECTED_PROVIDER_HOME")
+            observed_home = os.environ.get("HOME")
+            if not observed_home or observed_home == expected_host_home:
+                return 34
+            obs_home_path = pathlib.Path(observed_home).resolve()
+            cwd_path = pathlib.Path.cwd().resolve()
+            if obs_home_path == cwd_path or cwd_path in obs_home_path.parents:
+                return 34
+            if not (obs_home_path / ".gemini").is_dir():
+                return 34
+            if (obs_home_path / ".gemini" / "GEMINI.md").exists():
+                return 34
+            if (obs_home_path / ".gemini" / "config" / "hooks.json").exists():
+                return 34
+            if (obs_home_path / ".gemini" / "plugins").exists():
+                return 34
+            host_tok = (
+                pathlib.Path(expected_host_home)
+                / ".gemini"
+                / "antigravity-cli"
+                / "antigravity-oauth-token"
+            )
+            obs_tok = obs_home_path / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            if host_tok.exists() and not obs_tok.is_symlink():
+                return 34
+        elif os.environ.get("HOME") != os.environ.get("EXPECTED_PROVIDER_HOME"):
             return 34
         if os.environ.get("CODEX_HOME") != os.environ.get(
             "EXPECTED_PROVIDER_CODEX_HOME"

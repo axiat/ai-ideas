@@ -963,7 +963,10 @@ run_awr_v2_all_agy() {
   log="$CASE_ROOT/awr-v2-all-agy.log"
   provider_log="$CASE_ROOT/awr-v2-all-agy.providers.jsonl"
   home="$CASE_ROOT/awr-v2-all-agy-home"
-  mkdir -p "$home"
+  mkdir -p "$home/.gemini/antigravity-cli" "$home/.gemini/config" "$home/.gemini/plugins"
+  printf 'HOST_ONLY_GEMINI_MD\n' > "$home/.gemini/GEMINI.md"
+  printf '{}\n' > "$home/.gemini/config/hooks.json"
+  printf 'oauth-fixture\n' > "$home/.gemini/antigravity-cli/antigravity-oauth-token"
   run_bounded "$repo" "$log" \
     env \
       "HOME=$home" \

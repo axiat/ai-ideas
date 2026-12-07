@@ -99,21 +99,23 @@ experiment:
     bootstrap_upload_markers:
       "/content/datasets/robomme-proxy.tar.gz": "/content/datasets/.robomme-proxy.staged"
     setup_script: >-
+      set -euo pipefail;
       _staged=/content/datasets/.robomme-proxy.staged;
-      for _arc in /content/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz; do
+      for _arc in /content/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/autoresearch/datasets/robomme-proxy.tar.gz /content/drive/MyDrive/datasets/robomme-proxy.tar.gz; do
         if [ -f "$_arc" ]; then
-          _sz=$(wc -c < "$_arc" | tr -d '[:space:]');
-          if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] || [ ! -f "$_staged" ] || [ "$(cat "$_staged" 2>/dev/null)" != "$_sz" ]; then
-            rm -rf /content/datasets/robomme-tttrm-all &&
-            mkdir -p /content/datasets/robomme-tttrm-all &&
-            tar -xzf "$_arc" -C /content/datasets/robomme-tttrm-all &&
-            mkdir -p /content/datasets &&
+          _sz=$(stat -c %s "$_arc" 2>/dev/null || stat -f %z "$_arc");
+          if [ ! -d /content/datasets/robomme-tttrm-all/PatternLock/train ] || [ ! -f "$_staged" ] || [ "$(cat "$_staged" 2>/dev/null || true)" != "$_sz" ]; then
+            rm -rf /content/datasets/robomme-tttrm-all;
+            mkdir -p /content/datasets/robomme-tttrm-all;
+            tar -xzf "$_arc" -C /content/datasets/robomme-tttrm-all;
+            test -d /content/datasets/robomme-tttrm-all/PatternLock/train;
+            mkdir -p /content/datasets;
             printf '%s\n' "$_sz" > "$_staged";
           fi;
+          rm -f /content/datasets/robomme-proxy.tar.gz;
           break;
         fi;
-      done;
-      rm -f /content/datasets/robomme-proxy.tar.gz
+      done
     env_vars:
       XLA_PYTHON_CLIENT_PREALLOCATE: "false"
 

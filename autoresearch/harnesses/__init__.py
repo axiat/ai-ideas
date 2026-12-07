@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
+import os
 import pathlib
 import sys
 from typing import Any
@@ -49,13 +51,32 @@ def _instantiate_from_module(mod: Any, source_desc: str) -> HarnessPlugin:
         inst = factory()
         if isinstance(inst, HarnessPlugin):
             return inst
-    for attr in vars(mod).values():
+    subclasses: list[type[HarnessPlugin]] = [
+        attr
+        for attr in vars(mod).values()
         if (
             isinstance(attr, type)
             and issubclass(attr, HarnessPlugin)
             and attr is not HarnessPlugin
-        ):
-            return attr()
+            and not inspect.isabstract(attr)
+        )
+    ]
+    local_subclasses = [
+        cls for cls in subclasses if getattr(cls, "__module__", None) == mod.__name__
+    ]
+    candidates = local_subclasses or subclasses
+    if candidates:
+        # Prefer leaf subclasses so importing a base plugin (e.g. RobommeHarnessPlugin)
+        # never shadows a concrete subclass defined in the module.
+        leaves = [
+            cls
+            for cls in candidates
+            if not any(
+                other is not cls and issubclass(other, cls) for other in candidates
+            )
+        ]
+        chosen = leaves[0] if leaves else candidates[0]
+        return chosen()
     raise RuntimeError(
         f"Harness plugin module {source_desc} must define `get_harness() -> HarnessPlugin` "
         "or a concrete `HarnessPlugin` subclass."
@@ -75,7 +96,7 @@ def _load_plugin_file(plugin_py: pathlib.Path) -> HarnessPlugin:
 
 
 def load_harness(
-    name_or_path: str = "robomme",
+    name_or_path: HarnessPlugin | str | os.PathLike[str] = "robomme",
     *,
     harnesses_dir: pathlib.Path = HARNESSES_DIR,
 ) -> HarnessPlugin:
@@ -83,9 +104,11 @@ def load_harness(
     if isinstance(name_or_path, HarnessPlugin):
         return name_or_path
 
-    raw = (name_or_path or "robomme").strip()
+    is_pathlike = isinstance(name_or_path, os.PathLike)
+    raw = (os.fspath(name_or_path) if is_pathlike else (name_or_path or "robomme")).strip()
     looks_like_path = (
-        "/" in raw
+        is_pathlike
+        or "/" in raw
         or "\\" in raw
         or raw.endswith(".py")
         or raw.startswith(".")

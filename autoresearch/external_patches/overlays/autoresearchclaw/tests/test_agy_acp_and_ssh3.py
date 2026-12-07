@@ -3412,13 +3412,6 @@ if sub == "new":
     st["new_sessions"].append(sess)
     ST.write_text(json.dumps(st), encoding="utf-8")
     sys.exit(0)
-if sub == "install":
-    if st["boot_fails"] == 0:
-        st["boot_fails"] += 1
-        ST.write_text(json.dumps(st), encoding="utf-8")
-        sys.stderr.write("[colab] 404 Client Error: runtime disappeared during bootstrap\\n")
-        sys.exit(1)
-    sys.exit(0)
 if sub == "upload":
     pos = [rest[i] for i in range(len(rest)) if rest[i] not in ("-s", "--session") and (i == 0 or rest[i - 1] not in ("-s", "--session"))]
     dst = VM / pos[1].lstrip("/").removeprefix("content/")
@@ -3427,7 +3420,16 @@ if sub == "upload":
     sys.exit(0)
 if sub == "exec":
     f_idx = rest.index("-f") + 1
-    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8").replace("/content", str(VM))
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8")
+    if "__RC_PKG_EXIT__" in code:
+        if st["boot_fails"] == 0:
+            st["boot_fails"] += 1
+            ST.write_text(json.dumps(st), encoding="utf-8")
+            sys.stderr.write("[colab] 404 Client Error: runtime disappeared during bootstrap\\n")
+            sys.exit(1)
+        sys.stdout.write("\\n__RC_PKG_EXIT__:0\\n")
+        sys.exit(0)
+    code = code.replace("/content", str(VM))
     rf = VM.parent / "_run.py"
     rf.write_text(code, encoding="utf-8")
     cp = subprocess.run([sys.executable, str(rf)], cwd=str(VM), text=True, capture_output=True)
@@ -3670,13 +3672,18 @@ if sub == "new":
     with LOG.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(sess) + "\\n")
     sys.exit(0)
-if sub == "install":
-    sys.stderr.write(
-        "ERROR: HTTP error 404 while getting https://pypi.org/simple/missing/ (401 token expired)\\n"
-        "HTTPError: 404 Client Error: Not Found for url: https://private-pypi.example.com/missing.whl\\n"
-        "subprocess.CalledProcessError: Command '['/usr/bin/python3', '-m', 'pip', 'install', 'missing-pkg']' returned non-zero exit status 1.\\n"
-    )
-    sys.exit(1)
+if sub == "exec":
+    f_idx = rest.index("-f") + 1
+    code = pathlib.Path(rest[f_idx]).read_text(encoding="utf-8")
+    if "__RC_PKG_EXIT__" in code:
+        sys.stdout.write("\\n__RC_PKG_EXIT__:1\\n")
+        sys.stderr.write(
+            "ERROR: HTTP error 404 while getting https://pypi.org/simple/missing/ (401 token expired)\\n"
+            "HTTPError: 404 Client Error: Not Found for url: https://private-pypi.example.com/missing.whl\\n"
+            "subprocess.CalledProcessError: Command '['/usr/bin/python3', '-m', 'pip', 'install', 'missing-pkg']' returned non-zero exit status 1.\\n"
+        )
+        sys.exit(1)
+    sys.exit(0)
 sys.exit(0)
 """,
         encoding="utf-8",
@@ -4030,3 +4037,313 @@ sys.exit(0)
     corrupt_res = json.loads((corrupt_done_dir / "result.json").read_text(encoding="utf-8"))
     assert corrupt_res["returncode"] == 0 and "UTF8_RECOVERY_OK" in corrupt_res["stdout"]
     assert (corrupt_done_dir / "_DONE_READY").is_file()
+
+
+def test_audit_p0_and_p1_colab_ssh_config_and_acp_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import os
+    import time
+    import researchclaw.experiment.colab_cli_sandbox as ccs_mod
+    import researchclaw.experiment.colab_sandbox as cs_mod
+    from researchclaw.config import (
+        ColabCliConfig,
+        ColabDriveConfig,
+        ExperimentConfig,
+        RCConfig,
+        SshRemoteConfig,
+    )
+    from researchclaw.experiment.factory import create_sandbox
+    from researchclaw.experiment.ssh_sandbox import SshRemoteSandbox
+    from researchclaw.llm.acp_client import ACPClient, ACPConfig
+
+    # --- P0-1: factory.create_sandbox resolves drive_root="auto" without polluting CWD ---
+    fake_home = tmp_path / "home_p01"
+    drive_my = fake_home / "Library" / "CloudStorage" / "GoogleDrive-user@example.com" / "My Drive"
+    drive_my.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("RC_COLAB_DRIVE_ROOT", raising=False)
+    cwd_p01 = tmp_path / "cwd_p01"
+    cwd_p01.mkdir()
+    monkeypatch.chdir(cwd_p01)
+    exp_cfg_p01 = ExperimentConfig(
+        mode="colab_drive",
+        colab_drive=ColabDriveConfig(drive_root="auto", poll_interval_sec=1, timeout_sec=30),
+    )
+    sb_drv_p01 = create_sandbox(exp_cfg_p01, tmp_path / "wd_p01")
+    assert not (cwd_p01 / "auto").exists(), "create_sandbox polluted CWD with ./auto"
+    expected_q = drive_my.resolve() / "autoresearch" / "colab_queue"
+    assert sb_drv_p01.drive_root == expected_q
+    assert (expected_q / "colab_worker.py").is_file()
+    assert (expected_q / "colab_worker.ipynb").is_file()
+
+    # --- P0-8 (colab_sandbox): ~ path not email hint; unmounted email does not pollute CWD ---
+    assert cs_mod._is_email_hint("~/Library/CloudStorage/GoogleDrive-user@gmail.com/My Drive/new_q") is False
+    assert cs_mod._is_email_hint("user@example.com") is True
+    sb_unmounted = cs_mod.ColabDriveSandbox(
+        ColabDriveConfig(drive_root="missing@nowhere.example", poll_interval_sec=1, timeout_sec=10),
+        tmp_path / "wd_unm",
+    )
+    assert sb_unmounted.drive_root == (tmp_path / "wd_unm" / "_unconfigured_colab_drive").resolve()
+    assert not (cwd_p01 / "missing@nowhere.example").exists()
+
+    # --- P0-2: colab exec pip failure caught even when CLI exits 0 or drops exit marker ---
+    proj = tmp_path / "proj_p02"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('proxy_score: 0.5')\n", encoding="utf-8")
+    fake_p02 = tmp_path / "fake_p02.py"
+    fake_p02.write_text(
+        """
+import pathlib, sys
+args = sys.argv[1:]
+sub = next((a for a in args if a in ("sessions", "new", "exec", "stop", "upload")), "")
+if sub == "exec":
+    f_idx = args.index("-f") + 1
+    code = pathlib.Path(args[f_idx]).read_text(encoding="utf-8")
+    if "__RC_PKG_EXIT__" in code:
+        sys.stdout.write("Collecting missing\\n__RC_PKG_EXIT__:1\\n")
+        sys.stderr.write("ERROR: No matching distribution\\n")
+        sys.exit(0)  # simulate CLI returning 0 despite pip rc=1!
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_p02 = tmp_path / "colab_p02"
+    bin_p02.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_p02}" "$@"\n', encoding="utf-8")
+    bin_p02.chmod(0o755)
+    sb_p02 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(bin_p02),
+            session_name="rc-p02",
+            gpu="L4",
+            gpu_fallbacks=(),
+            packages=("no-such-pkg",),
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_p02",
+    )
+    try:
+        r_p02 = sb_p02.run_project(proj, entry_point="main.py", timeout_sec=10)
+        assert r_p02.returncode == -1
+        assert "Colab package install failed" in r_p02.stderr
+        assert sb_p02._session_setup_done is False
+    finally:
+        sb_p02.close()
+
+    # --- P0-3: no false kill on rc-a4041234; real stdout "Upload failed: File or directory not found" verified via sessions ---
+    assert ccs_mod._is_session_lost_upload("rc-a4041234", "colab upload timed out on rc-a4041234") is False
+    assert ccs_mod._is_session_lost_upload("rc-a4041234", "[colab] 404 client error: not found") is True
+    diag_comb = ccs_mod._combine_colab_diag(
+        "[colab] Upload failed: File or directory not found: /content/x.tar.gz\n",
+        "DeprecationWarning: noisy stderr\n",
+    )
+    assert "Upload failed: File or directory not found" in diag_comb
+    sb_p03 = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(bin_p02), session_name="rc-alive", auto_proxy=False),
+        tmp_path / "w_p03",
+    )
+    try:
+        monkeypatch.setattr(sb_p03, "_list_session_entries", lambda **_kw: [])
+        assert sb_p03._confirm_upload_session_lost(
+            "rc-alive", "[colab] upload failed: file or directory not found: /content/a"
+        ) is True
+        monkeypatch.setattr(sb_p03, "_list_session_entries", lambda **_kw: [("rc-alive", "m-s-1", "L4")])
+        assert sb_p03._confirm_upload_session_lost(
+            "rc-alive", "[colab] upload failed: file or directory not found: /content/a"
+        ) is False
+    finally:
+        sb_p03.close()
+
+    # --- P0-4: weakref.finalize stops owned VM on GC without .close() ---
+    stop_log = tmp_path / "gc_stops.txt"
+    fake_gc = tmp_path / "fake_gc.py"
+    fake_gc.write_text(
+        f"""
+import pathlib, sys
+args = sys.argv[1:]
+if "stop" in args:
+    with pathlib.Path({str(stop_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bin_gc = tmp_path / "colab_gc"
+    bin_gc.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_gc}" "$@"\n', encoding="utf-8")
+    bin_gc.chmod(0o755)
+    sb_gc = ColabCliSandbox(
+        ColabCliConfig(colab_binary=str(bin_gc), keep_alive=False, auto_proxy=False),
+        tmp_path / "w_gc",
+    )
+    sb_gc._active_session = "rc-gc-leak"
+    sb_gc._owns_session = True
+    del sb_gc
+    gc.collect()
+    assert stop_log.is_file() and "rc-gc-leak" in stop_log.read_text(encoding="utf-8")
+
+    # --- P0-6 & P0-7 & P1-12: Worker _run_subproc kills grandchild holding pipes & preserves UTF-8/stderr ---
+    w_src = cs_mod.ColabDriveSandbox._render_worker_source("/content/drive/MyDrive/q")
+    ns_sub: dict[str, object] = {}
+    fn_idx = w_src.index("def _run_subproc(")
+    fn_end = w_src.index("_CONFIGURED_DRIVE_ROOT")
+    exec(
+        "import os, signal, subprocess, threading\n" + w_src[fn_idx:fn_end],
+        ns_sub,
+    )
+    run_subproc = ns_sub["_run_subproc"]
+    t_sub0 = time.monotonic()
+    rc_s, out_s, err_s, to_s = run_subproc(  # type: ignore[operator]
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "sys.stderr.buffer.write(b'partial_err\\xff\\xfe\\n'); sys.stderr.flush(); "
+            "time.sleep(30)",
+        ],
+        cwd=str(tmp_path),
+        env=dict(os.environ),
+        timeout=0.5,
+    )
+    elapsed_sub = time.monotonic() - t_sub0
+    assert to_s is True and rc_s == -1
+    assert elapsed_sub < 8.0, f"Grandchild hung _run_subproc for {elapsed_sub:.1f}s"
+    assert "partial_err" in err_s and "\ufffd" in err_s
+
+    # Host _collect_result recovers from transient UnicodeDecodeError on FUSE result.json
+    done_utf = tmp_path / "done_utf"
+    done_utf.mkdir()
+    res_fp = done_utf / "result.json"
+    res_fp.write_bytes(b"\xff\xfeinvalid_utf8")
+    sb_utf = cs_mod.ColabDriveSandbox(
+        ColabDriveConfig(drive_root=str(tmp_path / "drv_utf"), poll_interval_sec=1, timeout_sec=300),
+        tmp_path / "wd_utf",
+    )
+    orig_sleep_u = cs_mod.time.sleep
+    ticks = {"n": 0}
+
+    def _fix_utf_on_retry(_sec: float) -> None:
+        ticks["n"] += 1
+        if ticks["n"] == 1:
+            res_fp.write_text(json.dumps({"returncode": 0, "stdout": "ok", "stderr": ""}), encoding="utf-8")
+            (done_utf / "_DONE_READY").write_text("1\n", encoding="utf-8")
+
+    monkeypatch.setattr(cs_mod.time, "sleep", _fix_utf_on_retry)
+    try:
+        coll = sb_utf._collect_result(done_utf, 0.5)
+    finally:
+        monkeypatch.setattr(cs_mod.time, "sleep", orig_sleep_u)
+    assert coll.returncode == 0 and coll.stdout == "ok"
+
+    # --- P1-2: HTTP 502/503/504 triggers reconciliation ---
+    assert any(tok in "backend returned http 503 while allocating" for tok in ccs_mod._NEW_RECONCILE_TOKENS)
+
+    # --- P1-3: config.py null/scalar YAML parsing ---
+    cfg_yaml = tmp_path / "rc_nulls.yaml"
+    cfg_yaml.write_text(
+        """
+project: {name: test, mode: docs-first}
+research: {topic: test}
+runtime: {timezone: UTC}
+notifications: {channel: none}
+knowledge_base: {root: ./kb}
+llm: {provider: acp, acp: {agent: agy}}
+experiment:
+  mode: colab_cli
+  colab_cli:
+    gpu: null
+    gpu_fallbacks: null
+    packages: "torch numpy"
+  colab_drive:
+    drive_root: null
+    setup_script: null
+    env_vars:
+      CUDA_VISIBLE_DEVICES: ""
+""",
+        encoding="utf-8",
+    )
+    rc_parsed = RCConfig.load(cfg_yaml, project_root=tmp_path, check_paths=False)
+    assert rc_parsed.experiment.colab_cli.gpu == ""
+    assert rc_parsed.experiment.colab_cli.gpu_fallbacks == ()
+    assert rc_parsed.experiment.colab_cli.packages == ("torch", "numpy")
+    assert rc_parsed.experiment.colab_drive.drive_root == ""
+    assert ("CUDA_VISIBLE_DEVICES", "") in rc_parsed.experiment.colab_drive.env_vars
+
+    cfg_yaml_scalar = tmp_path / "rc_scalar.yaml"
+    cfg_yaml_scalar.write_text(
+        cfg_yaml.read_text(encoding="utf-8").replace("gpu_fallbacks: null", 'gpu_fallbacks: "L4"'),
+        encoding="utf-8",
+    )
+    rc_scalar = RCConfig.load(cfg_yaml_scalar, project_root=tmp_path, check_paths=False)
+    assert rc_scalar.experiment.colab_cli.gpu_fallbacks == ("L4",)
+
+    # --- P1-4: ssh_sandbox preserves empty env var and overrides gpu_ids ---
+    sb_ssh = SshRemoteSandbox(
+        SshRemoteConfig(host="dummy", gpu_ids=(0, 1)),
+        tmp_path / "w_ssh",
+    )
+    cmd_empty_cuda = sb_ssh._build_bare_exec_cmd(
+        "/tmp/r", entry_point="main.py", env_overrides={"CUDA_VISIBLE_DEVICES": ""}
+    )
+    assert "CUDA_VISIBLE_DEVICES=''" in cmd_empty_cuda
+    assert "CUDA_VISIBLE_DEVICES=0,1" not in cmd_empty_cuda
+
+    # --- P1-5: TimeoutExpired bytes decoding & check_colab_available state_file ---
+    assert ccs_mod._decode_timeout_stream(b"hello\xff") == "hello\ufffd"
+    sf_probe = tmp_path / "probe_state.json"
+    args_log = tmp_path / "avail_args.txt"
+    fake_avail = tmp_path / "fake_avail.py"
+    fake_avail.write_text(
+        f'import pathlib, sys; pathlib.Path({str(args_log)!r}).write_text(" ".join(sys.argv[1:]), encoding="utf-8"); print("0 active")\n',
+        encoding="utf-8",
+    )
+    bin_avail = tmp_path / "colab_avail"
+    bin_avail.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_avail}" "$@"\n', encoding="utf-8")
+    bin_avail.chmod(0o755)
+    ok_av, _ = ColabCliSandbox.check_colab_available(
+        ColabCliConfig(colab_binary=str(bin_avail), state_file=str(sf_probe), auto_proxy=False)
+    )
+    assert ok_av is True
+    assert f"--config {sf_probe.resolve()}" in args_log.read_text(encoding="utf-8")
+
+    # --- P1-13: query_whoami does not cache transient failures ---
+    ccs_mod._WHOAMI_CACHE.clear()
+    who_flag = tmp_path / "who_ok.flag"
+    fake_who = tmp_path / "fake_who.py"
+    fake_who.write_text(
+        f"""
+import pathlib, sys
+if not pathlib.Path({str(who_flag)!r}).exists():
+    sys.stderr.write("transient network failure\\n")
+    sys.exit(1)
+print("Email: recovered@example.com")
+""",
+        encoding="utf-8",
+    )
+    bin_who = tmp_path / "colab_who"
+    bin_who.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_who}" "$@"\n', encoding="utf-8")
+    bin_who.chmod(0o755)
+    w_cfg = ColabCliConfig(colab_binary=str(bin_who), auto_proxy=False)
+    assert ColabCliSandbox.query_whoami(w_cfg, use_cache=True)["ok"] is False
+    who_flag.write_text("1", encoding="utf-8")
+    w_ok = ColabCliSandbox.query_whoami(w_cfg, use_cache=True)
+    assert w_ok["ok"] is True and w_ok["email"] == "recovered@example.com"
+
+    # --- P1-16: acp_client custom args hardening + agy/acpx guard ---
+    enforced = ACPClient._enforce_agy_isolation_args(
+        ["acp", "--stdio", "--dangerously-skip-permissions", "--no-sandbox", "--include-default-customizations=true"],
+        iso_gemini="/tmp/iso_g",
+    )
+    assert "--dangerously-skip-permissions" not in enforced
+    assert "--no-sandbox" not in enforced
+    assert "--sandbox" in enforced
+    assert "--include-default-customizations=false" in enforced
+    assert "--gemini-dir" in enforced and "/tmp/iso_g" in enforced
+
+    acpx_agy = ACPClient(ACPConfig(agent="agy", transport="acpx", cwd=str(tmp_path)))
+    ok_acpx, msg_acpx = acpx_agy.preflight()
+    assert ok_acpx is False and "cannot use transport='acpx'" in msg_acpx
+    with pytest.raises(RuntimeError, match="cannot use transport='acpx'"):
+        acpx_agy._ensure_session()

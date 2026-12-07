@@ -15,11 +15,15 @@ Runs in driven tool-loop mode (`runs_own_loop = False`):
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
+import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,14 @@ _AGY_DENY_RULES: tuple[str, ...] = (
     "execute_url(*)",
     "download_url(*)",
 )
+_AGY_AUTH_FILES: tuple[str, ...] = (
+    "antigravity-oauth-token",
+    "oauth_creds.json",
+    "gemini-credentials.json",
+    "google_accounts.json",
+    "installation_id",
+)
+_AGY_ERROR_PREFIX_RE = re.compile(r"AGY_ERROR\s*:\s*")
 _STDERR_SIGNAL_RE = re.compile(
     r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
@@ -108,6 +120,76 @@ def _extract_agy_result_payload(
     return _extract_json_object(stdout)
 
 
+def _extract_agy_error_meta(text: str) -> dict[str, Any] | None:
+    """Parse structured JSON metadata from `AGY_ERROR: {...}` lines when present."""
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    last_obj: dict[str, Any] | None = None
+    for match in _AGY_ERROR_PREFIX_RE.finditer(text):
+        pos = match.end()
+        if pos >= len(text) or text[pos] != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            last_obj = obj
+    return last_obj
+
+
+def _create_isolated_agy_home() -> Path:
+    """Create a private temp HOME containing only OAuth symlinks and strict deny-all config/settings.
+
+    Prevents `agy` from loading host `~/.gemini/GEMINI.md`, `~/.gemini/plugins/*`,
+    `~/.gemini/config/hooks.json`, or global permission allowlists.
+    """
+    iso_home = Path(tempfile.mkdtemp(prefix="cosci-agy-home-"))
+    with contextlib.suppress(OSError):
+        os.chmod(iso_home, 0o700)
+    iso_gemini = iso_home / ".gemini"
+    iso_app = iso_gemini / "antigravity-cli"
+    iso_cfg = iso_gemini / "config"
+    iso_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
+    iso_app.mkdir(mode=0o700, parents=True, exist_ok=True)
+    iso_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    home_gemini = Path.home() / ".gemini"
+    home_app = home_gemini / "antigravity-cli"
+    for fname in _AGY_AUTH_FILES:
+        for src_base, dst_base in ((home_gemini, iso_gemini), (home_app, iso_app)):
+            src_fp = src_base / fname
+            dst_fp = dst_base / fname
+            if src_fp.exists() and not dst_fp.exists():
+                with contextlib.suppress(OSError):
+                    dst_fp.symlink_to(src_fp)
+
+    strict_config = {
+        "userSettings": {
+            "globalPermissionGrants": {
+                "allow": [],
+                "deny": list(_AGY_DENY_RULES),
+            },
+            "permissionGrantsV2Migrated": True,
+            "enableTerminalSandbox": True,
+        },
+    }
+    (iso_cfg / "config.json").write_text(json.dumps(strict_config), encoding="utf-8")
+    (iso_cfg / ".migrated").write_text("", encoding="utf-8")
+    strict_settings = {
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": [],
+            "deny": list(_AGY_DENY_RULES),
+        },
+    }
+    (iso_app / "settings.json").write_text(
+        json.dumps(strict_settings), encoding="utf-8"
+    )
+    return iso_home
+
+
 def is_too_old(version_text: str | None) -> bool:
     match = _VERSION.search(version_text or "")
     return match is not None and tuple(int(g) for g in match.groups()) < MIN_VERSION
@@ -120,10 +202,21 @@ class AgyCliProvider(AgentCliProvider):
     def _resolve_backend_cfg(self, cfg: Config) -> Any:
         return cfg.llm.agy_cli
 
+    async def _spawn(self, inv: CliInvocation) -> tuple[str, str, int]:
+        iso_home = inv.env.get("HOME", "")
+        try:
+            return await super()._spawn(inv)
+        finally:
+            if iso_home and Path(iso_home).name.startswith("cosci-agy-home-"):
+                shutil.rmtree(iso_home, ignore_errors=True)
+
     def build_invocation(
         self, spec: AgentCallSpec, ctx: CallContext, capture_dir: Path
     ) -> CliInvocation:
-        timeout_sec = max(60, int(getattr(self._resolve_backend_cfg(self._cfg), "timeout_seconds", 600)))
+        raw_timeout = int(
+            getattr(self._resolve_backend_cfg(self._cfg), "timeout_seconds", 600)
+        )
+        print_timeout_sec = max(30, raw_timeout - 20)
         forced_tool = _forced_single_tool(spec)
         mode_meta: dict[str, Any] = {"mode": "text"}
         schema_path: Path | None = None
@@ -162,45 +255,53 @@ class AgyCliProvider(AgentCliProvider):
         }
         settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
 
-        argv = [
-            self._binary,
-            "--sandbox",
-            "--disable-slash-commands",
-            "--settings",
-            str(settings_path),
-        ]
-        if use_stream_stdin:
-            argv += ["--input-format", "stream-json", "--output-format", "stream-json"]
-        else:
-            argv += ["--output-format", "json"]
-        argv += [
-            "--print-timeout",
-            f"{timeout_sec}s",
-            "--add-dir",
-            str(capture_dir),
-            "--model",
-            spec.route.model,
-        ]
-        if spec.route.thinking_tokens > 0 and not _NO_EFFORT_MODEL_RE.search(spec.route.model):
-            effort = effort_for_thinking_tokens(spec.route.thinking_tokens, top="max")
-            argv += ["--effort", effort]
-        if schema_path is not None:
-            argv += ["--json-schema", str(schema_path)]
+        iso_home = _create_isolated_agy_home()
+        inv_env = {"HOME": str(iso_home)}
+        try:
+            argv = [
+                self._binary,
+                "--sandbox",
+                "--disable-slash-commands",
+                "--settings",
+                str(settings_path),
+            ]
+            if use_stream_stdin:
+                argv += ["--input-format", "stream-json", "--output-format", "stream-json"]
+            else:
+                argv += ["--output-format", "json"]
+            argv += [
+                "--print-timeout",
+                f"{print_timeout_sec}s",
+                "--add-dir",
+                str(capture_dir),
+                "--model",
+                spec.route.model,
+            ]
+            if spec.route.thinking_tokens > 0 and not _NO_EFFORT_MODEL_RE.search(spec.route.model):
+                effort = effort_for_thinking_tokens(spec.route.thinking_tokens, top="max")
+                argv += ["--effort", effort]
+            if schema_path is not None:
+                argv += ["--json-schema", str(schema_path)]
 
-        if use_stream_stdin:
-            stdin_payload = (
-                json.dumps(
-                    {
-                        "event": "user",
-                        "message": {"role": "user", "content": prompt},
-                    }
+            if use_stream_stdin:
+                stdin_payload = (
+                    json.dumps(
+                        {
+                            "event": "user",
+                            "message": {"role": "user", "content": prompt},
+                        }
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
-            return CliInvocation(argv=argv, stdin=stdin_payload, cwd=str(capture_dir))
+                return CliInvocation(
+                    argv=argv, stdin=stdin_payload, env=inv_env, cwd=str(capture_dir)
+                )
 
-        argv += ["-p", prompt]
-        return CliInvocation(argv=argv, stdin="", cwd=str(capture_dir))
+            argv += ["-p", prompt]
+            return CliInvocation(argv=argv, stdin="", env=inv_env, cwd=str(capture_dir))
+        except BaseException:
+            shutil.rmtree(iso_home, ignore_errors=True)
+            raise
 
     def parse_outcome(
         self, *, stdout: str, stderr: str, returncode: int, capture_dir: Path
@@ -212,6 +313,16 @@ class AgyCliProvider(AgentCliProvider):
             else {"mode": "text"}
         )
         stream_json = bool(mode_meta.get("stream_json", False))
+        agy_err_meta = _extract_agy_error_meta(stderr or "") or _extract_agy_error_meta(
+            stdout or ""
+        )
+        explicitly_non_retryable = bool(
+            isinstance(agy_err_meta, dict) and agy_err_meta.get("retryable") is False
+        )
+        explicitly_retryable = bool(
+            isinstance(agy_err_meta, dict) and agy_err_meta.get("retryable") is True
+        )
+        agy_err_reason = str((agy_err_meta or {}).get("reason") or "").strip().lower()
         payload = _extract_agy_result_payload(
             stdout, require_stream_result=stream_json
         )
@@ -220,9 +331,10 @@ class AgyCliProvider(AgentCliProvider):
                 (stderr or stdout or "no output").strip(), 800
             )
             kind = "stream-json result event" if stream_json else "parseable JSON"
-            raise classify_failure(
-                f"agy did not emit {kind} (exit {returncode}): {detail}"
-            )
+            err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
+            if explicitly_non_retryable or agy_err_reason == "print_timeout":
+                raise CliBackendError(err_msg)
+            raise classify_failure(err_msg)
 
         status = str(payload.get("status") or "").strip()
         status_bad = (
@@ -257,6 +369,13 @@ class AgyCliProvider(AgentCliProvider):
             or stderr_deadline
         ):
             stderr_clean = (stderr or "").strip()
+            is_terminal_timeout = explicitly_non_retryable or (
+                not explicitly_retryable
+                and (
+                    finished_reason == "print_timeout"
+                    or agy_err_reason == "print_timeout"
+                )
+            )
             if is_timeout_reason or stderr_deadline:
                 detail = str(
                     raw_error
@@ -265,10 +384,13 @@ class AgyCliProvider(AgentCliProvider):
                     or finished_reason
                     or "unknown agy timeout"
                 )[:800]
-                reason_tag = finished_reason or "deadline_exceeded"
-                raise classify_failure(
+                reason_tag = finished_reason or agy_err_reason or "deadline_exceeded"
+                err_msg = (
                     f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
                 )
+                if is_terminal_timeout:
+                    raise CliBackendError(err_msg)
+                raise classify_failure(err_msg)
             primary = str(
                 raw_error
                 or payload.get("response")
@@ -283,9 +405,10 @@ class AgyCliProvider(AgentCliProvider):
                 )
             else:
                 detail = _extract_error_excerpt(primary, 800)
-            raise classify_failure(
-                f"agy failed (status={status}, exit={returncode}): {detail}"
-            )
+            err_msg = f"agy failed (status={status}, exit={returncode}): {detail}"
+            if explicitly_non_retryable:
+                raise CliBackendError(err_msg)
+            raise classify_failure(err_msg)
 
         mode = mode_meta.get("mode", "text")
 

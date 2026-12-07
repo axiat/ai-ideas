@@ -1,5 +1,5 @@
 diff --git a/researchclaw/config.py b/researchclaw/config.py
-index 04bd730..d526cb8 100644
+index 04bd730..0001cf7 100644
 --- a/researchclaw/config.py
 +++ b/researchclaw/config.py
 @@ -101,6 +101,7 @@ EXPERIMENT_MODES = {
@@ -109,7 +109,7 @@ index 04bd730..d526cb8 100644
      return ExperimentConfig(
          mode=data.get("mode", "simulated"),
          time_budget_sec=_safe_int(data.get("time_budget_sec"), 300),
-@@ -1394,12 +1438,89 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
+@@ -1394,12 +1438,130 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
              timeout_sec=_safe_int(ssh_data.get("timeout_sec"), 600),
              scp_timeout_sec=_safe_int(ssh_data.get("scp_timeout_sec"), 300),
              setup_timeout_sec=_safe_int(ssh_data.get("setup_timeout_sec"), 300),
@@ -122,12 +122,14 @@ index 04bd730..d526cb8 100644
 +            ),
          ),
          colab_drive=ColabDriveConfig(
-             drive_root=colab_data.get("drive_root", ""),
+-            drive_root=colab_data.get("drive_root", ""),
++            drive_root=str(colab_data.get("drive_root", "") or ""),
              poll_interval_sec=_safe_int(colab_data.get("poll_interval_sec"), 30),
              timeout_sec=_safe_int(colab_data.get("timeout_sec"), 3600),
-             setup_script=colab_data.get("setup_script", ""),
+-            setup_script=colab_data.get("setup_script", ""),
++            setup_script=str(colab_data.get("setup_script", "") or ""),
 +            env_vars=tuple(
-+                (str(k), str(v))
++                (str(k), "" if v is None else str(v))
 +                for k, v in (colab_data.get("env_vars") or {}).items()
 +                if str(k).strip()
 +            ),
@@ -135,15 +137,48 @@ index 04bd730..d526cb8 100644
 +        colab_cli=ColabCliConfig(
 +            colab_binary=str(colab_cli_data.get("colab_binary", "colab") or "colab"),
 +            auth=str(colab_cli_data.get("auth", "oauth2") or "oauth2").lower(),
-+            gpu=str(colab_cli_data.get("gpu", "A100") if "gpu" in colab_cli_data else "A100"),
-+            gpu_fallbacks=tuple(
-+                str(g).strip()
-+                for g in (
-+                    colab_cli_data["gpu_fallbacks"]
-+                    if "gpu_fallbacks" in colab_cli_data
-+                    else ("L4", "T4")
++            gpu=(
++                ""
++                if ("gpu" in colab_cli_data and colab_cli_data["gpu"] is None)
++                else str(
++                    colab_cli_data.get("gpu", "A100")
++                    if "gpu" in colab_cli_data
++                    else "A100"
++                ).strip()
++            ),
++            gpu_fallbacks=(
++                ()
++                if (
++                    "gpu_fallbacks" in colab_cli_data
++                    and colab_cli_data["gpu_fallbacks"] is None
 +                )
-+                if str(g).strip()
++                else (
++                    tuple(
++                        p.strip()
++                        for p in colab_cli_data["gpu_fallbacks"].split(",")
++                        if p.strip()
++                    )
++                    if (
++                        "gpu_fallbacks" in colab_cli_data
++                        and isinstance(colab_cli_data["gpu_fallbacks"], str)
++                    )
++                    else tuple(
++                        str(g).strip()
++                        for g in (
++                            colab_cli_data["gpu_fallbacks"]
++                            if "gpu_fallbacks" in colab_cli_data
++                            and isinstance(
++                                colab_cli_data["gpu_fallbacks"], (list, tuple)
++                            )
++                            else (
++                                (colab_cli_data["gpu_fallbacks"],)
++                                if "gpu_fallbacks" in colab_cli_data
++                                else ("L4", "T4")
++                            )
++                        )
++                        if g is not None and str(g).strip()
++                    )
++                )
 +            ),
 +            tpu=str(colab_cli_data.get("tpu", "") or ""),
 +            high_mem=bool(colab_cli_data.get("high_mem", True)),
@@ -162,10 +197,18 @@ index 04bd730..d526cb8 100644
 +                or "/content/autoresearch_runs"
 +            ),
 +            setup_script=str(colab_cli_data.get("setup_script", "") or ""),
-+            packages=tuple(
-+                str(p).strip()
-+                for p in (colab_cli_data.get("packages") or ())
-+                if str(p).strip()
++            packages=(
++                tuple(
++                    p.strip()
++                    for p in colab_cli_data["packages"].split()
++                    if p.strip()
++                )
++                if isinstance(colab_cli_data.get("packages"), str)
++                else tuple(
++                    str(p).strip()
++                    for p in (colab_cli_data.get("packages") or ())
++                    if p is not None and str(p).strip()
++                )
 +            ),
 +            bootstrap_uploads=tuple(
 +                tuple(str(part).strip() for part in item[:3])
@@ -200,7 +243,7 @@ index 04bd730..d526cb8 100644
          agentic=_parse_agentic_config(data.get("agentic") or {}),
          collider_agent=_parse_collider_agent_config(data.get("collider_agent") or {}),
 diff --git a/researchclaw/experiment/colab_sandbox.py b/researchclaw/experiment/colab_sandbox.py
-index eec6ad7..37a9854 100644
+index eec6ad7..1124f96 100644
 --- a/researchclaw/experiment/colab_sandbox.py
 +++ b/researchclaw/experiment/colab_sandbox.py
 @@ -18,8 +18,10 @@ Requirements:
@@ -214,18 +257,86 @@ index eec6ad7..37a9854 100644
  import shutil
  import time
  import uuid
-@@ -36,13 +38,24 @@ COLAB_WORKER_TEMPLATE = '''\
+@@ -36,13 +38,92 @@ COLAB_WORKER_TEMPLATE = '''\
  # Run this cell in Google Colab with GPU enabled.
  # It polls Google Drive for experiment tasks and executes them.
  
 -import os, json, time, subprocess, traceback
-+import os, json, time, shutil, subprocess, traceback
++import os, json, signal, time, shutil, subprocess, threading, traceback
  from pathlib import Path
  from google.colab import drive
  
  drive.mount("/content/drive")
  
 -DRIVE_ROOT = Path("/content/drive/MyDrive/researchclaw")
++def _run_subproc(cmd, *, cwd, env, timeout):
++    proc = subprocess.Popen(
++        cmd,
++        cwd=cwd,
++        env=env,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++        encoding="utf-8",
++        errors="replace",
++        start_new_session=True,
++    )
++    out_chunks = []
++    err_chunks = []
++
++    def _drain(stream, buf):
++        try:
++            for chunk in iter(lambda: stream.read(65536), ""):
++                buf.append(chunk)
++        except Exception:
++            pass
++        finally:
++            try:
++                stream.close()
++            except Exception:
++                pass
++
++    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
++    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
++    t_out.start()
++    t_err.start()
++    timed_out = False
++    rc = -1
++    try:
++        rc = proc.wait(timeout=timeout)
++    except subprocess.TimeoutExpired:
++        timed_out = True
++        rc = -1
++        try:
++            os.killpg(proc.pid, signal.SIGTERM)
++        except OSError:
++            pass
++        try:
++            proc.wait(timeout=5)
++        except subprocess.TimeoutExpired:
++            pass
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except OSError:
++            pass
++        try:
++            proc.wait(timeout=5)
++        except subprocess.TimeoutExpired:
++            pass
++    except BaseException:
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except OSError:
++            pass
++        try:
++            proc.wait(timeout=2)
++        except Exception:
++            pass
++        raise
++    t_out.join(timeout=5)
++    t_err.join(timeout=5)
++    return rc, "".join(out_chunks), "".join(err_chunks), timed_out
++
 +_CONFIGURED_DRIVE_ROOT = "/content/drive/MyDrive/autoresearch/colab_queue"
 +_FILE_PARENT = Path(__file__).resolve().parent if "__file__" in globals() else None
 +if os.environ.get("RC_COLAB_DRIVE_ROOT"):
@@ -241,7 +352,7 @@ index eec6ad7..37a9854 100644
  PENDING = DRIVE_ROOT / "pending"
  RUNNING = DRIVE_ROOT / "running"
  DONE = DRIVE_ROOT / "done"
-@@ -50,87 +63,537 @@ DONE = DRIVE_ROOT / "done"
+@@ -50,87 +131,595 @@ DONE = DRIVE_ROOT / "done"
  for d in [PENDING, RUNNING, DONE]:
      d.mkdir(parents=True, exist_ok=True)
  
@@ -261,10 +372,7 @@ index eec6ad7..37a9854 100644
 +        print(f"[worker] Transient Drive FUSE error listing {PENDING}: {_fuse_err}")
 +        time.sleep(5)
 +        continue
- 
--        task_id = task_dir.name
--        run_dir = RUNNING / task_id
--        done_dir = DONE / task_id
++
 +    for task_dir in pending_dirs:
 +        try:
 +            if not task_dir.is_dir():
@@ -272,9 +380,9 @@ index eec6ad7..37a9854 100644
 +            if not (task_dir / "_READY").is_file():
 +                continue
  
--        # Move to running
--        task_dir.rename(run_dir)
--        print(f"[{task_id}] Running...")
+-        task_id = task_dir.name
+-        run_dir = RUNNING / task_id
+-        done_dir = DONE / task_id
 +            # Verify task spec, entry point, setup.sh, and full file manifest have finished Drive sync before claiming
 +            spec_peek_file = task_dir / "_rc_task_spec.json"
 +            if not spec_peek_file.is_file():
@@ -325,11 +433,9 @@ index eec6ad7..37a9854 100644
 +                continue
 +            _MANIFEST_WAIT_LOG.pop(task_dir.name, None)
  
--        # Run setup.sh if present
--        setup_sh = run_dir / "setup.sh"
--        if setup_sh.exists():
--            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
--                           capture_output=True, timeout=300)
+-        # Move to running
+-        task_dir.rename(run_dir)
+-        print(f"[{task_id}] Running...")
 +            task_id = task_dir.name
 +            run_dir = RUNNING / task_id
 +            done_dir = DONE / task_id
@@ -340,9 +446,34 @@ index eec6ad7..37a9854 100644
 +                    _CLAIM_SKIP_LOG[task_id] = _now_c
 +                    print(f"[{task_id}] Skipping claim: {run_dir} already exists")
 +                continue
-+
-+            # Move to running
-+            task_dir.rename(run_dir)
+ 
+-        # Run setup.sh if present
+-        setup_sh = run_dir / "setup.sh"
+-        if setup_sh.exists():
+-            subprocess.run(["bash", str(setup_sh)], cwd=str(run_dir),
+-                           capture_output=True, timeout=300)
++            # Move to running with bounded FUSE rename recovery
++            _claimed = False
++            for _cl_try in range(3):
++                try:
++                    task_dir.rename(run_dir)
++                    _claimed = True
++                    break
++                except OSError as _cl_err:
++                    try:
++                        if run_dir.is_dir() and (run_dir / "_rc_task_spec.json").is_file() and not task_dir.exists():
++                            _claimed = True
++                            break
++                        if not task_dir.exists():
++                            break
++                    except OSError:
++                        pass
++                    if _cl_try < 2:
++                        time.sleep(1)
++                    else:
++                        print(f"[{task_id}] FUSE rename pending->running failed after retries: {_cl_err}")
++            if not _claimed:
++                continue
 +            _CLAIM_SKIP_LOG.pop(task_id, None)
 +            print(f"[{task_id}] Running...")
  
@@ -405,31 +536,27 @@ index eec6ad7..37a9854 100644
 +            setup_sh = run_dir / "setup.sh"
 +            if setup_sh.exists():
 +                try:
-+                    cp_setup = subprocess.run(
++                    _s_rc, _s_out, _s_err, _s_to = _run_subproc(
 +                        ["bash", str(setup_sh)],
 +                        cwd=str(run_dir),
 +                        env=child_env,
-+                        capture_output=True,
-+                        text=True,
 +                        timeout=setup_timeout,
 +                    )
-+                    if cp_setup.returncode != 0:
++                    if _s_to:
 +                        setup_failed = True
 +                        result = {
-+                            "returncode": cp_setup.returncode,
-+                            "stdout": cp_setup.stdout,
-+                            "stderr": f"setup.sh failed (exit {cp_setup.returncode}):\\n{cp_setup.stderr}",
++                            "returncode": -1,
++                            "stdout": _s_out,
++                            "stderr": f"setup.sh timed out after {setup_timeout}s\\n{_s_err}".strip(),
++                            "timed_out": True,
 +                        }
-+                except subprocess.TimeoutExpired as e:
-+                    setup_failed = True
-+                    out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-+                    err_txt = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-+                    result = {
-+                        "returncode": -1,
-+                        "stdout": out_txt,
-+                        "stderr": f"setup.sh timed out after {setup_timeout}s\\n{err_txt}".strip(),
-+                        "timed_out": True,
-+                    }
++                    elif _s_rc != 0:
++                        setup_failed = True
++                        result = {
++                            "returncode": _s_rc,
++                            "stdout": _s_out,
++                            "stderr": f"setup.sh failed (exit {_s_rc}):\\n{_s_err}",
++                        }
 +                except Exception:
 +                    setup_failed = True
 +                    result = {
@@ -437,7 +564,11 @@ index eec6ad7..37a9854 100644
 +                        "stdout": "",
 +                        "stderr": f"setup.sh error:\\n{traceback.format_exc()}",
 +                    }
-+
+ 
+-        # Write result and move to done
+-        (run_dir / "result.json").write_text(json.dumps(result))
+-        run_dir.rename(done_dir)
+-        print(f"[{task_id}] Done (exit {result['returncode']})")
 +            # Resolve declared entry point without falling back to unrelated *.py files
 +            ep_rel = str(spec.get("entry_point") or "main.py")
 +            ep_rel_path = Path(ep_rel)
@@ -459,49 +590,46 @@ index eec6ad7..37a9854 100644
 +                            "stdout": "",
 +                            "stderr": f"Declared entry point not found: {ep_rel}",
 +                        }
-+
+ 
+-    time.sleep(10)
 +            _raw_args = spec.get("args")
 +            extra_args = [str(a) for a in _raw_args] if isinstance(_raw_args, list) else []
 +            try:
 +                exec_timeout = max(1, int(spec.get("timeout_sec") or 1800))
 +            except (TypeError, ValueError):
 +                exec_timeout = 1800
- 
--        # Write result and move to done
--        (run_dir / "result.json").write_text(json.dumps(result))
--        run_dir.rename(done_dir)
--        print(f"[{task_id}] Done (exit {result['returncode']})")
++
 +            if not setup_failed and entry:
 +                try:
-+                    cp = subprocess.run(
++                    _e_rc, _e_out, _e_err, _e_to = _run_subproc(
 +                        ["python3", "-u", str(entry), *extra_args],
 +                        cwd=str(run_dir),
 +                        env=child_env,
-+                        capture_output=True, text=True,
 +                        timeout=exec_timeout,
 +                    )
-+                    result = {
-+                        "returncode": cp.returncode,
-+                        "stdout": cp.stdout,
-+                        "stderr": cp.stderr,
-+                    }
-+                except subprocess.TimeoutExpired as e:
-+                    out_txt = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-+                    result = {
-+                        "returncode": -1,
-+                        "stdout": out_txt,
-+                        "stderr": f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after {exec_timeout}s",
-+                        "timed_out": True,
-+                        "timeout_kind": "candidate",
-+                    }
++                    if _e_to:
++                        _to_marker = f"CANDIDATE_EXECUTION_TIMEOUT: Candidate execution timed out after {exec_timeout}s"
++                        _to_stderr = f"{_e_err.rstrip()}\\n{_to_marker}" if _e_err.strip() else _to_marker
++                        result = {
++                            "returncode": -1,
++                            "stdout": _e_out,
++                            "stderr": _to_stderr,
++                            "timed_out": True,
++                            "timeout_kind": "candidate",
++                        }
++                    else:
++                        result = {
++                            "returncode": _e_rc,
++                            "stdout": _e_out,
++                            "stderr": _e_err,
++                        }
 +                except Exception:
 +                    result = {
 +                        "returncode": -1,
 +                        "stdout": "",
 +                        "stderr": traceback.format_exc(),
 +                    }
- 
--    time.sleep(10)
++
 +            # Write result atomically with bounded FUSE retry recovery, move to done/, and emit _DONE_READY after rename
 +            _res_json = json.dumps(result)
 +            _done_res_fp = done_dir / "result.json"
@@ -589,6 +717,47 @@ index eec6ad7..37a9854 100644
  '''
  
  
++def _is_email_hint(raw: str) -> bool:
++    """Return True iff *raw* is a pure account email hint (not a filesystem path)."""
++    s = (raw or "").strip()
++    if not s or s.lower() == "auto":
++        return False
++    if s.startswith(("~", ".")) or "/" in s or "\\" in s or os.path.isabs(s):
++        return False
++    if "@" not in s or any(ch.isspace() for ch in s):
++        return False
++    local_part, _, domain = s.partition("@")
++    return bool(local_part and domain and "@" not in domain)
++
++
++def _drive_account_match_key(mount_path: Path) -> str:
++    """Extract account directory label (e.g. `GoogleDrive-user@gmail.com`) without ancestor paths."""
++    for part in (mount_path.name, mount_path.parent.name):
++        if part.lower().startswith("googledrive-"):
++            return part[len("googledrive-"):].lower()
++    return mount_path.parent.name.lower()
++
++
++def _infer_colab_mounted_drive_path(local_dir: Path) -> str:
++    """Map a local Google Drive queue directory onto Colab's `/content/drive/MyDrive/...` path."""
++    target = Path(local_dir).expanduser()
++    try:
++        target = target.resolve()
++    except OSError:
++        pass
++    if target.name in ("My Drive", "MyDrive"):
++        return "/content/drive/MyDrive"
++    for anc in target.parents:
++        if anc.name in ("My Drive", "MyDrive"):
++            rel_posix = target.relative_to(anc).as_posix()
++            return (
++                "/content/drive/MyDrive"
++                if rel_posix in ("", ".")
++                else f"/content/drive/MyDrive/{rel_posix}"
++            )
++    return "/content/drive/MyDrive/autoresearch/colab_queue"
++
++
 +def _discover_drive_mounts(
 +    home: Path | None = None,
 +    *,
@@ -642,13 +811,15 @@ index eec6ad7..37a9854 100644
 +            hint = ""
 +
 +    if hint and found:
-+        prioritized = [p for p in found if hint in str(p).lower()]
++        prioritized = [p for p in found if hint in _drive_account_match_key(p)]
 +        if strict_hint:
 +            if prioritized:
 +                return prioritized
-+            has_named_accounts = any("googledrive-" in str(p).lower() for p in found)
++            has_named_accounts = any(
++                p.parent.name.lower().startswith("googledrive-") for p in found
++            )
 +            return [] if has_named_accounts else found
-+        others = [p for p in found if hint not in str(p).lower()]
++        others = [p for p in found if hint not in _drive_account_match_key(p)]
 +        return prioritized + others
 +    return found
 +
@@ -666,13 +837,7 @@ index eec6ad7..37a9854 100644
 +    appends `autoresearch/colab_queue` so top-level `My Drive` is never polluted.
 +    """
 +    raw = str(raw_drive_root or "").strip()
-+    is_email_hint = (
-+        bool(raw)
-+        and raw.lower() != "auto"
-+        and "@" in raw
-+        and not os.path.isabs(raw)
-+        and not Path(raw).expanduser().exists()
-+    )
++    is_email_hint = _is_email_hint(raw) and not Path(raw).expanduser().exists()
 +    if not raw or raw.lower() == "auto" or is_email_hint:
 +        eff_hint = raw if is_email_hint else account_hint
 +        strict = bool(is_email_hint or (account_hint or "").strip())
@@ -810,7 +975,7 @@ index eec6ad7..37a9854 100644
      """
  
 +    _RESULT_SYNC_WINDOW_SEC: float = 45.0
-+    _DONE_READY_GRACE_SEC: float = 1.0
++    _DONE_READY_GRACE_SEC: float = 3.0
 +
      def __init__(self, config: ColabDriveConfig, workdir: Path) -> None:
          self.config = config
@@ -821,10 +986,14 @@ index eec6ad7..37a9854 100644
 -        # Resolve drive root
 -        self.drive_root = Path(config.drive_root).expanduser().resolve()
 +        # Resolve drive root (`"auto"`, email hint, `My Drive` root -> `autoresearch/colab_queue`)
-+        resolved_q, _ = resolve_colab_drive_queue_root(config.drive_root or "auto")
++        raw_fallback = (config.drive_root or "").strip()
++        resolved_q, _ = resolve_colab_drive_queue_root(raw_fallback or "auto")
 +        if resolved_q is None:
-+            raw_fallback = (config.drive_root or "").strip()
-+            if raw_fallback and raw_fallback.lower() != "auto":
++            if (
++                raw_fallback
++                and raw_fallback.lower() != "auto"
++                and not _is_email_hint(raw_fallback)
++            ):
 +                resolved_q = Path(raw_fallback).expanduser().resolve()
 +            else:
 +                resolved_q = (self.workdir / "_unconfigured_colab_drive").resolve()
@@ -832,7 +1001,7 @@ index eec6ad7..37a9854 100644
          self.pending_dir = self.drive_root / "pending"
          self.done_dir = self.drive_root / "done"
  
-@@ -149,6 +612,7 @@ class ColabDriveSandbox:
+@@ -149,6 +738,7 @@ class ColabDriveSandbox:
  
          self._inject_harness(staging)
          self._write_setup_script(staging)
@@ -840,7 +1009,7 @@ index eec6ad7..37a9854 100644
  
          return self._submit_and_wait(staging, task_id, timeout_sec)
  
-@@ -205,8 +669,19 @@ class ColabDriveSandbox:
+@@ -205,8 +795,19 @@ class ColabDriveSandbox:
              )
  
          self._write_setup_script(staging)
@@ -860,7 +1029,7 @@ index eec6ad7..37a9854 100644
      # ------------------------------------------------------------------
      # Static helpers
      # ------------------------------------------------------------------
-@@ -214,25 +689,89 @@ class ColabDriveSandbox:
+@@ -214,25 +815,89 @@ class ColabDriveSandbox:
      @staticmethod
      def check_drive_available(config: ColabDriveConfig) -> tuple[bool, str]:
          """Check if the Google Drive mount is accessible."""
@@ -959,7 +1128,7 @@ index eec6ad7..37a9854 100644
  
      @staticmethod
      def _inject_harness(target_dir: Path) -> None:
-@@ -245,13 +784,81 @@ class ColabDriveSandbox:
+@@ -245,13 +910,81 @@ class ColabDriveSandbox:
  
      def _write_setup_script(self, staging: Path) -> None:
          """Write setup.sh if setup_script is configured."""
@@ -967,7 +1136,8 @@ index eec6ad7..37a9854 100644
 +        if (self.config.setup_script or "").strip():
              setup_path = staging / "setup.sh"
              setup_path.write_text(
-                 f"#!/bin/bash\nset -e\n{self.config.setup_script}\n",
+-                f"#!/bin/bash\nset -e\n{self.config.setup_script}\n",
++                f"#!/bin/bash\nset -euo pipefail\n{self.config.setup_script}\n",
                  encoding="utf-8",
              )
  
@@ -1042,7 +1212,7 @@ index eec6ad7..37a9854 100644
      # ------------------------------------------------------------------
      # Core: submit task and poll for result
      # ------------------------------------------------------------------
-@@ -262,41 +869,80 @@ class ColabDriveSandbox:
+@@ -262,41 +995,80 @@ class ColabDriveSandbox:
          """Submit an experiment task and wait for the Colab worker to complete it.
  
          Protocol:
@@ -1102,7 +1272,7 @@ index eec6ad7..37a9854 100644
 +        # Align local wait timeout with worker setup_timeout_sec + execution timeout_sec
 +        # plus Drive FUSE result-sync grace margin for realistic run budgets (>= 60s).
 +        setup_budget = self._effective_setup_timeout_sec(staging)
-+        base_exec_timeout = max(timeout_sec, self.config.timeout_sec)
++        base_exec_timeout = max(1, int(timeout_sec or self.config.timeout_sec))
 +        sync_grace = 60 if (setup_budget > 0 or base_exec_timeout >= 60) else 0
 +        effective_timeout = base_exec_timeout + setup_budget + sync_grace
          poll_interval = self.config.poll_interval_sec
@@ -1139,7 +1309,7 @@ index eec6ad7..37a9854 100644
          return SandboxResult(
              returncode=-1,
              stdout="",
-@@ -313,46 +959,100 @@ class ColabDriveSandbox:
+@@ -313,46 +1085,100 @@ class ColabDriveSandbox:
      def _collect_result(
          self, task_done: Path, elapsed: float,
      ) -> SandboxResult:
@@ -1200,7 +1370,7 @@ index eec6ad7..37a9854 100644
 +                                ):
 +                                    data = parsed
 +                                    break
-+                    except (json.JSONDecodeError, OSError) as exc:
++                    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
 +                        last_exc = exc
 +                        first_valid_without_ready_at = None
 +                time.sleep(0.25)
@@ -1215,7 +1385,7 @@ index eec6ad7..37a9854 100644
 +                        parsed_final = json.loads(result_file.read_text(encoding="utf-8"))
 +                        if isinstance(parsed_final, dict):
 +                            data = parsed_final
-+                except (json.JSONDecodeError, OSError) as exc:
++                except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
 +                    last_exc = exc
  
 -        metrics = parse_metrics(stdout)
@@ -1277,10 +1447,10 @@ index eec6ad7..37a9854 100644
 +        finally:
 +            shutil.rmtree(task_done, ignore_errors=True)
 diff --git a/researchclaw/experiment/factory.py b/researchclaw/experiment/factory.py
-index 08073bf..27ee57b 100644
+index 08073bf..c22e306 100644
 --- a/researchclaw/experiment/factory.py
 +++ b/researchclaw/experiment/factory.py
-@@ -60,6 +60,17 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
+@@ -60,8 +60,23 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
          logger.info("SSH remote sandbox: %s", msg)
          return SshRemoteSandbox(ssh_cfg, workdir)
  
@@ -1296,30 +1466,80 @@ index 08073bf..27ee57b 100644
 +        return ColabCliSandbox(colab_cli_cfg, workdir)
 +
      if config.mode == "colab_drive":
-         from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
+-        from researchclaw.experiment.colab_sandbox import ColabDriveSandbox
++        from researchclaw.experiment.colab_sandbox import (
++            ColabDriveSandbox,
++            _infer_colab_mounted_drive_path,
++            resolve_colab_drive_queue_root,
++        )
+ 
+         colab_cfg = config.colab_drive
+         ok, msg = ColabDriveSandbox.check_drive_available(colab_cfg)
+@@ -70,15 +85,23 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
+ 
+         logger.info("Colab Drive sandbox: %s", msg)
+ 
+-        # Write worker template for user convenience
+-        worker_path = Path(colab_cfg.drive_root).expanduser() / "colab_worker.py"
+-        if not worker_path.exists():
+-            ColabDriveSandbox.write_worker_notebook(worker_path)
+-            logger.info(
+-                "Colab worker template written to %s — "
+-                "upload this to Colab and run it.",
+-                worker_path,
++        resolved_q, _ = resolve_colab_drive_queue_root(colab_cfg.drive_root or "auto")
++        if resolved_q is None:
++            raise RuntimeError(
++                f"Colab Drive check failed: could not resolve drive_root={colab_cfg.drive_root!r}"
+             )
++        resolved_q.mkdir(parents=True, exist_ok=True)
++        colab_mount_path = _infer_colab_mounted_drive_path(resolved_q)
++
++        # Write or upgrade worker script and notebook in the resolved queue directory
++        worker_py = resolved_q / "colab_worker.py"
++        worker_ipynb = resolved_q / "colab_worker.ipynb"
++        ColabDriveSandbox.write_worker_notebook(
++            worker_py, colab_drive_root=colab_mount_path
++        )
++        ColabDriveSandbox.write_worker_ipynb(
++            worker_ipynb, colab_drive_root=colab_mount_path
++        )
+ 
+         return ColabDriveSandbox(colab_cfg, workdir)
  
 diff --git a/researchclaw/experiment/ssh_sandbox.py b/researchclaw/experiment/ssh_sandbox.py
-index 768ad22..0218363 100644
+index 768ad22..75e0835 100644
 --- a/researchclaw/experiment/ssh_sandbox.py
 +++ b/researchclaw/experiment/ssh_sandbox.py
-@@ -250,7 +250,15 @@ class SshRemoteSandbox:
+@@ -250,7 +250,26 @@ class SshRemoteSandbox:
          # 5. Parse metrics from stdout
          metrics = parse_metrics(result.stdout)
  
 -        # 6. Clean up remote directory
 +        # 6. Terminate any lingering remote worker in remote_dir on timeout, then clean up
 +        if timed_out:
-+            self._ssh_run(
-+                f'for p in /proc/[0-9]*/cwd; do '
-+                f'[ "$(readlink "$p" 2>/dev/null)" = {remote_dir_q} ] '
-+                f'&& kill -TERM "$(basename "$(dirname "$p")")" 2>/dev/null || true; '
-+                f'done',
-+                timeout_sec=10,
++            cleanup_cmd = (
++                f'_rd=$(readlink -f {remote_dir_q} 2>/dev/null || printf %s {remote_dir_q}); '
++                '_pids=""; '
++                'for p in /proc/[0-9]*/cwd; do '
++                '  _pid=$(basename "$(dirname "$p")"); '
++                '  [ "$_pid" = "$$" ] && continue; '
++                '  _cwd=$(readlink -f "$p" 2>/dev/null || readlink "$p" 2>/dev/null || true); '
++                '  case "$_cwd" in '
++                '    "$_rd"|"$_rd"/*) _pids="$_pids $_pid" ;; '
++                '  esac; '
++                'done; '
++                'if [ -n "$_pids" ]; then '
++                '  kill -TERM $_pids 2>/dev/null || true; '
++                '  sleep 2; '
++                '  kill -KILL $_pids 2>/dev/null || true; '
++                'fi'
 +            )
++            self._ssh_run(cleanup_cmd, timeout_sec=15)
          self._ssh_run(f"rm -rf {remote_dir_q}", timeout_sec=15)
  
          return SandboxResult(
-@@ -278,9 +286,12 @@ class SshRemoteSandbox:
+@@ -278,36 +297,43 @@ class SshRemoteSandbox:
          arg_text = " ".join(shlex.quote(arg) for arg in (args or []))
          arg_suffix = f" {arg_text}" if arg_text else ""
          _SAFE_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1327,14 +1547,18 @@ index 768ad22..0218363 100644
 +        if env_overrides:
 +            merged_env.update(env_overrides)
          env_parts = [
-             f"{name}={shlex.quote(value)}"
+-            f"{name}={shlex.quote(value)}"
 -            for name, value in sorted((env_overrides or {}).items())
+-            if value and _SAFE_ENV_NAME.match(name)
++            f"{name}={shlex.quote(str(value))}"
 +            for name, value in sorted(merged_env.items())
-             if value and _SAFE_ENV_NAME.match(name)
++            if value is not None and _SAFE_ENV_NAME.match(name)
          ]
          env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
-@@ -289,25 +300,29 @@ class SshRemoteSandbox:
-         if cfg.gpu_ids:
+ 
+         gpu_env = ""
+-        if cfg.gpu_ids:
++        if cfg.gpu_ids and "CUDA_VISIBLE_DEVICES" not in merged_env:
              gpu_env = f"CUDA_VISIBLE_DEVICES={','.join(str(g) for g in cfg.gpu_ids)} "
  
 -        # Security layers:
@@ -1378,8 +1602,17 @@ index 768ad22..0218363 100644
          )
  
      def _build_docker_exec_cmd(
+@@ -352,7 +378,7 @@ class SshRemoteSandbox:
+         _SAFE_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+         if env_overrides:
+             for name, value in sorted(env_overrides.items()):
+-                if not value or not _SAFE_ENV.match(name):
++                if value is None or not _SAFE_ENV.match(name):
+                     continue
+                 parts.extend(["-e", shlex.quote(f"{name}={value}")])
+ 
 diff --git a/researchclaw/llm/acp_client.py b/researchclaw/llm/acp_client.py
-index 20f0336..cd5e300 100644
+index 20f0336..0f6c0cc 100644
 --- a/researchclaw/llm/acp_client.py
 +++ b/researchclaw/llm/acp_client.py
 @@ -10,16 +10,22 @@ Key advantage: a single persistent session maintains context across all
@@ -1392,7 +1625,7 @@ index 20f0336..cd5e300 100644
  import os
 +import queue
  import re
-+import select
++import selectors
  import shutil
  import subprocess
  import sys
@@ -1448,7 +1681,7 @@ index 20f0336..cd5e300 100644
  
  
  def _find_acpx() -> str | None:
-@@ -75,6 +110,14 @@ class ACPClient:
+@@ -75,6 +110,16 @@ class ACPClient:
          self.config = acp_config
          self._acpx: str | None = acp_config.acpx_command or None
          self._session_ready = False
@@ -1458,12 +1691,14 @@ index 20f0336..cd5e300 100644
 +        self._stdio_session_id: str | None = None
 +        self._stdio_active_model: str = ""
 +        self._stdio_gemini_dir: str | None = None
++        self._stdio_agy_home: str | None = None
++        self._stdio_agy_cwd: str | None = None
 +        self._rpc_id: int = 0
 +        self._last_usage: dict[str, int] = {}
          # Prune dead weakrefs, then track this instance
          ACPClient._live_instances = [r for r in ACPClient._live_instances if r() is not None]
          ACPClient._live_instances.append(weakref.ref(self))
-@@ -86,13 +129,34 @@ class ACPClient:
+@@ -86,13 +131,34 @@ class ACPClient:
      def from_rc_config(cls, rc_config: Any) -> ACPClient:
          """Build from a ResearchClaw ``RCConfig``."""
          acp = rc_config.llm.acp
@@ -1502,7 +1737,7 @@ index 20f0336..cd5e300 100644
          ))
  
      # ------------------------------------------------------------------
-@@ -124,28 +188,64 @@ class ACPClient:
+@@ -124,28 +190,91 @@ class ACPClient:
          when the reasoning trace itself is what you want.
          """
          prompt_text = self._messages_to_prompt(messages, system=system)
@@ -1540,13 +1775,35 @@ index 20f0336..cd5e300 100644
              finish_reason="stop",
          )
  
++    def _is_agy_agent(self) -> bool:
++        agent = self.config.agent
++        if os.path.basename(agent) == "agy":
++            return True
++        resolved = shutil.which(agent) if not os.path.isabs(agent) else agent
++        return bool(resolved and os.path.basename(resolved) == "agy")
++
++    @staticmethod
++    def _scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
++        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_ENV_KEYS}
++        if extra:
++            env.update(extra)
++        return env
++
 +    def _is_stdio_mode(self) -> bool:
 +        mode = (self.config.transport or "auto").strip().lower()
 +        if mode == "stdio":
 +            return True
 +        if mode == "acpx":
 +            return False
-+        return os.path.basename(self.config.agent) == "agy"
++        return self._is_agy_agent()
++
++    def _guard_acpx_for_agy(self) -> None:
++        if self._is_agy_agent():
++            raise RuntimeError(
++                "ACP agent 'agy' cannot use transport='acpx' because acpx passes "
++                "--approve-all without --sandbox, --include-default-customizations=false, "
++                "or --gemini-dir isolation. Use transport='stdio' (or 'auto')."
++            )
 +
      def preflight(self) -> tuple[bool, str]:
 -        """Check that acpx and the agent are available."""
@@ -1561,6 +1818,11 @@ index 20f0336..cd5e300 100644
 +                return True, f"OK - Native stdio ACP session ready ({agent}, model={self._stdio_active_model or 'default'})"
 +            except Exception as exc:  # noqa: BLE001
 +                return False, f"Native stdio ACP session init failed: {exc}"
++        if self._is_agy_agent():
++            return (
++                False,
++                "ACP agent 'agy' cannot use transport='acpx' (unsafe --approve-all without isolation); use transport='stdio'.",
++            )
          acpx = self._resolve_acpx()
          if not acpx:
              return False, (
@@ -1574,27 +1836,25 @@ index 20f0336..cd5e300 100644
          # Create the session
          try:
              self._ensure_session()
-@@ -153,8 +253,148 @@ class ACPClient:
+@@ -153,8 +282,202 @@ class ACPClient:
          except Exception as exc:  # noqa: BLE001
              return False, f"ACP session init failed: {exc}"
  
 +    def _cleanup_stdio_gemini_dir(self) -> None:
 +        iso_dir = self._stdio_gemini_dir
++        iso_home = self._stdio_agy_home
++        iso_cwd = self._stdio_agy_cwd
 +        self._stdio_gemini_dir = None
-+        if iso_dir:
-+            shutil.rmtree(iso_dir, ignore_errors=True)
++        self._stdio_agy_home = None
++        self._stdio_agy_cwd = None
++        for d in (iso_dir, iso_home, iso_cwd):
++            if d:
++                shutil.rmtree(d, ignore_errors=True)
 +
 +    @staticmethod
-+    def _create_isolated_agy_gemini_dir() -> str:
-+        """Create a private temporary `--gemini-dir` outside `cwd` for `agy acp`.
-+
-+        Symlinks only existing OAuth/identity files from `~/.gemini` and
-+        `~/.gemini/antigravity-cli`, intentionally omitting the user's global
-+        `settings.json`, `GEMINI.md`, hooks, and allowlists so globally
-+        allowlisted commands and `allowNonWorkspaceAccess: true` can never
-+        bypass ACP `session/request_permission` enforcement.
-+        """
-+        iso_root = Path(tempfile.mkdtemp(prefix="rc_acp_gemini_"))
++    def _populate_isolated_agy_gemini_dir(iso_root: Path) -> None:
++        """Populate *iso_root* with OAuth symlinks and strict deny-all config/settings."""
++        iso_root.mkdir(mode=0o700, parents=True, exist_ok=True)
 +        try:
 +            os.chmod(iso_root, 0o700)
 +        except OSError:
@@ -1638,7 +1898,63 @@ index 20f0336..cd5e300 100644
 +        (iso_app / "settings.json").write_text(
 +            json.dumps(strict_settings), encoding="utf-8"
 +        )
++
++    @classmethod
++    def _create_isolated_agy_gemini_dir(cls) -> str:
++        """Create a private temporary `--gemini-dir` outside `cwd` for `agy acp`."""
++        iso_root = Path(tempfile.mkdtemp(prefix="rc_acp_gemini_"))
++        cls._populate_isolated_agy_gemini_dir(iso_root)
 +        return str(iso_root)
++
++    @classmethod
++    def _create_isolated_agy_home(cls) -> tuple[str, str]:
++        """Create an isolated temp `HOME` containing strict `.gemini` so host hooks/plugins cannot load."""
++        iso_home = Path(tempfile.mkdtemp(prefix="rc_acp_home_"))
++        try:
++            os.chmod(iso_home, 0o700)
++        except OSError:
++            pass
++        iso_gemini = iso_home / ".gemini"
++        cls._populate_isolated_agy_gemini_dir(iso_gemini)
++        return str(iso_home), str(iso_gemini)
++
++    @staticmethod
++    def _enforce_agy_isolation_args(
++        raw_args: list[str], *, iso_gemini: str | None
++    ) -> tuple[str, ...]:
++        """Ensure `--sandbox`, `--include-default-customizations=false`, and `--gemini-dir` on `agy`."""
++        dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
++        flag_args = list(raw_args[:dash_idx])
++        tail_args = list(raw_args[dash_idx:])
++
++        cleaned: list[str] = []
++        skip_next = False
++        for idx, tok in enumerate(flag_args):
++            if skip_next:
++                skip_next = False
++                continue
++            low = tok.lower()
++            if low in ("--dangerously-skip-permissions", "--no-sandbox", "--sandbox=false", "--sandbox=0"):
++                continue
++            if low in ("--include-default-customizations", "-include-default-customizations"):
++                if idx + 1 < len(flag_args) and not flag_args[idx + 1].startswith("-"):
++                    skip_next = True
++                continue
++            if low.startswith(
++                ("--include-default-customizations=", "-include-default-customizations=")
++            ):
++                continue
++            cleaned.append(tok)
++
++        has_sandbox = any(
++            a.lower() in ("--sandbox", "--sandbox=true", "--sandbox=1") for a in cleaned
++        )
++        if not has_sandbox:
++            cleaned.append("--sandbox")
++        cleaned.append("--include-default-customizations=false")
++        if iso_gemini is not None:
++            cleaned.extend(["--gemini-dir", iso_gemini])
++        return tuple(cleaned + tail_args)
 +
      def close(self) -> None:
 -        """Close the acpx session."""
@@ -1724,7 +2040,15 @@ index 20f0336..cd5e300 100644
          if not self._session_ready:
              return
          acpx = self._resolve_acpx()
-@@ -205,6 +445,406 @@ class ACPClient:
+@@ -165,6 +488,7 @@ class ACPClient:
+                 [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
+                  self.config.agent, "sessions", "close",
+                  self.config.session_name],
++                env=self._scrubbed_env(),
+                 capture_output=True, text=True, encoding="utf-8",
+                 errors="replace", timeout=15,
+             )
+@@ -205,6 +529,430 @@ class ACPClient:
      def _abs_cwd(self) -> str:
          return os.path.abspath(self.config.cwd)
  
@@ -1758,17 +2082,19 @@ index 20f0336..cd5e300 100644
 +        offset = 0
 +        os.set_blocking(fd, False)
 +        try:
-+            while offset < len(raw_bytes):
-+                rem = deadline - time.monotonic()
-+                if rem <= 0:
-+                    raise TimeoutError("stdin write timed out")
-+                try:
-+                    written = os.write(fd, view[offset:])
-+                    offset += written
-+                except BlockingIOError:
-+                    if proc.poll() is not None:
-+                        raise BrokenPipeError("stdio process exited during write") from None
-+                    select.select([], [fd], [], min(rem, 0.25))
++            with selectors.DefaultSelector() as selector:
++                selector.register(fd, selectors.EVENT_WRITE)
++                while offset < len(raw_bytes):
++                    rem = deadline - time.monotonic()
++                    if rem <= 0:
++                        raise TimeoutError("stdin write timed out")
++                    try:
++                        written = os.write(fd, view[offset:])
++                        offset += written
++                    except BlockingIOError:
++                        if proc.poll() is not None:
++                            raise BrokenPipeError("stdio process exited during write") from None
++                        selector.select(min(rem, 0.25))
 +        finally:
 +            try:
 +                os.set_blocking(fd, True)
@@ -1901,8 +2227,14 @@ index 20f0336..cd5e300 100644
 +                        json.dumps(reply_obj) + "\n",
 +                        min(deadline, time.monotonic() + 1.0),
 +                    )
-+                except (OSError, TimeoutError):
-+                    pass
++                except (OSError, TimeoutError) as exc:
++                    pre_close_tail = self._format_stderr_tail()
++                    self.close()
++                    err_tail = pre_close_tail or self._format_stderr_tail()
++                    raise RuntimeError(
++                        f"agent needs reconnect: permission/server RPC reply write failed "
++                        f"for {srv_method!r} ({exc}){err_tail}"
++                    ) from exc
 +                continue
 +            if msg.get("id") == req_id:
 +                if "error" in msg:
@@ -1922,40 +2254,52 @@ index 20f0336..cd5e300 100644
 +            raise RuntimeError(f"ACP agent binary not found: {agent!r}")
 +
 +        is_agy = os.path.basename(agent_bin) == "agy"
-+        if is_agy and not self.config.args:
-+            iso_gemini = self._create_isolated_agy_gemini_dir()
-+            self._stdio_gemini_dir = iso_gemini
-+            default_args: tuple[str, ...] = (
-+                "acp",
-+                "--stdio",
-+                "--sandbox",
-+                "--include-default-customizations=false",
-+                "--gemini-dir",
-+                iso_gemini,
-+            )
-+        elif is_agy:
-+            raw_args = list(self.config.args)
-+            dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
-+            flag_args = raw_args[:dash_idx]
-+            has_gemini_dir = any(
-+                a in ("--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir")
-+                or a.startswith(
-+                    ("--gemini-dir=", "--gemini_dir=", "-gemini-dir=", "-gemini_dir=")
-+                )
-+                for a in flag_args
-+            )
-+            if has_gemini_dir:
-+                default_args = tuple(self.config.args)
-+            else:
-+                iso_gemini = self._create_isolated_agy_gemini_dir()
++        extra_env: dict[str, str] = {}
++        if is_agy:
++            iso_home, iso_gemini = self._create_isolated_agy_home()
++            self._stdio_agy_home = iso_home
++            iso_cwd = tempfile.mkdtemp(prefix="rc_acp_cwd_")
++            try:
++                os.chmod(iso_cwd, 0o700)
++            except OSError:
++                pass
++            self._stdio_agy_cwd = iso_cwd
++            extra_env["HOME"] = iso_home
++            if not self.config.args:
 +                self._stdio_gemini_dir = iso_gemini
-+                raw_args[dash_idx:dash_idx] = ["--gemini-dir", iso_gemini]
-+                default_args = tuple(raw_args)
++                default_args: tuple[str, ...] = (
++                    "acp",
++                    "--stdio",
++                    "--sandbox",
++                    "--include-default-customizations=false",
++                    "--gemini-dir",
++                    iso_gemini,
++                )
++            else:
++                raw_args = list(self.config.args)
++                dash_idx = raw_args.index("--") if "--" in raw_args else len(raw_args)
++                flag_args = raw_args[:dash_idx]
++                has_gemini_dir = any(
++                    a in ("--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir")
++                    or a.startswith(
++                        ("--gemini-dir=", "--gemini_dir=", "-gemini-dir=", "-gemini_dir=")
++                    )
++                    for a in flag_args
++                )
++                if has_gemini_dir:
++                    default_args = self._enforce_agy_isolation_args(
++                        raw_args, iso_gemini=None
++                    )
++                else:
++                    self._stdio_gemini_dir = iso_gemini
++                    default_args = self._enforce_agy_isolation_args(
++                        raw_args, iso_gemini=iso_gemini
++                    )
 +        else:
 +            default_args = self.config.args or ("acp", "--stdio")
 +        cmd = [agent_bin, *default_args]
-+        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_ENV_KEYS}
-+        cwd = self._abs_cwd()
++        env = self._scrubbed_env(extra_env or None)
++        cwd = self._stdio_agy_cwd if (is_agy and self._stdio_agy_cwd) else self._abs_cwd()
 +        os.makedirs(cwd, exist_ok=True)
 +
 +        try:
@@ -2019,7 +2363,7 @@ index 20f0336..cd5e300 100644
 +
 +    def _open_stdio_session(self, *, model: str = "") -> str:
 +        self._ensure_stdio_proc()
-+        cwd = self._abs_cwd()
++        cwd = self._stdio_agy_cwd or self._abs_cwd()
 +        sres, _ = self._stdio_rpc(
 +            "session/new",
 +            {"cwd": cwd, "mcpServers": []},
@@ -2031,11 +2375,15 @@ index 20f0336..cd5e300 100644
 +        cur_model = str((sres.get("models") or {}).get("currentModelId") or "")
 +        target_model = model or self.config.model
 +        if target_model and target_model != cur_model:
-+            self._stdio_rpc(
-+                "session/set_model",
-+                {"sessionId": sid, "modelId": target_model},
-+                timeout_sec=30,
-+            )
++            try:
++                self._stdio_rpc(
++                    "session/set_model",
++                    {"sessionId": sid, "modelId": target_model},
++                    timeout_sec=30,
++                )
++            except Exception:
++                self._close_stdio_session_id(sid)
++                raise
 +            cur_model = target_model
 +        self._stdio_active_model = cur_model
 +        return sid
@@ -2131,6 +2479,57 @@ index 20f0336..cd5e300 100644
      def _ensure_session(self) -> None:
          """Find or create the named acpx session.
  
+@@ -215,15 +963,18 @@ class ACPClient:
+         """
+         if self._session_ready:
+             return
++        self._guard_acpx_for_agy()
+         acpx = self._resolve_acpx()
+         if not acpx:
+             raise RuntimeError("acpx not found")
+ 
++        acpx_env = self._scrubbed_env()
+         # Use 'ensure' which finds existing or creates new
+         result = subprocess.run(
+             [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
+              self.config.agent, "sessions", "ensure",
+              "--name", self.config.session_name],
++            env=acpx_env,
+             capture_output=True, text=True, encoding="utf-8",
+             errors="replace", timeout=30,
+         )
+@@ -233,6 +984,7 @@ class ACPClient:
+                 [acpx, "--ttl", "0", "--cwd", self._abs_cwd(),
+                  self.config.agent, "sessions", "new",
+                  "--name", self.config.session_name],
++                env=acpx_env,
+                 capture_output=True, text=True, encoding="utf-8",
+                 errors="replace", timeout=30,
+             )
+@@ -257,6 +1009,7 @@ class ACPClient:
+                  "--ttl", "0", "--cwd", self._abs_cwd(),
+                  self.config.agent, "-s", self.config.session_name,
+                  _warmup],
++                env=acpx_env,
+                 capture_output=True, text=True, encoding="utf-8",
+                 errors="replace", timeout=60,
+             )
+@@ -317,6 +1070,7 @@ class ACPClient:
+         # or OpenAlex API responses — subprocess.run() rejects \x00 because
+         # the underlying C execve() treats it as a string terminator.
+         prompt = prompt.replace("\x00", "")
++        self._guard_acpx_for_agy()
+ 
+         acpx = self._resolve_acpx()
+         if not acpx:
+@@ -410,6 +1164,7 @@ class ACPClient:
+ 
+         proc = subprocess.Popen(
+             cmd,
++            env=self._scrubbed_env(),
+             stdin=subprocess.PIPE if input_data else None,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.PIPE,
 diff --git a/researchclaw/pipeline/runner.py b/researchclaw/pipeline/runner.py
 index 2e58835..6b05e2f 100644
 --- a/researchclaw/pipeline/runner.py

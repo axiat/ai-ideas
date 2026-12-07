@@ -27,6 +27,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -503,7 +504,6 @@ def _build_empirical_preferences_text(
                 FROM empirical_runs
                 WHERE domain = ?
                   AND UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
-                  AND (primary_metric_value IS NOT NULL OR proxy_score IS NOT NULL)
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
@@ -517,7 +517,6 @@ def _build_empirical_preferences_text(
                        stage15_decision, failure_diagnosis
                 FROM empirical_runs
                 WHERE UPPER(COALESCE(stage15_decision, '')) != 'ERROR'
-                  AND (primary_metric_value IS NOT NULL OR proxy_score IS NOT NULL)
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
@@ -724,6 +723,52 @@ def _cosci_db_for_config(cosci_cfg_path: pathlib.Path) -> pathlib.Path:
     return cosci_db_from_config(cosci_cfg_path)
 
 
+def _build_cosci_config_with_data_dir(
+    base_cfg_path: pathlib.Path, data_dir: pathlib.Path
+) -> pathlib.Path:
+    """Write a temporary Co-Scientist TOML config overriding `[storage].data_dir`."""
+    raw = base_cfg_path.read_text(encoding="utf-8") if base_cfg_path.is_file() else ""
+    encoded_dir = json.dumps(str(data_dir.expanduser().resolve()))
+    lines = raw.splitlines()
+    out_lines: list[str] = []
+    in_storage = False
+    found_storage = False
+    replaced_key = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_storage and not replaced_key:
+                out_lines.append(f"data_dir = {encoded_dir}")
+                replaced_key = True
+            in_storage = stripped == "[storage]"
+            if in_storage:
+                found_storage = True
+            out_lines.append(line)
+            continue
+        if in_storage and re.match(r"^\s*data_dir\s*=", line):
+            out_lines.append(f"data_dir = {encoded_dir}")
+            replaced_key = True
+            continue
+        out_lines.append(line)
+    if in_storage and not replaced_key:
+        out_lines.append(f"data_dir = {encoded_dir}")
+    elif not found_storage:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.extend(["[storage]", f"data_dir = {encoded_dir}"])
+    fd, tmp_name = tempfile.mkstemp(prefix="cosci-override-", suffix=".toml")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return pathlib.Path(tmp_name)
+
+
 def run_ideate(
     goal: str | None = None,
     *,
@@ -753,10 +798,23 @@ def run_ideate(
         if wall_clock_sec is not None
         else max(60, int(max_wall_min) * 60)
     )
+    tmp_cosci_cfg: pathlib.Path | None = None
+    eff_cosci_cfg = cosci_cfg
+    if cosci_db is not None:
+        cfg_default_db = (
+            cosci_db_from_config(cosci_cfg).resolve()
+            if cosci_cfg.is_file()
+            else None
+        )
+        if cfg_default_db != eff_cosci_db.expanduser().resolve():
+            tmp_cosci_cfg = _build_cosci_config_with_data_dir(
+                cosci_cfg, eff_cosci_db.expanduser().resolve().parent
+            )
+            eff_cosci_cfg = tmp_cosci_cfg
     cmd = [
         str(cosci_bin),
         "--config",
-        str(cosci_cfg),
+        str(eff_cosci_cfg),
         "run",
         eff_goal,
         "--n",
@@ -770,24 +828,31 @@ def run_ideate(
     env = os.environ.copy()
     env["COSCI_PRIOR_IDEAS_DB"] = str(compact_db)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
     try:
-        returncode = proc.wait(timeout=effective_wall_sec + 420)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_group(proc)
-        raise RuntimeError(
-            f"co-scientist run timed out after {effective_wall_sec + 420}s"
-        ) from exc
-    except BaseException:
-        if proc.poll() is None:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            returncode = proc.wait(timeout=effective_wall_sec + 420)
+        except subprocess.TimeoutExpired as exc:
             _terminate_process_group(proc)
-        raise
+            raise RuntimeError(
+                f"co-scientist run timed out after {effective_wall_sec + 420}s"
+            ) from exc
+        except BaseException:
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+            raise
+    finally:
+        if tmp_cosci_cfg is not None:
+            try:
+                tmp_cosci_cfg.unlink(missing_ok=True)
+            except OSError:
+                pass
     if returncode != 0:
         raise RuntimeError(f"co-scientist run exited with code {returncode}")
 
@@ -1229,7 +1294,9 @@ def evaluate_brief_with_autoresearchclaw(
         return fail_summary
 
     outcome = plugin.decide_outcome(best_metrics)
-    best_file = local_work / f"best_{plugin.editable_filename}"
+    ed_rel = pathlib.PurePosixPath(plugin.editable_filename.replace("\\", "/"))
+    best_file = local_work / ed_rel.parent / f"best_{ed_rel.name}"
+    best_file.parent.mkdir(parents=True, exist_ok=True)
     best_file.write_text(best_code, encoding="utf-8")
 
     if allow_synthetic_dataset:
@@ -1925,22 +1992,34 @@ def main(argv: list[str] | None = None) -> int:
         eff_cosci_db = resolve_cosci_db_for_harness(plugin)
         if args.brief_json is not None:
             loaded = json.loads(args.brief_json.read_text(encoding="utf-8"))
-            brief = loaded[0] if isinstance(loaded, list) else loaded
-        else:
-            cands: list[dict[str, Any]] = []
-            if args.source in ("auto", "coscientist"):
-                cands = export_from_coscientist(
-                    cosci_db=eff_cosci_db,
-                    limit=1,
-                    only_untested=True,
-                    harness=plugin,
-                    backend=args.backend,
+            if isinstance(loaded, list):
+                if not loaded:
+                    raise SystemExit(
+                        f"Brief JSON file contains an empty list: {args.brief_json}"
+                    )
+                brief = loaded[0]
+            else:
+                brief = loaded
+            if not isinstance(brief, dict):
+                raise SystemExit(
+                    f"Brief JSON must contain an object or non-empty list of objects: {args.brief_json}"
                 )
+        else:
             norm_query = (
                 args.query.strip()
                 if isinstance(args.query, str) and args.query.strip()
                 else None
             )
+            cands: list[dict[str, Any]] = []
+            if args.source in ("auto", "coscientist"):
+                cands = export_from_coscientist(
+                    cosci_db=eff_cosci_db,
+                    query=norm_query,
+                    limit=1,
+                    only_untested=True,
+                    harness=plugin,
+                    backend=args.backend,
+                )
             if not cands and args.source in ("auto", "awr"):
                 if norm_query is not None:
                     cands = export_from_compact_memory(

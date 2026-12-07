@@ -1,6 +1,6 @@
 # Co-Scientist preset for multi-round tournament ideation on local Mac `agy`
 # Runs 100% on local Mac subscription (`agy_cli`), keeping remote workers free of subscription auth.
-# Fast high-volume roles use `gemini-4-neon-*`; deep synthesis/verification uses `neon-xhigh` / `carbon-high`.
+# Fast high-volume roles use `gemini-4-neon-*`; deep synthesis/verification uses `gemini-4-neon-xhigh`.
 
 [run]
 concurrency = 3
@@ -26,7 +26,7 @@ top_k = 3
 parse_goal          = "gemini-4-neon-medium"
 generation          = "gemini-4-neon-high"
 reflection          = "gemini-4-neon-high"
-evolution           = "gemini-4-carbon-high"
+evolution           = "gemini-4-neon-xhigh"
 ranking_pairwise    = "gemini-4-neon-medium"
 ranking_debate      = "gemini-4-neon-high"
 ranking_priority    = "gemini-4-neon-medium"

@@ -96,14 +96,23 @@ def verify_seal(manifest_path: pathlib.Path = SEAL_FILE) -> tuple[bool, str]:
 
 
 def query_gpu_free_mb() -> tuple[int, int, str]:
-    """Return (free_mb, total_mb, gpu_name) or (0, 0, 'none')."""
+    """Return (free_mb, total_mb, gpu_name) for the first CUDA-visible GPU, or (0, 0, 'none')."""
+    cvd_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cmd = ["nvidia-smi"]
+    if cvd_raw is not None:
+        cvd_tokens = [tok.strip() for tok in cvd_raw.split(",") if tok.strip()]
+        if not cvd_tokens or cvd_tokens[0] in ("-1", "NoDevFiles", "none", "NONE"):
+            return 0, 0, "none"
+        cmd.append(f"--id={cvd_tokens[0]}")
+    cmd.extend(
+        [
+            "--query-gpu=memory.free,memory.total,name",
+            "--format=csv,noheader,nounits",
+        ]
+    )
     try:
         cp = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=memory.free,memory.total,name",
-                "--format=csv,noheader,nounits",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=10,
@@ -328,50 +337,122 @@ def verify_candidate_invariants(
     demo_mask = torch.zeros(bsz, seq_len, dtype=torch.bool)
     demo_mask[:, :5] = True
 
-    with torch.no_grad():
-        out_single = net(vis[:, :1], states[:, :1], demo_mask[:, :1])
-        if tuple(out_single.shape) != (bsz, 1, 20, 8):
-            raise RuntimeError(
-                f"SHAPE_VIOLATION: T=1 output shape {tuple(out_single.shape)} != {(bsz, 1, 20, 8)}"
-            )
-        if not bool(torch.isfinite(out_single).all().item()):
-            raise RuntimeError("NON_FINITE_OUTPUT: CandidateMemoryPolicy emitted NaN/Inf on T=1")
-
-        out_full = net(vis, states, demo_mask)
-        if tuple(out_full.shape) != (bsz, seq_len, 20, 8):
-            raise RuntimeError(
-                f"SHAPE_VIOLATION: output shape {tuple(out_full.shape)} != {(bsz, seq_len, 20, 8)}"
-            )
-        if not bool(torch.isfinite(out_full).all().item()):
-            raise RuntimeError("NON_FINITE_OUTPUT: CandidateMemoryPolicy emitted NaN/Inf")
-
-        max_pert_diff = 0.0
-        max_trunc_diff = 0.0
+    def _check_causality(
+        model: Any,
+        *,
+        stage_label: str,
+        check_train_mode: bool = True,
+    ) -> tuple[float, float]:
+        max_p = 0.0
+        max_t = 0.0
+        pert_inputs: list[tuple[int, Any, Any, Any]] = []
         for t_cut in (1, 5, 11):
-            vis_pert = vis.clone()
-            states_pert = states.clone()
-            demo_pert = demo_mask.clone()
-            vis_pert[:, t_cut:] = torch.randn_like(vis_pert[:, t_cut:]) * 50.0 + 25.0
-            states_pert[:, t_cut:] = torch.randn_like(states_pert[:, t_cut:]) * 50.0 - 25.0
-            demo_pert[:, t_cut:] = ~demo_pert[:, t_cut:]
+            torch.manual_seed(100 + t_cut)
+            vis_p = vis.clone()
+            st_p = states.clone()
+            dm_p = demo_mask.clone()
+            vis_p[:, t_cut:] = torch.randn_like(vis_p[:, t_cut:]) * 50.0 + 25.0
+            st_p[:, t_cut:] = torch.randn_like(st_p[:, t_cut:]) * 50.0 - 25.0
+            dm_p[:, t_cut:] = ~dm_p[:, t_cut:]
+            pert_inputs.append((t_cut, vis_p, st_p, dm_p))
 
-            out_pert = net(vis_pert, states_pert, demo_pert)
-            pert_diff = float((out_full[:, :t_cut] - out_pert[:, :t_cut]).abs().max().item())
-            if not math.isfinite(pert_diff) or pert_diff > atol:
+        model.eval()
+        with torch.no_grad():
+            out_single = model(vis[:, :1], states[:, :1], demo_mask[:, :1])
+            if tuple(out_single.shape) != (bsz, 1, 20, 8):
                 raise RuntimeError(
-                    f"CAUSAL_LEAKAGE_DETECTED: step < {t_cut} output changed by "
-                    f"{pert_diff:.3e} (> {atol:.1e}) when future frames >= {t_cut} were modified"
+                    f"SHAPE_VIOLATION ({stage_label}): T=1 output shape {tuple(out_single.shape)} != {(bsz, 1, 20, 8)}"
                 )
-            max_pert_diff = max(max_pert_diff, pert_diff)
+            if not bool(torch.isfinite(out_single).all().item()):
+                raise RuntimeError(
+                    f"NON_FINITE_OUTPUT ({stage_label}): CandidateMemoryPolicy emitted NaN/Inf on T=1"
+                )
 
-            out_trunc = net(vis[:, :t_cut], states[:, :t_cut], demo_mask[:, :t_cut])
-            trunc_diff = float((out_full[:, :t_cut] - out_trunc).abs().max().item())
-            if not math.isfinite(trunc_diff) or trunc_diff > atol:
+            out_full = model(vis, states, demo_mask)
+            if tuple(out_full.shape) != (bsz, seq_len, 20, 8):
                 raise RuntimeError(
-                    f"STREAMING_PREFIX_MISMATCH: step < {t_cut} full-sequence output differs "
-                    f"from truncated prefix call by {trunc_diff:.3e} (> {atol:.1e})"
+                    f"SHAPE_VIOLATION ({stage_label}): output shape {tuple(out_full.shape)} != {(bsz, seq_len, 20, 8)}"
                 )
-            max_trunc_diff = max(max_trunc_diff, trunc_diff)
+            if not bool(torch.isfinite(out_full).all().item()):
+                raise RuntimeError(
+                    f"NON_FINITE_OUTPUT ({stage_label}): CandidateMemoryPolicy emitted NaN/Inf"
+                )
+
+            for t_cut, vis_p, st_p, dm_p in pert_inputs:
+                out_pert = model(vis_p, st_p, dm_p)
+                pert_diff = float((out_full[:, :t_cut] - out_pert[:, :t_cut]).abs().max().item())
+                if not math.isfinite(pert_diff) or pert_diff > atol:
+                    raise RuntimeError(
+                        f"CAUSAL_LEAKAGE_DETECTED ({stage_label}, eval): step < {t_cut} output changed by "
+                        f"{pert_diff:.3e} (> {atol:.1e}) when future frames >= {t_cut} were modified"
+                    )
+                max_p = max(max_p, pert_diff)
+
+                out_trunc = model(vis[:, :t_cut], states[:, :t_cut], demo_mask[:, :t_cut])
+                trunc_diff = float((out_full[:, :t_cut] - out_trunc).abs().max().item())
+                if not math.isfinite(trunc_diff) or trunc_diff > atol:
+                    raise RuntimeError(
+                        f"STREAMING_PREFIX_MISMATCH ({stage_label}, eval): step < {t_cut} full-sequence output differs "
+                        f"from truncated prefix call by {trunc_diff:.3e} (> {atol:.1e})"
+                    )
+                max_t = max(max_t, trunc_diff)
+
+        if check_train_mode:
+            # Verify strict prefix causality in `.train()` mode with identical RNG seed and
+            # restored state_dict snapshot so Dropout masks align identically while BatchNorm1d /
+            # InstanceNorm1d / train-only future-peeking ops are caught immediately.
+            snap = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            model.train()
+            try:
+                with torch.no_grad():
+                    torch.manual_seed(12345)
+                    out_full_tr = model(vis, states, demo_mask)
+                    if not bool(torch.isfinite(out_full_tr).all().item()):
+                        raise RuntimeError(
+                            f"NON_FINITE_OUTPUT ({stage_label}, train): CandidateMemoryPolicy emitted NaN/Inf"
+                        )
+                    for t_cut, vis_p, st_p, dm_p in pert_inputs:
+                        model.load_state_dict(snap)
+                        model.train()
+                        torch.manual_seed(12345)
+                        out_pert_tr = model(vis_p, st_p, dm_p)
+                        pert_tr_diff = float(
+                            (out_full_tr[:, :t_cut] - out_pert_tr[:, :t_cut]).abs().max().item()
+                        )
+                        if not math.isfinite(pert_tr_diff) or pert_tr_diff > atol:
+                            raise RuntimeError(
+                                f"CAUSAL_LEAKAGE_DETECTED ({stage_label}, train): step < {t_cut} output changed by "
+                                f"{pert_tr_diff:.3e} (> {atol:.1e}) when future frames >= {t_cut} were modified"
+                            )
+                        max_p = max(max_p, pert_tr_diff)
+            finally:
+                model.load_state_dict(snap)
+                model.eval()
+        return max_p, max_t
+
+    max_pert_diff, max_trunc_diff = _check_causality(net, stage_label="init")
+
+    # Post-step + non-zero parameter perturbation causality check: catches zero-initialized
+    # non-causal gates/projections (`ZeroInitLeaky`) and BatchNorm/train-mode leakage after
+    # parameter updates without causing false positives on legitimately causal modules.
+    torch.manual_seed(7)
+    net_probe = cls_fn()
+    with torch.no_grad():
+        for param in net_probe.parameters():
+            if param.is_floating_point():
+                param.add_(torch.randn_like(param) * 0.02)
+    net_probe.train()
+    probe_opt = torch.optim.AdamW(net_probe.parameters(), lr=1e-2)
+    probe_target = torch.randn(bsz, seq_len, 20, 8, dtype=torch.float32)
+    for _step in range(2):
+        probe_opt.zero_grad(set_to_none=True)
+        probe_out = net_probe(vis, states, demo_mask)
+        probe_loss = torch.nn.functional.mse_loss(probe_out, probe_target)
+        probe_loss.backward()
+        probe_opt.step()
+    post_p, post_t = _check_causality(net_probe, stage_label="post_step")
+    max_pert_diff = max(max_pert_diff, post_p)
+    max_trunc_diff = max(max_trunc_diff, post_t)
 
     # Throughput guard: reject pure-Python per-timestep RNN loops before multi-epoch training
     vis_bench = torch.randn(1, 256, 2048, dtype=torch.float32)
@@ -736,8 +817,13 @@ for task in tasks:
     task_outcomes = []
     for ep in range(min(eps, runner.num_episodes)):
         resp = client.reset()
-        while isinstance(resp, dict) and not resp.get("reset_finished", True):
-            time.sleep(0.05)
+        for _rst_try in range(20):
+            if not (isinstance(resp, dict) and not resp.get("reset_finished", True)):
+                break
+            time.sleep(0.25)
+            resp = client.reset()
+        else:
+            raise RuntimeError(f"websocket reset did not finish: {{resp!r}}")
         runner.make_env(ep)
         pre = runner.get_init_obs()
         state = EpisodeState()
@@ -751,8 +837,8 @@ for task in tasks:
             if not state.action_plan:
                 t0 = time.perf_counter()
                 bresp = client.add_buffer(pack_buffer(state.image_buffer, state.state_buffer, state.exec_start_idx))
-                while isinstance(bresp, dict) and not bresp.get("add_buffer_finished", True):
-                    time.sleep(0.05)
+                if isinstance(bresp, dict) and not bresp.get("add_buffer_finished", True):
+                    raise RuntimeError(f"websocket add_buffer did not finish: {{bresp!r}}")
                 chunk = client.infer({{
                     "observation/image": img,
                     "observation/wrist_image": wrist,
@@ -795,6 +881,8 @@ print(json.dumps({{"proxy_sr": sr, "infer_ms": ims, "episodes": len(outcomes), "
         print(f"proxy_score: {sim_res['proxy_sr']:.6f}")
         print(f"infer_ms: {sim_res['infer_ms']:.4f}")
         (output_dir / "eval_summary.json").write_text(json.dumps(sim_res, indent=2) + "\n", encoding="utf-8")
+        ckpt_name = checkpoint_dir.name or "checkpoint"
+        ckpt_label = f"ckpt{ckpt_name}" if ckpt_name.isdigit() else ckpt_name
         results_tsv = output_dir.parent / "results.tsv"
         write_header = not results_tsv.exists()
         with results_tsv.open("a", encoding="utf-8") as fh:
@@ -804,20 +892,30 @@ print(json.dumps({{"proxy_sr": sr, "infer_ms": ims, "episodes": len(outcomes), "
                     "memory_gain_pct\tinfer_ms\tpeak_vram_mb\n"
                 )
             fh.write(
-                f"{sim_res['timestamp']}\tsim-proxy\tckpt79999\t"
+                f"{sim_res['timestamp']}\tsim-proxy\t{ckpt_label}\t"
                 f"{sim_res['proxy_sr']:.6f}\t0.000000\t0.0000\t"
                 f"{sim_res['infer_ms']:.4f}\t0.00\n"
             )
         return sim_res
     finally:
         srv_log.close()
+        import signal
         try:
-            import signal
             os.killpg(server_proc.pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
             server_proc.wait(timeout=10)
         except Exception:
             try:
-                server_proc.kill()
+                os.killpg(server_proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    server_proc.kill()
+                except Exception:
+                    pass
+            try:
+                server_proc.wait(timeout=5)
             except Exception:
                 pass
 
