@@ -7107,3 +7107,95 @@ def test_r6_p1_colab_unassign_404_proxy_url_and_quoted_scoped_secret_redaction()
         "refresh_token": "[REDACTED]",
         "client_secret": "[REDACTED]",
     }
+
+    # Additional adversarial regressions for R6-P1-9, R6-P1-10, and R6-P1-11:
+    # (a) Non-requests proxy/transport errors and 5xx responses with 404 tokens MUST return False
+    for adv_not_gone in (
+        "Proxy tunnel failed: 404 Not Found for url: /tun/m/unassign/m-owned",
+        "ConnectError: failed to connect to proxy (404 Not Found) for url: /tun/m/unassign/m-owned",
+        "SSLError: [SSL: CERTIFICATE_VERIFY_FAILED] error 404 for url: /tun/m/unassign/m-owned",
+        "404 requests failed: 503 Service Unavailable for url: /tun/m/unassign/m-owned",
+        "500 Internal Server Error for url: https://colab.research.google.com/tun/m/unassign/m-owned (backend error: 404 retries)",
+        "502 Bad Gateway for url: https://colab.research.google.com/tun/m/unassign/m-owned: Not Found",
+    ):
+        assert _is_session_already_gone("m-owned", adv_not_gone.lower()) is False, adv_not_gone
+    for adv_gone in (
+        "HTTP status 404 for url: https://colab.research.google.com/tun/m/unassign/m-owned",
+        "status code 404 for url: https://colab.research.google.com/tun/m/unassign/m-owned",
+        "404: Not Found for url: https://colab.research.google.com/tun/m/unassign/m-owned",
+    ):
+        assert _is_session_already_gone("rc-1", adv_gone.lower()) is True, adv_gone
+
+    # (b) Unescaped `/`, `?`, `#` inside proxy passwords redact cleanly while keeping benign query emails intact
+    for raw_p, exp_p in (
+        ("http://analyst:p/a?s#s@proxy.example:3128", "http://[REDACTED]@proxy.example:3128"),
+        ("analyst:EX/AM?PLE#SECRET@proxy.example:3128", "[REDACTED]@proxy.example:3128"),
+        ("//analyst:sec/ret@proxy.example:3128/path", "//[REDACTED]@proxy.example:3128/path"),
+        ("user:p?secret@proxy.example:3128", "[REDACTED]@proxy.example:3128"),
+        (
+            "http://user:p/a@b@proxy.example:3128/path?email=alice@example.com",
+            "http://[REDACTED]@proxy.example:3128/path?email=alice@example.com",
+        ),
+        ("analyst:1234/5678@proxy.example:3128", "[REDACTED]@proxy.example:3128"),
+        (
+            "https://proxy.example:3128/path?email=alice@example.com",
+            "https://proxy.example:3128/path?email=alice@example.com",
+        ),
+        (
+            "http://proxy/path?email=alice@example.com",
+            "http://proxy/path?email=alice@example.com",
+        ),
+        (
+            "http://myproxy:3128/path?email=alice@example.com",
+            "http://myproxy:3128/path?email=alice@example.com",
+        ),
+    ):
+        red_p = _redact_proxy_url(raw_p)
+        assert red_p == exp_p, f"{raw_p!r} -> {red_p!r}"
+        assert _redact_proxy_url(red_p) == red_p
+
+    # (c) Double/triple-encoded runtimeProxyInfo with `}` or `'` inside values, truncated embedded JSON, and `\/` query tokens
+    dbl_brace = json.dumps(
+        '{"runtimeProxyInfo":{"url":"https://x.colab.dev","note":"has } brace","token":"EXAMPLE_RUNTIME"}}'
+    )
+    red_db = _redact_colab_secrets(dbl_brace)
+    assert json.loads(json.loads(red_db))["runtimeProxyInfo"]["token"] == "[REDACTED]"
+    assert _redact_colab_secrets(red_db) == red_db
+
+    dbl_apos = json.dumps(
+        '{"runtimeProxyInfo":{"url":"https://x.colab.dev","note":"it\'s ok","token":"EXAMPLE_RUNTIME"},"metrics":{"token":"ML_METRIC_KEEP"}}'
+    )
+    red_da = _redact_colab_secrets(dbl_apos)
+    parsed_da = json.loads(json.loads(red_da))
+    assert parsed_da["runtimeProxyInfo"]["token"] == "[REDACTED]"
+    assert parsed_da["metrics"]["token"] == "ML_METRIC_KEEP"
+
+    trunc_outer = json.dumps(
+        {"log": '{"runtimeProxyInfo":{"token":"TRUNC_SECRET', "metrics": {"token": "KEEP_ME"}}
+    )
+    red_to = _redact_colab_secrets(trunc_outer)
+    parsed_to = json.loads(red_to)
+    assert "TRUNC_SECRET" not in parsed_to["log"]
+    assert parsed_to["metrics"]["token"] == "KEEP_ME"
+
+    trp_brace = json.dumps(
+        json.dumps(
+            '{"runtimeProxyInfo":{"url":"https://x.colab.dev","note":"has } brace","token":"TRIPLE_RUNTIME"}}'
+        )
+    )
+    red_tb = _redact_colab_secrets(trp_brace)
+    assert json.loads(json.loads(json.loads(red_tb)))["runtimeProxyInfo"]["token"] == "[REDACTED]"
+
+    for q_raw, q_exp in (
+        (
+            r'{"url":"https://x.colab.dev/?token=1\/2\/SECRET_TAIL"}',
+            '{"url":"https://x.colab.dev/?token=[REDACTED]"}',
+        ),
+        (
+            json.dumps(r'{"url":"https://x.colab.dev/?token=1\/2\/SECRET_TAIL"}'),
+            json.dumps('{"url":"https://x.colab.dev/?token=[REDACTED]"}'),
+        ),
+    ):
+        red_q = _redact_colab_secrets(q_raw)
+        assert red_q == q_exp, f"{q_raw!r} -> {red_q!r}"
+        assert _redact_colab_secrets(red_q) == red_q
