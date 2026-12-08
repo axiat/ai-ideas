@@ -11129,3 +11129,400 @@ def test_r14_p1_colab_concurrent_session_metrics_relative_invalidurl_nested_ipv6
     sep_f = json.dumps({"a": "│ http://example.org │", "b": "│ http://user:PASS@proxy.org:8080 │\n│ next │"})
     red_sf = _redact_colab_secrets(sep_f)
     assert "PASS" not in red_sf and json.loads(red_sf)["a"] == "│ http://example.org │"
+
+
+def test_r15_p1_colab_generation_cas_recursion_perf_metrics_maxretry_table_port_cast_and_panel_nl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R15-P1-1..7,12,13: generation-CAS lifecycle, iterative proxy redaction, O(N) quote scan, decimal metrics, MaxRetryError, 2-col Rich Table, port cast 1x/2x JSON, and Rich Panel literal \\n."""
+    import io
+    import subprocess
+    import time
+    import urllib.parse
+    import urllib3
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.traceback import Traceback
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    fake_bin = tmp_path / "fake_colab_r15"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    proj = tmp_path / "proj_r15"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('accuracy: 0.95')\n", encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # R15-P1-1: `reuse_session=False` `finally:` must NOT stop replacement run's VM.
+    # ------------------------------------------------------------------
+    sb_reuse_f = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r15_p1",
+    )
+    stops_p1: list[str] = []
+    sb_reuse_f._stop_session_checked = lambda target, **_kw: (stops_p1.append(target), True)[1]  # type: ignore[method-assign]
+    sb_reuse_f._active_session = "endpoint-A"
+    sb_reuse_f._owns_session = True
+    sb_reuse_f._ensure_session = lambda: "endpoint-A"  # type: ignore[method-assign]
+    sb_reuse_f._upload_file = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", "")  # type: ignore[method-assign]
+
+    def _exec_replace_b(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "exec":
+            sb_reuse_f.close()  # stops endpoint-A
+            sb_reuse_f._active_session = "endpoint-B"
+            sb_reuse_f._owns_session = True
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                '__RC_COLAB_META__:{"returncode":0,"timed_out":false,"elapsed_sec":0.1}\n',
+                "",
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_reuse_f._run_colab = _exec_replace_b  # type: ignore[method-assign]
+    res_p1 = sb_reuse_f.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_p1.returncode == 0
+    assert stops_p1 == ["endpoint-A"], stops_p1
+    assert sb_reuse_f._active_session == "endpoint-B"
+    sb_reuse_f.close()
+    assert stops_p1 == ["endpoint-A", "endpoint-B"], stops_p1
+
+    # Unreplaced `reuse_session=False` run still cleans up its own VM even on bootstrap failure.
+    sb_boot_f = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+            packages=("nonexistent_pkg",),
+        ),
+        tmp_path / "w_r15_p1_boot",
+    )
+    stops_boot_f: list[str] = []
+    sb_boot_f._stop_session_checked = lambda target, **_kw: (stops_boot_f.append(target), True)[1]  # type: ignore[method-assign]
+
+    def _run_boot_fail(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "new":
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args and sub_args[0] == "exec":
+            return subprocess.CompletedProcess(sub_args, 1, "__RC_PKG_EXIT__:1\n", "pip failed")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_boot_f._run_colab = _run_boot_fail  # type: ignore[method-assign]
+    res_boot_f = sb_boot_f.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_boot_f.returncode == -1
+    assert len(stops_boot_f) == 1 and sb_boot_f._active_session is None
+
+    # ------------------------------------------------------------------
+    # R15-P1-2: ABA same-name `train` generation CAS across invalidation, timeout, and `_KERNEL_CRASH_TOKENS`.
+    # ------------------------------------------------------------------
+    sb_aba = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            session_name="train",
+            keep_alive=False,
+            reuse_session=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r15_p2",
+    )
+    stops_p2: list[str] = []
+    restarts_p2: list[str] = []
+    sb_aba._stop_session_checked = lambda target, **_kw: (stops_p2.append(target), True)[1]  # type: ignore[method-assign]
+    sb_aba._active_session = "train"
+    sb_aba._owns_session = True
+    gen_a = sb_aba._session_generation
+    sb_aba._ensure_session = lambda: "train"  # type: ignore[method-assign]
+    sb_aba._upload_file = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", "")  # type: ignore[method-assign]
+
+    def _exec_aba_crash(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "exec":
+            sb_aba.close()  # stops endpoint-A ('train')
+            sb_aba._active_session = "train"  # endpoint-B ALSO named 'train'
+            sb_aba._owns_session = True
+            assert sb_aba._session_generation > gen_a
+            return subprocess.CompletedProcess(sub_args, 1, "", "kernel died unexpectedly")
+        if sub_args and sub_args[0] == "restart-kernel":
+            restarts_p2.append(sub_args[-1])
+            return subprocess.CompletedProcess(sub_args, 1, "", "restart failed")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_aba._run_colab = _exec_aba_crash  # type: ignore[method-assign]
+    sb_aba.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert restarts_p2 == [], f"ABA restart-kernel hit endpoint-B: {restarts_p2}"
+    assert stops_p2 == ["train"], f"ABA stopped endpoint-B: {stops_p2}"
+    assert sb_aba._active_session == "train"
+
+    # Late invalidation & TimeoutExpired recovery with stale generation must also skip endpoint-B.
+    sb_aba._invalidate_dead_session(expected_session="train", expected_generation=gen_a)
+    assert stops_p2 == ["train"] and sb_aba._active_session == "train"
+    gen_b = sb_aba._session_generation
+
+    def _exec_aba_timeout(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "exec":
+            sb_aba.close()  # stops endpoint-B ('train')
+            sb_aba._active_session = "train"  # endpoint-C ALSO named 'train'
+            sb_aba._owns_session = True
+            assert sb_aba._session_generation > gen_b
+            raise subprocess.TimeoutExpired(sub_args, 10)
+        if sub_args and sub_args[0] == "restart-kernel":
+            restarts_p2.append(sub_args[-1])
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_aba._run_colab = _exec_aba_timeout  # type: ignore[method-assign]
+    res_to = sb_aba.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_to.timed_out is True
+    assert restarts_p2 == [] and stops_p2 == ["train", "train"]
+    assert sb_aba._active_session == "train"
+    sb_aba.close()
+
+    # ------------------------------------------------------------------
+    # R15-P1-3: >=520 flat URL lines + `@` must never raise RecursionError (raw & JSON).
+    # ------------------------------------------------------------------
+    urls_520 = (
+        "".join(f"https://datasets.example/shard-{n}.tar\n" for n in range(520))
+        + "contact=team@example.org\naccuracy: 0.93\n"
+    )
+    red_520_raw = _redact_colab_secrets(urls_520)
+    assert parse_metrics(red_520_raw) == {"accuracy": 0.93}
+    assert "contact=team@example.org" in red_520_raw
+    assert _redact_colab_secrets(red_520_raw) == red_520_raw
+    red_520_json = _redact_colab_secrets(json.dumps({"stdout": urls_520}))
+    assert parse_metrics(json.loads(red_520_json)["stdout"]) == {"accuracy": 0.93}
+    assert _redact_colab_secrets(red_520_json) == red_520_json
+
+    # ------------------------------------------------------------------
+    # R15-P1-12: 2,000-URL single-line JSON must stay linear (< 1.0s) in 1x & 2x JSON.
+    # ------------------------------------------------------------------
+    body_2000 = (
+        " ".join(f"https://example.org/item/{i:04d}/shard.tar?v=1" for i in range(2000))
+        + " https://runtime.test/a?token=TAIL_SEC_1234\n5678&k=1\naccuracy: 0.91\n"
+    )
+    for lvl_12, blob_12 in (
+        ("1x", json.dumps({"stdout": body_2000})),
+        ("2x", json.dumps(json.dumps({"stdout": body_2000}))),
+    ):
+        t_start = time.perf_counter()
+        red_12 = _redact_colab_secrets(blob_12)
+        elapsed_12 = time.perf_counter() - t_start
+        assert elapsed_12 < 1.0, (lvl_12, elapsed_12)
+        assert "TAIL_SEC_1234" not in red_12 and "5678" not in red_12
+        dec_12 = json.loads(red_12) if lvl_12 == "1x" else json.loads(json.loads(red_12))
+        assert parse_metrics(dec_12["stdout"]) == {"accuracy": 0.91}
+
+    # ------------------------------------------------------------------
+    # R15-P1-4: Decimal-digit-leading ML metric names accepted by `parse_metrics` stay intact.
+    # ------------------------------------------------------------------
+    for m_line, m_exp in (
+        ("2.5d_dice: 0.81", {"2.5d_dice": 0.81}),
+        ("0.5x_scale: 0.91", {"0.5x_scale": 0.91}),
+        ("3.14_pi: 0.5", {"3.14_pi": 0.5}),
+        ("1.5: 0.9", {"1.5": 0.9}),
+    ):
+        raw_m = f"/api/contents/checkpoints/model_epoch.pt?token=demo\n{m_line}\n"
+        red_m = _redact_colab_secrets(raw_m)
+        assert "demo" not in red_m
+        assert parse_metrics(red_m) == m_exp, (m_line, red_m)
+        assert _redact_colab_secrets(red_m) == red_m
+    # Pure integer wrapped token tail without `: <num>` is still redacted.
+    red_int_tail = _redact_colab_secrets(
+        "/api/contents/checkpoints/model_epoch.pt?token=abc\n123456\naccuracy: 0.88\n"
+    )
+    assert "abc" not in red_int_tail and "123456" not in red_int_tail
+    assert parse_metrics(red_int_tail) == {"accuracy": 0.88}
+
+    # ------------------------------------------------------------------
+    # R15-P1-5: Live `urllib3.MaxRetryError` + `rich.Traceback` (flush before `?`, >4 wraps, `=` in path).
+    # ------------------------------------------------------------------
+    def _render_maxretry(rel_url: str, width: int) -> str:
+        pool = urllib3.HTTPConnectionPool("example.org")
+        try:
+            raise urllib3.exceptions.MaxRetryError(pool, rel_url, reason=ValueError("boom"))
+        except Exception as exc:  # noqa: BLE001
+            tb = Traceback.from_exception(type(exc), exc, exc.__traceback__, width=width)
+            buf = io.StringIO()
+            Console(file=buf, width=width, force_terminal=False, color_system=None).print(tb)
+            return buf.getvalue()
+
+    for case_lbl, rel_url, widths in (
+        (
+            "eq-in-path",
+            "/api/v1/runs/exp=1/checkpoint_model.pt?authuser=0&colab-runtime-proxy-token=MR_EQ_SEC_AABBCC112233",
+            (40, 50, 60, 80),
+        ),
+        (
+            "five-plus-wraps",
+            "/" + ("a" * 220) + "?authuser=0&colab-runtime-proxy-token=MR_5W_SEC_AABBCC112233",
+            (40, 50),
+        ),
+        (
+            "flush-before-q",
+            "/" + ("x" * 26) + "/artifact.zip?authuser=0&colab-runtime-proxy-token=MR_FQ_SEC_AABBCC112233",
+            (40, 50, 60, 80),
+        ),
+    ):
+        for width in widths:
+            rendered = _render_maxretry(rel_url, width)
+            for ser_lbl, blob in (
+                ("raw", rendered),
+                ("1x", json.dumps({"stderr": rendered})),
+                ("2x", json.dumps(json.dumps({"stderr": rendered}))),
+            ):
+                red = _redact_colab_secrets(blob)
+                for lk in ("MR_EQ_", "MR_5W_", "MR_FQ_", "AABBCC", "112233"):
+                    assert lk not in red, (case_lbl, width, ser_lbl, lk, red)
+                assert _redact_colab_secrets(red) == red
+
+    # ------------------------------------------------------------------
+    # R15-P1-6: Live 2-col Rich `Table(overflow="fold")` with wrapped Col 1 + Col 2 credentials.
+    # ------------------------------------------------------------------
+    tbl2 = Table(show_header=True)
+    tbl2.add_column("Field", width=12, overflow="fold")
+    tbl2.add_column("Value", width=26, overflow="fold")
+    tbl2.add_row(
+        "long_field_name_wrapped_here",
+        "https://r.io/a?token=TBL2_Q_SECRET_9988776655&k=1",
+    )
+    tbl2.add_row(
+        "another_wrapped_col1_value",
+        "https://user:TBL2_P_SECRET_99887766@proxy.example:8080/x",
+    )
+    tbl2.add_row(
+        "long_rel_col1_wrapping_now",
+        "/api/v1/runs/exp=1/ckpt.pt?colab-runtime-proxy-token=TBL2_R_SECRET_77665544&k=1",
+    )
+    buf_tbl2 = io.StringIO()
+    Console(file=buf_tbl2, width=46, force_terminal=False, color_system=None).print(tbl2)
+    tbl2_txt = buf_tbl2.getvalue()
+    for ser_lbl, blob in (
+        ("raw", tbl2_txt),
+        ("1x", json.dumps({"stderr": tbl2_txt})),
+        ("2x", json.dumps(json.dumps({"stderr": tbl2_txt}))),
+    ):
+        red = _redact_colab_secrets(blob)
+        for lk in ("TBL2_Q_", "TBL2_P_", "TBL2_R_", "998877", "776655"):
+            assert lk not in red, (ser_lbl, lk, red)
+        for keep in (
+            "long_field_n",
+            "ame_wrapped_",
+            "another_wrap",
+            "ped_col1_val",
+            "long_rel_col",
+            "1_wrapping_n",
+            "&k=1",
+        ):
+            assert keep in red, (ser_lbl, keep, red)
+        assert _redact_colab_secrets(red) == red
+        if ser_lbl == "1x":
+            json.loads(red)
+        elif ser_lbl == "2x":
+            json.loads(json.loads(red))
+
+    # ------------------------------------------------------------------
+    # R15-P1-7: Live `Port could not be cast to integer value as '...'` + `rich.Traceback` in 1x & 2x JSON.
+    # ------------------------------------------------------------------
+    def _raise_port_cast() -> None:
+        _ = urllib.parse.urlsplit("http://proxy.example:MARKER_EXAMPLE").port
+
+    port_cast_excs: list[BaseException] = []
+    try:
+        _raise_port_cast()
+    except ValueError as exc:
+        port_cast_excs.append(exc)
+
+    # Also invoke real `websocket._url.get_proxy_info` when `google-colab-cli` venv is installed.
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        colab_probe = subprocess.run(
+            [
+                str(Path(real_colab).resolve().parent / "python"),
+                "-c",
+                "import os, io; from rich.console import Console; from rich.traceback import Traceback; "
+                "import websocket._url as u; os.environ['https_proxy']='http://proxy.example:MARKER_EXAMPLE'; "
+                "\ntry:\n u.get_proxy_info('colab.example', True)\nexcept Exception as e:\n"
+                " for w in (40, 60):\n"
+                "  b=io.StringIO(); Console(file=b, width=w, force_terminal=False, color_system=None).print("
+                "Traceback.from_exception(type(e), e, e.__traceback__, width=w)); print(f'===W{w}==='); print(b.getvalue())",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if colab_probe.returncode == 0 and "===W40===" in colab_probe.stdout:
+            for chunk_w in colab_probe.stdout.split("===W")[1:]:
+                ws_txt = chunk_w.split("===\n", 1)[1]
+                for ser_lbl, blob in (
+                    ("raw", ws_txt),
+                    ("1x", json.dumps({"stderr": ws_txt})),
+                    ("2x", json.dumps(json.dumps({"stderr": ws_txt}))),
+                ):
+                    red = _redact_colab_secrets(blob)
+                    assert "MARKER_EXAMPLE" not in red and "[REDACTED]" in red, (ser_lbl, red)
+                    assert _redact_colab_secrets(red) == red
+
+    assert port_cast_excs
+    for width in (40, 60):
+        exc_pc = port_cast_excs[0]
+        tb_pc = Traceback.from_exception(type(exc_pc), exc_pc, exc_pc.__traceback__, width=width)
+        buf_pc = io.StringIO()
+        Console(file=buf_pc, width=width, force_terminal=False, color_system=None).print(tb_pc)
+        pc_txt = buf_pc.getvalue()
+        for ser_lbl, blob in (
+            ("raw", pc_txt),
+            ("1x", json.dumps({"stderr": pc_txt})),
+            ("2x", json.dumps(json.dumps({"stderr": pc_txt}))),
+        ):
+            red = _redact_colab_secrets(blob)
+            assert "MARKER_EXAMPLE" not in red and "[REDACTED]" in red, (width, ser_lbl, red)
+            assert _redact_colab_secrets(red) == red
+            if ser_lbl == "1x":
+                json.loads(red)
+            elif ser_lbl == "2x":
+                json.loads(json.loads(red))
+
+    # ------------------------------------------------------------------
+    # R15-P1-13: Raw Rich/Typer `Panel` with literal `\n` before URL (w=55 & w=50, raw/1x/2x JSON).
+    # ------------------------------------------------------------------
+    for width, sec in (
+        (55, "TYPER_PNL_SECRET_112233445566778899"),
+        (50, "PANEL_NL_SECRET_112233445566778899AABBCC"),
+    ):
+        buf_pnl = io.StringIO()
+        Console(file=buf_pnl, width=width, force_terminal=False, color_system=None).print(
+            Panel(
+                f"foo\\nhttps://r.io/a?colab-runtime-proxy-token={sec}&k=1",
+                title="Error",
+                width=width,
+            )
+        )
+        pnl_txt = buf_pnl.getvalue()
+        for ser_lbl, blob in (
+            ("raw", pnl_txt),
+            ("1x", json.dumps({"stderr": pnl_txt})),
+            ("2x", json.dumps(json.dumps({"stderr": pnl_txt}))),
+        ):
+            red = _redact_colab_secrets(blob)
+            for lk in ("TYPER_PNL", "PANEL_NL", "112233", "445566", "778899", "AABBCC"):
+                assert lk not in red, (width, ser_lbl, lk, red)
+            assert "&k=1" in red and "foo" in red, (width, ser_lbl, red)
+            assert _redact_colab_secrets(red) == red
+            if ser_lbl == "1x":
+                json.loads(red)
+            elif ser_lbl == "2x":
+                json.loads(json.loads(red))

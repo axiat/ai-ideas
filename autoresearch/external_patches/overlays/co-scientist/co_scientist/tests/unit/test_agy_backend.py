@@ -4797,3 +4797,227 @@ def test_r14_p1_agy_retryable_http_prefix_list_json_cap_depth_and_array_debris(
             capture_dir=cap_txt,
         )
     assert not isinstance(exc_70.value, CliRetryableError), str(exc_70.value)
+
+
+def test_r15_p1_agy_error_arrays_plain_sanitization_non_error_logs_details_and_null_detail(
+    tmp_path: Path,
+) -> None:
+    """R15-P1-8,9,10,11,14: JSON error array parity, plain/array AGY_ERROR sanitization, non-error log exit-0 SUCCESS, gRPC details/embedded msg sanitization, and san=None drop."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+    cap_txt = tmp_path / "cap_r15_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text('{"mode":"text"}', encoding="utf-8")
+    cap_stream = tmp_path / "cap_r15_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        '{"mode":"text","stream_json":true}', encoding="utf-8"
+    )
+
+    # R15-P1-8: JSON-encoded error array string matches native list classification.
+    items_retry = ["HTTP 401 Unauthorized", {"code": 429, "retryable": True}]
+    for err_val in (items_retry, json.dumps(items_retry)):
+        with pytest.raises(CliRetryableError) as exc_8:
+            provider.parse_outcome(
+                stdout=json.dumps({"status": "ERROR", "error": err_val}),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert (
+            backoff_seconds(1, str(exc_8.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (err_val, str(exc_8.value))
+
+    for items_term in (
+        [{"code": 429, "retryable": True}, "HTTP 401 Unauthorized"],
+        [{"code": 429, "retryable": False}, "HTTP 503 Service Unavailable"],
+    ):
+        for err_val in (items_term, json.dumps(items_term)):
+            with pytest.raises(CliBackendError) as exc_8t:
+                provider.parse_outcome(
+                    stdout=json.dumps({"status": "ERROR", "error": err_val}),
+                    stderr="",
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_8t.value, CliRetryableError), (
+                err_val,
+                str(exc_8t.value),
+            )
+
+    with pytest.raises(CliRetryableError) as exc_8b:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"status": "ERROR", "error": "[worker-1] HTTP 429 Too Many Requests"}
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_8b.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_8b.value)
+
+    # R15-P1-9: Plain and array `AGY_ERROR:` lines normalize & sanitize like result `"error"`.
+    for raw_term in (
+        'AGY_ERROR: HTTP 429 Too Many Requests: {"retryable": false}',
+        'AGY_ERROR: HTTP 401 Unauthorized: {"message": "upstream returned HTTP 503 Service Unavailable"}',
+        'AGY_ERROR: {"reason": "print_timeout", "message": "truncated',
+    ):
+        for out_9t, err_9t, rc_9t in (
+            ("", raw_term, 1),
+            (raw_term, "", 1),
+            ('{"status": "SUCCESS", "response": "done"}', raw_term, 0),
+        ):
+            with pytest.raises(CliBackendError) as exc_9t:
+                provider.parse_outcome(
+                    stdout=out_9t, stderr=err_9t, returncode=rc_9t, capture_dir=cap_txt
+                )
+            assert not isinstance(exc_9t.value, CliRetryableError), (
+                raw_term,
+                rc_9t,
+                str(exc_9t.value),
+            )
+
+    for raw_retry in (
+        'AGY_ERROR: HTTP 429 Too Many Requests {"level": "debug", "message": "print_timeout"}',
+        'AGY_ERROR: [{"level": "debug", "message": "print_timeout"}, {"code": 429, "message": "rate limit"}]',
+    ):
+        for out_9r, err_9r, rc_9r in (
+            ("", raw_retry, 1),
+            (raw_retry, "", 1),
+            ('{"status": "SUCCESS", "response": "done"}', raw_retry, 0),
+        ):
+            with pytest.raises(CliRetryableError) as exc_9r:
+                provider.parse_outcome(
+                    stdout=out_9r, stderr=err_9r, returncode=rc_9r, capture_dir=cap_txt
+                )
+            assert "print_timeout" not in str(exc_9r.value).lower(), (
+                raw_retry,
+                str(exc_9r.value),
+            )
+            assert (
+                backoff_seconds(1, str(exc_9r.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            ), (raw_retry, str(exc_9r.value))
+
+    # R15-P1-10: Non-error log dicts and JSON warning arrays (wrapped or bare) in `AGY_ERROR:` preserve exit-0 SUCCESS.
+    ok_payload = '{"status": "SUCCESS", "response": "done"}'
+    for benign_agy_err in (
+        'AGY_ERROR: {"error": "[{\\"level\\": \\"warning\\", \\"message\\": \\"telemetry\\"}]"}',
+        'AGY_ERROR: {"level": "info", "message": "boot"}',
+        'AGY_ERROR: {"level": "debug", "message": "print_timeout"}',
+        'AGY_ERROR: [{"level": "warning", "message": "telemetry"}]',
+        'AGY_ERROR: [{"level": "debug", "message": "print_timeout"}]',
+    ):
+        for out_10, err_10 in (
+            (ok_payload, benign_agy_err),
+            (f"{benign_agy_err}\n{ok_payload}\n", ""),
+            (f"{ok_payload}\n{benign_agy_err}\n", ""),
+        ):
+            outcome_10 = provider.parse_outcome(
+                stdout=out_10, stderr=err_10, returncode=0, capture_dir=cap_txt
+            )
+            assert outcome_10.text == "done", (benign_agy_err, outcome_10)
+
+    # R15-P1-11: Plural gRPC `"details"` and embedded debug JSON in `"message"`/`"msg"` never poison 429 into print_timeout.
+    grpc_details_err = {
+        "code": 429,
+        "message": "Too many requests",
+        "details": [{"level": "debug", "message": "print_timeout"}],
+    }
+    msg_emb_err = {
+        "code": 429,
+        "message": 'Too many requests {"level": "debug", "message": "print_timeout"}',
+    }
+    short_msg_emb_err = {
+        "code": 429,
+        "msg": 'Too many requests {"level": "debug", "message": "print_timeout"}',
+    }
+    for out_11, err_11, cap_11 in (
+        (json.dumps({"status": "ERROR", "error": grpc_details_err}), "", cap_txt),
+        (
+            json.dumps({"status": "ERROR", "error": json.dumps(grpc_details_err)}),
+            "",
+            cap_txt,
+        ),
+        (
+            json.dumps({"status": "ERROR", **grpc_details_err}),
+            "",
+            cap_txt,
+        ),
+        ("", f"AGY_ERROR: {json.dumps(grpc_details_err)}", cap_txt),
+        (json.dumps({"event": "error", **grpc_details_err}) + "\n", "", cap_stream),
+        (
+            json.dumps({"status": "ERROR", "error": json.dumps(msg_emb_err)}),
+            "",
+            cap_txt,
+        ),
+        (
+            json.dumps({"status": "ERROR", "error": json.dumps(short_msg_emb_err)}),
+            "",
+            cap_txt,
+        ),
+        (
+            json.dumps({"status": "ERROR", **msg_emb_err}),
+            "",
+            cap_txt,
+        ),
+        ("", f"AGY_ERROR: {json.dumps(msg_emb_err)}", cap_txt),
+        ("", f"AGY_ERROR: {json.dumps(short_msg_emb_err)}", cap_txt),
+        (json.dumps({"event": "error", **msg_emb_err}) + "\n", "", cap_stream),
+        (json.dumps({"event": "error", **short_msg_emb_err}) + "\n", "", cap_stream),
+    ):
+        with pytest.raises(CliRetryableError) as exc_11:
+            provider.parse_outcome(
+                stdout=out_11, stderr=err_11, returncode=1, capture_dir=cap_11
+            )
+        assert "print_timeout" not in str(exc_11.value).lower(), (
+            out_11,
+            err_11,
+            str(exc_11.value),
+        )
+        assert (
+            backoff_seconds(1, str(exc_11.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (out_11, err_11, str(exc_11.value))
+
+    # R15-P1-14: `_sanitize_agy_error_raw` and `_sanitize_error_event_raw` return "" (never unsanitized raw) when san is None.
+    for out_14, err_14, cap_14 in (
+        (
+            "",
+            'AGY_ERROR: {"error": [{"level": "debug", "message": "print_timeout"}], "detail": [null]}\n'
+            'AGY_ERROR: {"code": 429, "message": "rate limit"}',
+            cap_txt,
+        ),
+        (
+            "",
+            'AGY_ERROR: {"error": [{"level": "debug", "message": "print_timeout"}], "detail": [{"detail": [null]}]}\n'
+            'AGY_ERROR: {"code": 429, "message": "rate limit"}',
+            cap_txt,
+        ),
+        (
+            '{"event": "error", "error": [{"level": "debug", "message": "print_timeout"}], "detail": [null]}\n'
+            '{"event": "error", "code": 429, "message": "rate limit"}\n',
+            "",
+            cap_stream,
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_14:
+            provider.parse_outcome(
+                stdout=out_14, stderr=err_14, returncode=1, capture_dir=cap_14
+            )
+        assert "print_timeout" not in str(exc_14.value).lower(), str(exc_14.value)
+        assert (
+            backoff_seconds(1, str(exc_14.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), str(exc_14.value)
