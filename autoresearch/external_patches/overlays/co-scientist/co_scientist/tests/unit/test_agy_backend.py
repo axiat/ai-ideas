@@ -5724,23 +5724,21 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
     ok_s = json.dumps({"status": "SUCCESS", "response": "done"})
     err_q = json.dumps({"status": "ERROR", "code": 429})
 
-    # R17-A1: boolean `error: True` is actionable; only `error: False` is non-error.
-    with pytest.raises(CliBackendError) as exc_a1:
-        provider.parse_outcome(
-            stdout=json.dumps({"response": "", "error": True}),
-            stderr="",
-            returncode=0,
-            capture_dir=cap_txt,
-        )
-    assert not isinstance(exc_a1.value, CliRetryableError)
-    with pytest.raises(CliBackendError) as exc_a1_s:
-        provider.parse_outcome(
-            stdout=json.dumps({"status": "SUCCESS", "response": "done", "error": True}),
-            stderr="",
-            returncode=0,
-            capture_dir=cap_txt,
-        )
-    assert not isinstance(exc_a1_s.value, CliRetryableError)
+    # R17-A1: boolean `error`/`detail`/`details: True` are actionable; only `False` is non-error.
+    for true_payload in (
+        {"response": "", "error": True},
+        {"status": "SUCCESS", "response": "done", "error": True},
+        {"response": "", "detail": True},
+        {"response": "", "details": True},
+    ):
+        with pytest.raises(CliBackendError) as exc_a1:
+            provider.parse_outcome(
+                stdout=json.dumps(true_payload),
+                stderr="",
+                returncode=0,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_a1.value, CliRetryableError), true_payload
     assert (
         provider.parse_outcome(
             stdout=json.dumps({"response": "", "error": False}),
@@ -5783,6 +5781,7 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
         'AGY_ERROR: {"level":"info","details":[],"msg":"print_timeout disabled',
         'AGY_ERROR: {"level":"info","details":{},"msg":"print_timeout disabled',
         'AGY_ERROR: {"level":"info","details":[{"level":"debug","msg":"print_timeout"}],"msg":"print_timeout',
+        'AGY_ERROR: {"level":"info","details":{"response":"print_timeout"},"msg":"ok',
     ):
         assert (
             provider.parse_outcome(
@@ -5790,32 +5789,47 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
             ).text
             == "done"
         ), benign_a4
-    assert not agy_mod._is_truncated_non_error_json_log(
-        '{"level":"info","details":[{"code":401}],"details":[],"msg":"boot'
-    )
+    for sticky_a4 in (
+        'AGY_ERROR: {"level":"info","error":"HTTP 401","error":null,"msg":"ok',
+        'AGY_ERROR: {"level":"info","details":[{"code":401}],"details":[],"msg":"boot',
+    ):
+        with pytest.raises(CliBackendError) as exc_a4_s:
+            provider.parse_outcome(
+                stdout=ok_s, stderr=sticky_a4, returncode=0, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_a4_s.value, CliRetryableError), sticky_a4
     assert not agy_mod._is_truncated_non_error_json_log(
         '{"level":"info","details":' + ("[" * 2000) + ("]" * 2000) + ',"msg":"print_timeout'
     )
 
     # R17-A5: glued & spaced `AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}`
-    #         raises CliRetryableError without leaking response prose.
-    for out_a5, err_a5 in (
+    #         raises CliRetryableError without leaking response prose (on both rc=1 and rc=0 before SUCCESS).
+    for out_a5, err_a5, rc_a5 in (
         (
             'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}',
             "",
+            1,
         ),
         (
             "",
             'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}',
+            1,
         ),
         (
             "",
             'AGY_ERROR: {"level":"info"} {"status":"ERROR","code":429,"response":"print_timeout example"}',
+            1,
+        ),
+        (
+            'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}\n'
+            + ok_s,
+            "",
+            0,
         ),
     ):
         with pytest.raises(CliRetryableError) as exc_a5:
             provider.parse_outcome(
-                stdout=out_a5, stderr=err_a5, returncode=1, capture_dir=cap_txt
+                stdout=out_a5, stderr=err_a5, returncode=rc_a5, capture_dir=cap_txt
             )
         assert "print_timeout example" not in str(exc_a5.value)
 
@@ -5831,14 +5845,22 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
                 stdout=err_q, stderr=err_a6, returncode=1, capture_dir=cap_txt
             )
 
-    # R17-A7: JSON array `[...]` skipped in `_scan_agy_tokens` (nested error object inside request body ignored).
-    with pytest.raises(CliRetryableError):
-        provider.parse_outcome(
-            stdout=err_q,
-            stderr='Request body: [\n  {"event":"error","code":429,"retryable":false}\n]',
-            returncode=1,
-            capture_dir=cap_txt,
-        )
+    # R17-A7: JSON array `[...]` skipped in `_scan_agy_tokens` & `_filter_active_agy_errors`
+    #         even after 70+ `[2026-01-01]` date bracket tags.
+    date_tag_prefix = "\n".join(f"[2026-01-01] info step {i}" for i in range(70)) + "\n"
+    for err_a7 in (
+        'Request body: [\n  {"event":"error","code":429,"retryable":false}\n]',
+        date_tag_prefix
+        + 'Request body: [\n  {"event":"error","code":429,"retryable":false}\n]',
+        'Request body: [\n  {"event":"error","code":401,"retryable":false}\n]',
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=err_q,
+                stderr=err_a7,
+                returncode=1,
+                capture_dir=cap_txt,
+            )
 
     # R17-A8: JSON-encoded `response`-only `details` on empty response returns OK ("").
     assert (
@@ -5853,16 +5875,28 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
         == ""
     )
 
-    # R17-A10: `_is_truncated_response_json` rejects fragments with root `error`/`detail`/`details`.
+    # R17-A10: `_is_truncated_response_json` rejects fragments with root `error`/`detail`/`details`
+    #          on BOTH stdout and stderr without leaking partial `response` prose.
     for err_a10 in (
-        '{"error":"HTTP 429 Too Many Requests","response":"partial',
-        '{"detail":"HTTP 429 Too Many Requests","response":"partial',
-        '{"details":[{"code":429}],"response":"partial',
+        '{"error":"HTTP 429 Too Many Requests","response":"PRIVATE_PARTIAL_PROSE',
+        '{"detail":"HTTP 429 Too Many Requests","response":"PRIVATE_PARTIAL_PROSE',
+        '{"details":[{"code":429}],"response":"PRIVATE_PARTIAL_PROSE',
     ):
-        with pytest.raises(CliRetryableError):
-            provider.parse_outcome(
-                stdout="", stderr=err_a10, returncode=1, capture_dir=cap_txt
-            )
+        for out_a10, std_a10 in ((err_a10, ""), ("", err_a10)):
+            with pytest.raises(CliRetryableError) as exc_a10:
+                provider.parse_outcome(
+                    stdout=out_a10, stderr=std_a10, returncode=1, capture_dir=cap_txt
+                )
+            assert "PRIVATE_PARTIAL_PROSE" not in str(exc_a10.value)
+    with pytest.raises(CliBackendError) as exc_a10_ok:
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"PRIVATE_PARTIAL_PROSE',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a10_ok.value, CliRetryableError)
+    assert "PRIVATE_PARTIAL_PROSE" not in str(exc_a10_ok.value)
 
     # R17-A11: non-string dict/list `message`/`msg` sanitized across AGY_ERROR and result payloads; `{}`/`[]` non-fatal.
     for out_a11, err_a11 in (
@@ -5981,6 +6015,14 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
                 capture_dir=cap_txt,
             )
         assert not isinstance(exc_a15b.value, CliRetryableError), msg_15b
+    with pytest.raises(CliBackendError) as exc_a15b_both:
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"status":"ERROR","message":"HTTP 429 Too Many Requests","msg":{"retryable":false}}',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a15b_both.value, CliRetryableError)
 
     with pytest.raises(CliRetryableError):
         provider.parse_outcome(
@@ -6134,6 +6176,39 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
             lambda n: provider.parse_outcome(
                 stdout="",
                 stderr="[worker-1] hello\n" * n,
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A7_date_brackets",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr="[2026-01-01] hello\n" * n,
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A17_noncol0_bad_brace_stderr",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr="foo {bad\n" * n,
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A17_single_line_closed_bad",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr='foo {"k": bad} ' * n,
                 returncode=1,
                 capture_dir=cap_txt,
             ),

@@ -12556,21 +12556,48 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
     # R17-B1: Single-row AND wrapped Rich panels & Markdown tables redact
     #         CustomScheme, Digest, AWS4-HMAC-SHA256, OAuth, and Hawk.
     # ------------------------------------------------------------------
-    b1_cases: list[tuple[str, str, tuple[str, ...]]] = [
+    b1_cases: list[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = [
         (
             "custom_box",
             "│ Authorization: CustomScheme MY_SUPER_SECRET_TOKEN │\n│ done │",
             ("MY_SUPER_SECRET_TOKEN",),
+            ("done",),
+        ),
+        (
+            "custom_wrap_after_scheme",
+            "│ Authorization: CustomScheme │\n│ MY_SUPER_SECRET_TOKEN       │\n│ done                        │",
+            ("MY_SUPER_SECRET_TOKEN",),
+            ("done",),
+        ),
+        (
+            "custom_wrap_after_scheme_pad2",
+            "│ Authorization: CustomScheme  │\n│ MY_SUPER_SECRET_TOKEN        │\n│ done                         │",
+            ("MY_SUPER_SECRET_TOKEN",),
+            ("done",),
+        ),
+        (
+            "custom_wrap_quoted",
+            '│ Authorization: CustomScheme │\n│ "MY_SECRET_QUOTED"          │',
+            ("MY_SECRET_QUOTED",),
+            (),
         ),
         (
             "custom_md",
             "| Header | Authorization: CustomScheme MY_SUPER_SECRET_TOKEN |\n| Status | 200 |",
             ("MY_SUPER_SECRET_TOKEN",),
+            ("200",),
+        ),
+        (
+            "custom_md_status_ok",
+            "| Header | Authorization: CustomScheme MY_SUPER_SECRET_TOKEN |\n| status | ok |\n| val_loss | 0.25 |",
+            ("MY_SUPER_SECRET_TOKEN",),
+            ("| ok |", "0.25"),
         ),
         (
             "custom_wrap",
             _render(Panel(Text("Authorization: CustomScheme MY_SUPER_SECRET_TOKEN")), 32),
             ("MY_SUPER", "SECRET_TOKEN"),
+            (),
         ),
         (
             "digest_160",
@@ -12584,6 +12611,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 160,
             ),
             ("fixture-user", "deadbeef1234567890abcdef"),
+            (),
         ),
         (
             "digest_42",
@@ -12597,6 +12625,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 42,
             ),
             ("fixture-user", "deadbeef", "1234567890"),
+            (),
         ),
         (
             "aws4_160",
@@ -12611,6 +12640,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 160,
             ),
             ("AKIAIOSFODNN7EXAMPLE", "DEAD_BEEF_SIG"),
+            (),
         ),
         (
             "aws4_42",
@@ -12625,6 +12655,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 42,
             ),
             ("AKIAIOSFODNN", "DEAD_BEEF"),
+            (),
         ),
         (
             "oauth_160",
@@ -12638,6 +12669,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 160,
             ),
             ("OAUTH_TOK_99", "OAUTH_SIG_88"),
+            (),
         ),
         (
             "oauth_40",
@@ -12651,6 +12683,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 40,
             ),
             ("OAUTH_TOK", "OAUTH_SIG"),
+            (),
         ),
         (
             "hawk_160",
@@ -12664,6 +12697,7 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 160,
             ),
             ("HAWK_MAC_SECRET_77",),
+            (),
         ),
         (
             "hawk_40",
@@ -12677,9 +12711,10 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
                 40,
             ),
             ("HAWK_MAC", "SECRET_77"),
+            (),
         ),
     ]
-    for lbl, txt, leaks in b1_cases:
+    for lbl, txt, leaks, keeps in b1_cases:
         for ser_lbl, blob in (
             ("raw", txt),
             ("1x", json.dumps({"stderr": txt})),
@@ -12688,6 +12723,8 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
             red = _redact_colab_secrets(blob)
             for lk in leaks:
                 assert lk not in red, (lbl, ser_lbl, lk, red)
+            for kp in keeps:
+                assert kp in red, (lbl, ser_lbl, kp, red)
             assert _redact_colab_secrets(red) == red
             if ser_lbl == "1x":
                 json.loads(red)
@@ -12714,12 +12751,32 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
         assert _redact_colab_secrets(out_b2) == out_b2
 
     for md_b2 in (
-        "| Auth | Authorization: Bearer sample |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
-        "| URL | https://example.org/data?token=sample |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
+        "| Auth | Authorization: Bearer sample |\n| status | ok |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
+        "| URL | https://example.org/data?token=sample |\n| status | ok |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
     ):
         out_md = _redact_colab_secrets(md_b2)
         assert "sample" not in out_md, (md_b2, out_md)
-        assert "0.25" in out_md and "0.91" in out_md, (md_b2, out_md)
+        assert "| ok |" in out_md and "0.25" in out_md and "0.91" in out_md, (md_b2, out_md)
+
+    # Simultaneous Col 0 word-wrap (`auth header`) and unequal multiline Col 0 (`a\nlonger_label`)
+    # MUST NOT split the value column run or leak wrapped credentials!
+    tbl_ww = Table()
+    tbl_ww.add_column("Field", width=9, overflow="fold")
+    tbl_ww.add_column("Value", width=26, overflow="fold")
+    tbl_ww.add_row("auth header", "Authorization: Bearer PART1_TOPSECRET_PART2_LEAKED")
+    out_ww = _redact_colab_secrets(_render(tbl_ww, 50))
+    for lk_ww in ("PART1_TOPSECRET", "PART2_LEAK", "ED "):
+        assert lk_ww not in out_ww, (lk_ww, out_ww)
+    assert "[REDACTED]" in out_ww
+
+    tbl_ml = Table()
+    tbl_ml.add_column("Field", width=12, overflow="fold")
+    tbl_ml.add_column("Value", width=28, overflow="fold")
+    tbl_ml.add_row("a\nlonger_label", "Authorization: Bearer ML_PART1_SECRET_PART2_LEAK")
+    out_ml = _redact_colab_secrets(_render(tbl_ml, 50))
+    for lk_ml in ("ML_PART1", "SECRET_PART2", "LEAK"):
+        assert lk_ml not in out_ml, (lk_ml, out_ml)
+    assert "[REDACTED]" in out_ml
 
     # ------------------------------------------------------------------
     # R17-B3: Escaped Rich boxes inside repr(), json.dumps({"error": repr(tb)}),
@@ -12776,6 +12833,8 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
         ("rich_hdr", lambda n: "\n".join(f"│ Authorization: Bearer TOK_{i} │" for i in range(n))),
         ("rich_query", lambda n: "\n".join(f"│ https://e.co/a?token=TOK_{i} │" for i in range(n))),
         ("rich_proxy", lambda n: "\n".join(f"│ https://u:P_{i} │\n│ @h{i}.io:80 │" for i in range(n // 2))),
+        ("rich_repr_dqs", lambda n: " ".join("'│ a │\\n│ b │' \"x\"" for _ in range(n // 2))),
+        ("rich_repr_sq_unbal", lambda n: "'│ x │\\n│ y │" + (" 'a" * (n * 4))),
     ):
         s_512 = gen(512)
         s_2048 = gen(2048)

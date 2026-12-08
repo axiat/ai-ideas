@@ -3883,6 +3883,8 @@ def _scan_rich_auth_unquoted_value(
     *,
     has_known_scheme: bool,
     escape_level: int,
+    cell_trail_ws: list[int] | None = None,
+    cell_raw_widths: list[int] | None = None,
 ) -> int:
     """Scan an unquoted Authorization value (single token, comma param list, or unknown-scheme value)."""
     n_nl = len(nl_text)
@@ -3904,6 +3906,35 @@ def _scan_rich_auth_unquoted_value(
             allow_param=allow_param,
             nonempty_prev_col=nonempty_prev_col,
         )
+
+    def _can_mid_token_wrap_after(cur_li: int, nxt_li: int) -> bool:
+        """Return False when cell padding/width proves *lines[cur_li]* did NOT mid-token wrap."""
+        if nxt_li >= max_li:
+            return False
+        if cell_trail_ws is not None and cell_raw_widths is not None:
+            rw_cur = cell_raw_widths[cur_li]
+            rw_nxt = cell_raw_widths[nxt_li]
+            if rw_cur > 0 and rw_cur == rw_nxt:
+                # Aligned Rich box/table: extra trailing padding (>1 space margin) means the
+                # token ended before the right border unless broken at an explicit punctuation char.
+                if (
+                    cell_trail_ws[cur_li] > 1
+                    and lines[cur_li]
+                    and lines[cur_li][-1] not in "-/=_.,;:"
+                ):
+                    return False
+            elif rw_cur > 0 and rw_nxt > 0 and rw_cur != rw_nxt:
+                # Unaligned hand-written box: do not glue a short lowercase status word (`done`, `ok`)
+                # from a much narrower subsequent row onto an already-complete token.
+                nxt_ln = lines[nxt_li]
+                if (
+                    len(nxt_ln) <= 6
+                    and nxt_ln.isascii()
+                    and nxt_ln.isalpha()
+                    and nxt_ln.islower()
+                ):
+                    return False
+        return True
 
     def _scan_atom_across_lines(
         pos: int, *, allow_param_cont: bool = False
@@ -3937,7 +3968,9 @@ def _scan_rich_auth_unquoted_value(
             if cur < le:
                 break
             nxt_li = cur_li + 1
-            if not _can_cont_line(nxt_li, allow_param=allow_param_cont):
+            if not _can_mid_token_wrap_after(cur_li, nxt_li) or not _can_cont_line(
+                nxt_li, allow_param=allow_param_cont
+            ):
                 break
             nxt_s = line_starts[nxt_li]
             nxt_le = line_ends[nxt_li]
@@ -4014,16 +4047,46 @@ def _scan_rich_auth_unquoted_value(
         return val_pos
     cur_end, first_is_param = first
 
-    # Unknown scheme: `<scheme> <token/param>` (one or more space-separated continuation tokens)
+    # Unknown scheme: `<scheme> <token/param>` (including space-wrap onto next line right after scheme)
     if not has_known_scheme and not first_is_param:
         first_raw = nl_text[val_pos:cur_end].replace("\n", "")
+        first_end_li = bisect.bisect_right(line_starts, max(val_pos, cur_end - 1)) - 1
         if _RICH_UNKNOWN_SCHEME_TOK_RE.match(first_raw):
+            consumed_unknown_val = first_end_li > start_li
             while cur_end < n_nl:
                 cur_li = bisect.bisect_right(line_starts, max(val_pos, cur_end - 1)) - 1
                 p_sp = cur_end
                 while p_sp < line_ends[cur_li] and nl_text[p_sp] in (" ", "\t"):
                     p_sp += 1
-                if p_sp == cur_end or p_sp >= line_ends[cur_li]:
+                if p_sp == line_ends[cur_li]:
+                    can_space_wrap = (
+                        not consumed_unknown_val
+                        and p_sp < n_nl
+                        and nl_text[p_sp] == "\n"
+                        and _can_cont_line(
+                            cur_li + 1, allow_param=True, is_first_value_line=True
+                        )
+                    )
+                    if (
+                        can_space_wrap
+                        and cell_trail_ws is not None
+                        and cell_raw_widths is not None
+                        and cell_raw_widths[cur_li] > 0
+                        and cell_raw_widths[cur_li] == cell_raw_widths[cur_li + 1]
+                        and cell_trail_ws[cur_li] > 1
+                    ):
+                        nxt_ln = lines[cur_li + 1]
+                        fw_end = 0
+                        while fw_end < len(nxt_ln) and nxt_ln[fw_end] not in (" ", "\t"):
+                            fw_end += 1
+                        if 1 + fw_end <= cell_trail_ws[cur_li] - 1:
+                            can_space_wrap = False
+                    if can_space_wrap:
+                        p_sp = line_starts[cur_li + 1]
+                        cur_li = cur_li + 1
+                    else:
+                        break
+                elif p_sp == cur_end:
                     break
                 # Reject `[REDACTED]`, next `Header: `, `scheme://`, or benign log `k=v`
                 if nl_text.startswith("[REDACTED]", p_sp):
@@ -4038,6 +4101,7 @@ def _scan_rich_auth_unquoted_value(
                 q_in = _find_quoted_interior(nl_text, p_sp, escape_level=escape_level)
                 if q_in is not None:
                     cur_end = q_in[2]
+                    consumed_unknown_val = True
                     continue
                 nxt_item = _scan_param_or_atom(
                     p_sp, require_param=False, allow_param_cont=True
@@ -4045,6 +4109,7 @@ def _scan_rich_auth_unquoted_value(
                 if nxt_item is None:
                     break
                 cur_end = nxt_item[0]
+                consumed_unknown_val = True
 
     # Comma-separated parameter list (`key=val, key2="quoted", ...`) across lines
     while cur_end < n_nl:
@@ -4085,6 +4150,8 @@ def _redact_rich_column_run(
     escape_level: int,
     edits: list[tuple[int, int, str]],
     nonempty_prev_col: list[bool] | None = None,
+    cell_trail_ws: list[int] | None = None,
+    cell_raw_widths: list[int] | None = None,
 ) -> None:
     """Detect and map all 4 credential classes across a contiguous logical Rich column run."""
     if not run_cells:
@@ -4313,17 +4380,22 @@ def _redact_rich_column_run(
         q_spans: list[tuple[int, int]] = []
         q_line_cache: dict[int, _WrappedLineIndex] = {}
         q_last_slot: list[_WrappedLineIndex | None] = [None]
-        q_stop_starts: frozenset[int] | None = (
-            frozenset(
-                line_starts[i]
-                for i in range(1, len(lines))
-                if prev_col_flags[i] and _PURE_NUMERIC_SCALAR_CELL_RE.match(lines[i])
-            )
-            if any(prev_col_flags)
-            else None
-        )
-        if q_stop_starts is not None and not q_stop_starts:
-            q_stop_starts = None
+        q_stop_set: set[int] = set()
+        if any(prev_col_flags):
+            for i in range(1, len(lines)):
+                if prev_col_flags[i] and _PURE_NUMERIC_SCALAR_CELL_RE.match(lines[i]):
+                    q_stop_set.add(line_starts[i])
+        if cell_trail_ws is not None and cell_raw_widths is not None:
+            for i in range(1, len(lines)):
+                if (
+                    cell_raw_widths[i - 1] > 0
+                    and cell_raw_widths[i - 1] == cell_raw_widths[i]
+                    and cell_trail_ws[i - 1] > 1
+                    and lines[i - 1]
+                    and lines[i - 1][-1] not in "-/=_.,;?&:"
+                ):
+                    q_stop_set.add(line_starts[i])
+        q_stop_starts: frozenset[int] | None = frozenset(q_stop_set) if q_stop_set else None
         if ":" in nl_text and "/" in nl_text:
             pos_q = 0
             while pos_q < n_nl:
@@ -4446,6 +4518,8 @@ def _redact_rich_column_run(
                     prev_col_flags,
                     has_known_scheme=has_known_scheme,
                     escape_level=escape_level,
+                    cell_trail_ws=cell_trail_ws,
+                    cell_raw_widths=cell_raw_widths,
                 )
                 if final_end <= val_pos:
                     continue
@@ -4463,6 +4537,16 @@ def _redact_rich_column_run(
                 final_end = cur_end
                 if reached_line_end:
                     for nxt_li in range(li + 1, min(len(lines), li + 33)):
+                        if (
+                            cell_trail_ws is not None
+                            and cell_raw_widths is not None
+                            and cell_raw_widths[nxt_li - 1] > 0
+                            and cell_raw_widths[nxt_li - 1] == cell_raw_widths[nxt_li]
+                            and cell_trail_ws[nxt_li - 1] > 1
+                            and lines[nxt_li - 1]
+                            and lines[nxt_li - 1][-1] not in "-/=_.,;:"
+                        ):
+                            break
                         if _is_rich_header_continuation_stop(
                             lines, nxt_li, nonempty_prev_col=prev_col_flags
                         ):
@@ -4601,10 +4685,10 @@ def _parse_rich_row_cells_any(
     row_end: int,
     *,
     escape_level: int,
-) -> tuple[int, list[tuple[int, int, str, int]]] | None:
+) -> tuple[int, list[tuple[int, int, str, int, int]]] | None:
     """Detect Rich box border family (`│`/`┃`/`║`/`|`) in O(1) prefix check and split into cells.
 
-    Each cell is `(start, end, stripped_text, trailing_ws_before_vbar)`.
+    Each cell is `(start, end, stripped_text, trailing_ws_before_vbar, raw_cell_width)`.
     """
     s = row_start
     e = row_end
@@ -4651,20 +4735,21 @@ def _parse_rich_row_cells_any(
                 cs += 1
             while ce > cs and text[ce - 1] in (" ", "\t"):
                 ce -= 1
-            return family, [(cs, ce, text[cs:ce], 0)]
+            return family, [(cs, ce, text[cs:ce], 0, 0)]
         return None
     if vbars[-1][1] != e:
         return None
-    cells: list[tuple[int, int, str, int]] = []
+    cells: list[tuple[int, int, str, int, int]] = []
     for idx_v in range(len(vbars) - 1):
-        cs = vbars[idx_v][1]
+        raw_cs = vbars[idx_v][1]
         raw_ce = vbars[idx_v + 1][0]
+        cs = raw_cs
         ce = raw_ce
         while cs < ce and text[cs] in (" ", "\t"):
             cs += 1
         while ce > cs and text[ce - 1] in (" ", "\t"):
             ce -= 1
-        cells.append((cs, ce, text[cs:ce], raw_ce - ce))
+        cells.append((cs, ce, text[cs:ce], raw_ce - ce, raw_ce - raw_cs))
     return family, cells
 
 
@@ -4676,7 +4761,7 @@ def _process_rich_row_sequence(
     edits: list[tuple[int, int, str]],
 ) -> None:
     """Group consecutive Rich rows into column-aligned blocks and redact every logical column."""
-    block_rows: list[list[tuple[int, int, str, int]]] = []
+    block_rows: list[list[tuple[int, int, str, int, int]]] = []
     block_cols = 0
     block_family = -1
 
@@ -4687,8 +4772,10 @@ def _process_rich_row_sequence(
         for col_idx in range(block_cols):
             run: list[tuple[int, int, str]] = []
             run_prev_nonempty: list[bool] = []
+            run_trail_ws: list[int] = []
+            run_raw_widths: list[int] = []
             for r_idx, r_cells in enumerate(block_rows):
-                cs, ce, c_txt, _c_pad = r_cells[col_idx]
+                cs, ce, c_txt, c_pad, c_rw = r_cells[col_idx]
                 if not c_txt:
                     if run:
                         _redact_rich_column_run(
@@ -4696,9 +4783,13 @@ def _process_rich_row_sequence(
                             escape_level=escape_level,
                             edits=edits,
                             nonempty_prev_col=run_prev_nonempty,
+                            cell_trail_ws=run_trail_ws,
+                            cell_raw_widths=run_raw_widths,
                         )
                         run = []
                         run_prev_nonempty = []
+                        run_trail_ws = []
+                        run_raw_widths = []
                     continue
                 has_prev_nonempty = col_idx > 0 and any(
                     bool(r_cells[p][2]) for p in range(col_idx)
@@ -4710,28 +4801,50 @@ def _process_rich_row_sequence(
                         if r_cells[p][2]:
                             p_prev_txt = prev_row[p][2]
                             p_prev_pad = prev_row[p][3]
-                            # Preceding column transitioned from empty->non-empty OR had extra
-                            # trailing padding (>1 space margin) on row r-1 -> did NOT wrap.
-                            if (not p_prev_txt) or p_prev_pad > 1:
+                            # Preceding column transitioned empty->non-empty -> guaranteed new row.
+                            if not p_prev_txt:
                                 starts_new_logical_row = True
                                 break
+                            # If Col p had extra trailing padding that could have fit row r's first
+                            # word AND this column also had extra padding (did not fill to border),
+                            # row r starts a new logical row (never splits word-wrapped Col p or
+                            # explicit `\n` Col p alongside a wrapped credential in this column).
+                            if p_prev_pad > 1 and prev_row[col_idx][3] > 1:
+                                p_cur_txt = r_cells[p][2]
+                                fw_end = 0
+                                while (
+                                    fw_end < len(p_cur_txt)
+                                    and p_cur_txt[fw_end] not in (" ", "\t")
+                                ):
+                                    fw_end += 1
+                                if 1 + fw_end <= p_prev_pad - 1:
+                                    starts_new_logical_row = True
+                                    break
                     if starts_new_logical_row:
                         _redact_rich_column_run(
                             run,
                             escape_level=escape_level,
                             edits=edits,
                             nonempty_prev_col=run_prev_nonempty,
+                            cell_trail_ws=run_trail_ws,
+                            cell_raw_widths=run_raw_widths,
                         )
                         run = []
                         run_prev_nonempty = []
+                        run_trail_ws = []
+                        run_raw_widths = []
                 run.append((cs, ce, c_txt))
                 run_prev_nonempty.append(has_prev_nonempty)
+                run_trail_ws.append(c_pad)
+                run_raw_widths.append(c_rw)
             if run:
                 _redact_rich_column_run(
                     run,
                     escape_level=escape_level,
                     edits=edits,
                     nonempty_prev_col=run_prev_nonempty,
+                    cell_trail_ws=run_trail_ws,
+                    cell_raw_widths=run_raw_widths,
                 )
         block_rows = []
         block_cols = 0
@@ -4754,10 +4867,20 @@ def _process_rich_row_sequence(
             and len(cells) >= 2
             and _RICH_BOX_NEW_LINE_RE.match(row_slice) is not None
         )
+        # Unaligned ASCII `|` rows (Markdown tables) have varying raw column widths across rows
+        # and never hard-wrap one logical cell across rows (unlike column-aligned Rich `box.ASCII`).
+        is_unaligned_ascii = bool(
+            block_rows
+            and family == 3
+            and block_family == 3
+            and len(cells) == block_cols
+            and any(cells[ci][4] != block_rows[-1][ci][4] for ci in range(block_cols))
+        )
         if block_rows and (
             family != block_family
             or len(cells) != block_cols
             or is_new_numbered_line
+            or is_unaligned_ascii
         ):
             _flush_block()
         if not block_rows:
@@ -4832,6 +4955,9 @@ def _build_escaped_rich_ranges(
                 sq_positions.append(sq_idx)
             cur_sq = sq_idx + 1
         open_sq: int | None = None
+        open_has_nl = False
+        open_has_rich = False
+        open_scanned_to = reg_start
         for sq_idx in sq_positions:
             is_open_b = (
                 sq_idx == reg_start
@@ -4848,29 +4974,47 @@ def _build_escaped_rich_ranges(
             if open_sq is None:
                 if is_open_b:
                     open_sq = sq_idx
+                    open_has_nl = False
+                    open_has_rich = False
+                    open_scanned_to = sq_idx + 1
             else:
+                if sq_idx > open_scanned_to:
+                    # Incrementally scan newly covered span with 6-char overlap for `\u2502`/`\n`.
+                    chunk_s = max(open_sq + 1, open_scanned_to - 6)
+                    chunk = text[chunk_s:sq_idx]
+                    if not open_has_nl and "\\n" in chunk:
+                        open_has_nl = True
+                    if not open_has_rich and _has_rich_box_candidate(chunk):
+                        open_has_rich = True
+                    open_scanned_to = sq_idx
                 if is_close_b:
                     cand_s = open_sq + 1
                     cand_e = sq_idx
-                    if cand_e > cand_s:
-                        sub = text[cand_s:cand_e]
-                        if "\\n" in sub and _has_rich_box_candidate(sub):
-                            repr_ranges.append((cand_s, cand_e))
+                    if cand_e > cand_s and open_has_nl and open_has_rich:
+                        repr_ranges.append((cand_s, cand_e))
                     open_sq = None
+                    open_has_nl = False
+                    open_has_rich = False
                 elif is_open_b:
-                    sub = text[open_sq + 1 : sq_idx]
-                    if not ("\\n" in sub and _has_rich_box_candidate(sub)):
+                    if not (open_has_nl and open_has_rich):
                         open_sq = sq_idx
+                        open_has_nl = False
+                        open_has_rich = False
+                        open_scanned_to = sq_idx + 1
 
-    # Exclude `"` positions strictly inside matched single-quoted `repr(...)` segments so internal
-    # quotes in cells never fragment rows or invert parity for later JSON strings.
+    # Exclude `"` positions strictly inside matched single-quoted `repr(...)` segments in O(N)
+    # (both `dqs` and `repr_ranges` are sorted and `repr_ranges` are disjoint).
     eff_dqs = dqs
     if repr_ranges and dqs:
-        eff_dqs = [
-            q
-            for q in dqs
-            if not any(rs <= q < re_ for rs, re_ in repr_ranges)
-        ]
+        eff_dqs = []
+        r_idx = 0
+        n_rr = len(repr_ranges)
+        for q in dqs:
+            while r_idx < n_rr and repr_ranges[r_idx][1] <= q:
+                r_idx += 1
+            if r_idx < n_rr and repr_ranges[r_idx][0] <= q < repr_ranges[r_idx][1]:
+                continue
+            eff_dqs.append(q)
 
     ranges: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
