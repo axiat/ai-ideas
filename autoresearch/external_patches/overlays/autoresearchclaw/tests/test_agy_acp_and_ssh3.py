@@ -9603,3 +9603,541 @@ def test_r12_p1_colab_redaction_wrap_unicode_kv_and_query_regressions(
                         assert _redact_colab_secrets(ser_red) == ser_red
                     assert "[REDACTED]" in json.loads(red_json)["stderr"]
                     compile(red_repr, "<repr>", "eval")
+
+
+def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 14 regressions for R13-P1-1, R13-P1-2, R13-P1-3, R13-P1-5, R13-P1-6, R13-P1-8, R13-P1-9a..d."""
+    import concurrent.futures
+    import os
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _acquire_state_sandbox_lock,
+        _redact_colab_secrets,
+        _sandbox_lock_path_for_state,
+        build_colab_cli_env,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    # ------------------------------------------------------------------
+    # R13-P1-1: Multi-`@` `/`/`?`/`#` wrapped proxy URLs redact completely while
+    # preserving next-line metrics (`bot@other.example:8080\naccuracy: 0.81`) and logs.
+    # ------------------------------------------------------------------
+    for raw_p1, leaks_p1 in (
+        ("http://user:p@ss/word@\nproxy.example:8080", ("ss", "word")),
+        ("http://user:p@ss?word@\nproxy.example:8080", ("ss", "word")),
+        ("http://user:p@ss#word@\nproxy.example:8080", ("ss", "word")),
+        ("http://user:p@ss/word@\n[::1]:8080", ("ss", "word")),
+        ("http://user:p@ss?k=v@proxy.\nexample:8080", ("ss", "k=v")),
+        ("http://user:p@ss?k=v@127.\n0.0.1:8080", ("ss", "k=v")),
+    ):
+        red_p1 = _redact_colab_secrets(raw_p1)
+        for lk in leaks_p1:
+            assert lk not in red_p1, (raw_p1, lk, red_p1)
+        assert "[REDACTED]@" in red_p1, (raw_p1, red_p1)
+        assert _redact_colab_secrets(red_p1) == red_p1
+
+    guard_p1_metric = (
+        "http://user:pass@proxy.example/v1/bot@other.example:8080\naccuracy: 0.81"
+    )
+    red_g1 = _redact_colab_secrets(guard_p1_metric)
+    assert "pass" not in red_g1 and "[REDACTED]@" in red_g1, red_g1
+    assert parse_metrics(red_g1) == {"accuracy": 0.81}, red_g1
+    assert _redact_colab_secrets(red_g1) == red_g1
+
+    guard_p1_build = "http://user:pass@proxy.example:8080/v1/api\nbuild@abc123"
+    red_g2 = _redact_colab_secrets(guard_p1_build)
+    assert red_g2 == "http://[REDACTED]@proxy.example:8080/v1/api\nbuild@abc123", red_g2
+
+    # ------------------------------------------------------------------
+    # R13-P1-3 & R13-P1-8: All 7 ML metric-preservation cases after complete URLs.
+    # ------------------------------------------------------------------
+    for raw_m7, exp_m7 in (
+        (
+            "http://user:pass@proxy.example:8080\neval\naccuracy:0.81\ntrain@gpu0:1",
+            {"accuracy": 0.81},
+        ),
+        (
+            "Failed to parse: http://user:pass@proxy.example:8080\naccuracy: 0.81\ntrain@gpu0:1",
+            {"accuracy": 0.81},
+        ),
+        (
+            "https://user:pw@mlflow.example\ncondition=ssh://git@github.com:22/org/model.git accuracy: 0.81",
+            {
+                "ssh://git@github.com:22/org/model.git/accuracy": 0.81,
+                "accuracy": 0.81,
+            },
+        ),
+        (
+            "https://user:pw@mlflow.example\ncondition=foo/bar?notify=ops@alert.internal:8080 accuracy: 0.81",
+            {
+                "foo/bar?notify=ops@alert.internal:8080/accuracy": 0.81,
+                "accuracy": 0.81,
+            },
+        ),
+        (
+            "https://user:pw@mlflow.example\ncondition=ops@alert.internal:8080 accuracy: 0.81",
+            {
+                "ops@alert.internal:8080/accuracy": 0.81,
+                "accuracy": 0.81,
+            },
+        ),
+        (
+            "http://localhost:6006\nloss:0.42\ngit@github.com:lab/model.git",
+            {"loss": 0.42},
+        ),
+        (
+            "http://localhost:6006\naccuracy:0.81\ntrain@gpu0:1",
+            {"accuracy": 0.81},
+        ),
+    ):
+        red_m7 = _redact_colab_secrets(raw_m7)
+        assert "pass@" not in red_m7 and "pw@" not in red_m7, (raw_m7, red_m7)
+        assert parse_metrics(red_m7) == exp_m7, (raw_m7, red_m7, parse_metrics(red_m7))
+        assert _redact_colab_secrets(red_m7) == red_m7
+
+    # Plain-stdout `:tag` KV guards stay intact alongside R13-P1-2.
+    for raw_kv_guard in (
+        "http://tensorboard:6006\ncondition=git@github.com:lab/model.git accuracy: 0.81",
+        "http://tensorboard:6006\nimage=user@registry.io:latest accuracy: 0.81",
+        "http://localhost:8888\nrepo=org@hf.co:main/weights accuracy: 0.91",
+    ):
+        assert _redact_colab_secrets(raw_kv_guard) == raw_kv_guard
+
+    # ------------------------------------------------------------------
+    # R13-P1-5: Wrapped `https://` AND `wss://` Colab runtime query tokens
+    # (both split key names and split multi-line values), stopping before ML metrics.
+    # ------------------------------------------------------------------
+    for raw_tok, leak_toks, keep_sub, exp_tok_m in (
+        (
+            "RuntimeError: 401 Client Error: Unauthorized for url: \n"
+            "https://8080-m-s-abc123.prod.colab.dev/api/contents/worksp\n"
+            "ace/main.py?authuser=0&colab-runtime-\n"
+            "proxy-token=DUMMYCONTENTS1234567890\n"
+            "TAILCONTENTS987654321\n"
+            "accuracy: 0.91",
+            ("DUMMYCONTENTS", "TAILCONTENTS"),
+            "accuracy: 0.91",
+            {"accuracy": 0.91},
+        ),
+        (
+            "wss://8080-m-s-abc123.prod.colab.dev/api/kernels/1234-5678/channels"
+            "?session_id=abc123&token=DUMMYWS1234567890\n"
+            "TIMEDUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIME\n"
+            "loss:0.42",
+            ("DUMMYWS", "TIMEDUMMY"),
+            "loss:0.42",
+            {"loss": 0.42},
+        ),
+        (
+            "wss://8080-m-s-abc123.prod.colab.dev/colab/ssh"
+            "?colab-runtime-proxy-token=DUMMYSSH1234567890\n"
+            "TAILSSH987654321==\n"
+            "val_loss=0.123\n"
+            "SUMMARY condition=base metric=accuracy mean=0.88 std=0.01",
+            ("DUMMYSSH", "TAILSSH"),
+            "val_loss=0.123",
+            {
+                "base/accuracy": 0.88,
+                "base/accuracy_mean": 0.88,
+                "base/accuracy_std": 0.01,
+                "accuracy": 0.88,
+            },
+        ),
+        (
+            "wss://8080-m-s-abc123.prod.colab.dev/api/kernels/1234/channels"
+            "?session_id=abc123&tok\nen=DUMMYKEYSPLIT\nTAILKEYSPLIT&extra=ok",
+            ("DUMMYKEYSPLIT", "TAILKEYSPLIT"),
+            "&extra=ok",
+            {},
+        ),
+    ):
+        red_tok = _redact_colab_secrets(raw_tok)
+        for lk in leak_toks:
+            assert lk not in red_tok, (raw_tok, lk, red_tok)
+        assert "[REDACTED]" in red_tok and keep_sub in red_tok, (raw_tok, red_tok)
+        assert parse_metrics(red_tok) == exp_tok_m, (
+            raw_tok,
+            red_tok,
+            parse_metrics(red_tok),
+        )
+        assert _redact_colab_secrets(red_tok) == red_tok
+
+    # Scalar KV guard for R13-P1-9d: never swallow numeric scalar KV metrics even under `Failed to parse:`.
+    guard_9d = "Failed to parse: http://user:SECRET@proxy.example\nloss=0.42\n@other.example:8080\naccuracy: 0.91"
+    red_g9d = _redact_colab_secrets(guard_9d)
+    assert "SECRET" not in red_g9d and "loss=0.42" in red_g9d, red_g9d
+    assert parse_metrics(red_g9d) == {"accuracy": 0.91}, red_g9d
+
+    # Live 40-col `colab` checks for R13-P1-2 & R13-P1-9a..d + live Rich 80-col `https://`/`wss://`
+    # + live `google-colab-cli 0.8.1` `StateStore` inside `_acquire_state_sandbox_lock` (zero deadlock!).
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        for cols, proxy_val, leak_toks in (
+            (
+                "40",
+                "http://svc:p@secret.person:65536/folderabcd=TESTPASS@proxy.example:port",
+                ("TESTPASS", "secret.person"),
+            ),
+            (
+                "40",
+                "http://user:p@ss.word1234567890123456789k=v@squid:65536",
+                ("ss.word", "k=v"),
+            ),
+            (
+                "40",
+                "http://u:p@a.b:65536/xxxxxxxxxxTESTPASS@proxy.example:8080",
+                ("TESTPASS", "a.b:65536"),
+            ),
+            (
+                "40",
+                "http://u:65536/p?u=" + ("x" * 48) + "TESTPASS@a.bc@proxy.example:8080",
+                ("TESTPASS", "a.bc"),
+            ),
+            (
+                "40",
+                "http://u:p@a.b k=" + ("x" * 30) + "TESTPASS@proxy.example:65536",
+                ("TESTPASS", "a.b"),
+            ),
+        ):
+            with monkeypatch.context() as mp_r13:
+                mp_r13.setenv("COLUMNS", cols)
+                mp_r13.setenv("HTTPS_PROXY", proxy_val)
+                mp_r13.setenv("HTTP_PROXY", proxy_val)
+                live_env = build_colab_cli_env(
+                    ColabCliConfig(colab_binary=real_colab, auto_proxy=False)
+                )
+                cp_r13 = subprocess.run(
+                    [real_colab, "--auth", "oauth2", "sessions"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=live_env,
+                    timeout=20,
+                    check=False,
+                )
+                raw_r13 = f"{cp_r13.stdout}\n{cp_r13.stderr}".strip()
+                red_r13 = _redact_colab_secrets(raw_r13)
+                for lk in leak_toks:
+                    assert lk not in red_r13, (cols, proxy_val, lk, red_r13[-350:])
+                assert "[REDACTED]@" in red_r13, (cols, proxy_val, red_r13[-350:])
+                assert _redact_colab_secrets(red_r13) == red_r13
+
+        # Inspect colab's Python interpreter for live Rich 80-col/40-col & StateStore non-deadlock checks.
+        colab_shebang = ""
+        try:
+            first_ln = Path(real_colab).read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first_ln.startswith("#!"):
+                colab_shebang = first_ln[2:].strip()
+        except OSError:
+            colab_shebang = ""
+        if colab_shebang and Path(colab_shebang).is_file():
+            # Live Rich 80-col & 40-col wrapped `https://` and `wss://` runtime token tracebacks.
+            cp_rich = subprocess.run(
+                [
+                    colab_shebang,
+                    "-c",
+                    (
+                        "import io, json\n"
+                        "from rich.console import Console\n"
+                        "from rich.traceback import Traceback\n"
+                        "outs = []\n"
+                        "for cols in (80, 40):\n"
+                        "    for url in (\n"
+                        "        'https://8080-m-s-abc123.prod.colab.dev/api/contents/workspace/main.py?authuser=0&colab-runtime-proxy-token=DUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIME',\n"
+                        "        'wss://8080-m-s-abc123.prod.colab.dev/api/kernels/1234-5678/channels?session_id=abc123&token=DUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIME',\n"
+                        "        'wss://8080-m-s-abc123.prod.colab.dev/colab/ssh?colab-runtime-proxy-token=DUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIME',\n"
+                        "    ):\n"
+                        "        buf = io.StringIO()\n"
+                        "        c = Console(file=buf, width=cols, force_terminal=False, color_system=None)\n"
+                        "        try:\n"
+                        "            raise RuntimeError(f'401 Client Error: Unauthorized for url: {url}')\n"
+                        "        except Exception:\n"
+                        "            c.print(Traceback())\n"
+                        "        outs.append(buf.getvalue())\n"
+                        "print(json.dumps(outs))\n"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            for tb_text in json.loads(cp_rich.stdout):
+                red_tb = _redact_colab_secrets(tb_text)
+                assert "DUMMYRUNTIME" not in red_tb, red_tb[-400:]
+                assert "RUNTIMEDUMMY" not in red_tb, red_tb[-400:]
+                assert "[REDACTED]" in red_tb, red_tb[-400:]
+                assert _redact_colab_secrets(red_tb) == red_tb
+
+            # Live `google-colab-cli 0.8.1` `StateStore(sf).add(...)` inside `_acquire_state_sandbox_lock(sf)`
+            # MUST NOT deadlock with `filelock.ReadWriteLock(f"{sf}.lock")`!
+            live_sf = tmp_path / "live_statestore_sessions.json"
+            with _acquire_state_sandbox_lock(live_sf):
+                cp_st = subprocess.run(
+                    [
+                        colab_shebang,
+                        "-c",
+                        (
+                            "import sys\n"
+                            "from colab_cli.state import SessionState, StateStore\n"
+                            "st = StateStore(sys.argv[1])\n"
+                            "st.add(SessionState(name='s-live', token='tok', url='https://example.invalid', endpoint='m-s-live1'))\n"
+                            "got = st.get('s-live')\n"
+                            "assert got is not None and got.endpoint == 'm-s-live1'\n"
+                        ),
+                        str(live_sf),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                assert cp_st.returncode == 0
+            assert Path(f"{live_sf}.sandbox.lock").exists()
+            assert Path(f"{live_sf}.lock").exists()
+
+    # ------------------------------------------------------------------
+    # R13-P1-6: Multi-thread AND multi-process concurrent `_ensure_session()` sharing
+    # `session_name` and state store MUST serialize via `.sandbox.lock`, rotate colliding
+    # names, capture distinct endpoints, never kill peer VMs, and clean ephemeral `.sandbox.lock`.
+    # ------------------------------------------------------------------
+    fake_cli = tmp_path / "fake_colab_r13_p1_6.py"
+    fake_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import contextlib, fcntl, json, os, sys, time, uuid\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "cfg_path = None\n"
+        "i = 0\n"
+        "cmd_args = []\n"
+        "while i < len(args):\n"
+        "    if args[i] == '--config' and i + 1 < len(args):\n"
+        "        cfg_path = Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif args[i] == '--auth' and i + 1 < len(args):\n"
+        "        i += 2\n"
+        "    else:\n"
+        "        cmd_args.append(args[i])\n"
+        "        i += 1\n"
+        "if cfg_path is None:\n"
+        "    cfg_path = Path.home() / '.config' / 'colab-cli' / 'sessions.json'\n"
+        "cfg_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "@contextlib.contextmanager\n"
+        "def _store_lock():\n"
+        "    fd = os.open(f'{cfg_path}.lock', os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "    try:\n"
+        "        yield\n"
+        "    finally:\n"
+        "        fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "        os.close(fd)\n"
+        "def _load():\n"
+        "    if not cfg_path.is_file():\n"
+        "        return {}\n"
+        "    return json.loads(cfg_path.read_text(encoding='utf-8'))\n"
+        "def _save(d):\n"
+        "    cfg_path.write_text(json.dumps(d), encoding='utf-8')\n"
+        "cmd = cmd_args[0] if cmd_args else ''\n"
+        "if cmd == 'sessions':\n"
+        "    with _store_lock():\n"
+        "        d = _load()\n"
+        "    for name, meta in d.items():\n"
+        "        print(f\"[{name}] {meta['endpoint']} | Hardware: T4 | Shape: Standard | Variant: GPU\")\n"
+        "    sys.exit(0)\n"
+        "if cmd == 'new':\n"
+        "    sess = cmd_args[cmd_args.index('-s') + 1]\n"
+        "    time.sleep(0.08)\n"
+        "    ep = f'm-s-{uuid.uuid4().hex[:8]}'\n"
+        "    with _store_lock():\n"
+        "        d = _load()\n"
+        "        d[sess] = {'name': sess, 'endpoint': ep, 'hardware': 'T4'}\n"
+        "        _save(d)\n"
+        "    print(f'[colab] Created session {sess}')\n"
+        "    sys.exit(0)\n"
+        "if cmd == 'stop':\n"
+        "    target = cmd_args[cmd_args.index('-s') + 1]\n"
+        "    with _store_lock():\n"
+        "        d = _load()\n"
+        "        removed = None\n"
+        "        for k, v in list(d.items()):\n"
+        "            if k == target or v.get('endpoint') == target:\n"
+        "                removed = (k, v.get('endpoint'))\n"
+        "                del d[k]\n"
+        "        _save(d)\n"
+        "    log_fp = os.environ.get('R13_STOP_LOG')\n"
+        "    if log_fp:\n"
+        "        with open(log_fp, 'a', encoding='utf-8') as f:\n"
+        "            f.write(f'{target}|{removed}\\n')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+
+    # 6a. Multi-thread contention on shared explicit state_file + shared session_name
+    mt_state = tmp_path / "mt_shared_sessions.json"
+    mt_stop_log = tmp_path / "mt_stops.log"
+    monkeypatch.setenv("R13_STOP_LOG", str(mt_stop_log))
+    mt_barrier = threading.Barrier(2)
+
+    def _run_mt_worker(worker_idx: int) -> tuple[str, str | None]:
+        sb = ColabCliSandbox(
+            ColabCliConfig(
+                colab_binary=str(fake_cli),
+                session_name="shared-r13",
+                gpu="T4",
+                gpu_fallbacks=(),
+                high_mem=False,
+                keep_alive=False,
+                state_file=str(mt_state),
+                auto_proxy=False,
+            ),
+            tmp_path / f"mt_w_{worker_idx}",
+        )
+        orig_probe = sb._probe_existing_sessions_stdout
+
+        def _synced_probe(**kw: object) -> str:
+            out = orig_probe(**kw)  # type: ignore[arg-type]
+            mt_barrier.wait(timeout=5.0)
+            return out
+
+        sb._probe_existing_sessions_stdout = _synced_probe  # type: ignore[method-assign]
+        sb._run_session_bootstrap_once = lambda _s: None  # type: ignore[method-assign]
+        sess = sb._ensure_session()
+        ep = sb._session_endpoints.get(sess)
+        # Keep worker alive briefly while peer may still be running, then close cleanly
+        time.sleep(0.05)
+        sb.close()
+        return sess, ep
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        mt_results = list(pool.map(_run_mt_worker, (0, 1)))
+    mt_names = [r[0] for r in mt_results]
+    mt_eps = [r[1] for r in mt_results]
+    assert len(set(mt_names)) == 2, mt_results
+    assert "shared-r13" in mt_names, mt_results
+    assert all(ep and ep.startswith("m-s-") for ep in mt_eps), mt_results
+    assert len(set(mt_eps)) == 2, mt_results
+    # After both workers close, zero leaked VMs remain in mt_state and each worker stopped only its own VM!
+    assert json.loads(mt_state.read_text(encoding="utf-8")) == {}
+    stop_lines = [
+        ln.strip()
+        for ln in mt_stop_log.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(stop_lines) == 2, stop_lines
+    for s_name, s_ep in mt_results:
+        assert f"{s_ep}|('{s_name}', '{s_ep}')" in stop_lines, (
+            mt_results,
+            stop_lines,
+        )
+    assert _sandbox_lock_path_for_state(mt_state).exists()
+
+    # 6b. Multi-process contention on default store (`keep_alive=True`, `state_file=""` -> `self._state_file is None`)
+    mp_home = tmp_path / "mp_home"
+    mp_home.mkdir()
+    mp_sync_dir = tmp_path / "mp_sync"
+    mp_sync_dir.mkdir()
+    mp_worker_script = tmp_path / "mp_worker.py"
+    mp_worker_script.write_text(
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from researchclaw.config import ColabCliConfig\n"
+        "from researchclaw.experiment.colab_cli_sandbox import ColabCliSandbox\n"
+        "wid, fake_bin, workdir, sync_dir = sys.argv[1:5]\n"
+        "sb = ColabCliSandbox(\n"
+        "    ColabCliConfig(\n"
+        "        colab_binary=fake_bin,\n"
+        "        session_name='shared-mp-r13',\n"
+        "        gpu='T4',\n"
+        "        gpu_fallbacks=(),\n"
+        "        high_mem=False,\n"
+        "        keep_alive=True,\n"
+        "        state_file='',\n"
+        "        auto_proxy=False,\n"
+        "    ),\n"
+        "    Path(workdir),\n"
+        ")\n"
+        "assert sb._state_file is None\n"
+        "orig_probe = sb._probe_existing_sessions_stdout\n"
+        "def _synced_probe(**kw):\n"
+        "    out = orig_probe(**kw)\n"
+        "    (Path(sync_dir) / f'ready_{wid}').write_text('1')\n"
+        "    deadline = time.time() + 10.0\n"
+        "    while time.time() < deadline:\n"
+        "        if (Path(sync_dir) / 'ready_0').exists() and (Path(sync_dir) / 'ready_1').exists():\n"
+        "            break\n"
+        "        time.sleep(0.01)\n"
+        "    return out\n"
+        "sb._probe_existing_sessions_stdout = _synced_probe\n"
+        "sb._run_session_bootstrap_once = lambda _s: None\n"
+        "sess = sb._ensure_session()\n"
+        "ep = sb._session_endpoints.get(sess)\n"
+        "print(json.dumps({'sess': sess, 'ep': ep}))\n",
+        encoding="utf-8",
+    )
+    mp_env = dict(os.environ, HOME=str(mp_home))
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(mp_worker_script),
+                str(wid),
+                str(fake_cli),
+                str(tmp_path / f"mp_w_{wid}"),
+                str(mp_sync_dir),
+            ],
+            env=mp_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for wid in (0, 1)
+    ]
+    mp_outs = []
+    for p in procs:
+        out_s, err_s = p.communicate(timeout=20)
+        assert p.returncode == 0, (out_s, err_s)
+        mp_outs.append(json.loads(out_s.strip().splitlines()[-1]))
+    mp_names = [o["sess"] for o in mp_outs]
+    mp_eps = [o["ep"] for o in mp_outs]
+    assert len(set(mp_names)) == 2, mp_outs
+    assert "shared-mp-r13" in mp_names, mp_outs
+    assert len(set(mp_eps)) == 2 and all(ep and ep.startswith("m-s-") for ep in mp_eps), mp_outs
+    def_store = mp_home / ".config" / "colab-cli" / "sessions.json"
+    assert Path(f"{def_store}.sandbox.lock").exists()
+    stored_mp = json.loads(def_store.read_text(encoding="utf-8"))
+    assert set(stored_mp.keys()) == set(mp_names)
+    assert {stored_mp[n]["endpoint"] for n in mp_names} == set(mp_eps)
+
+    # 6c. Ephemeral `.sandbox.lock` cleanup on `close()` (zero leftover sidecar files).
+    sb_ephem = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_cli),
+            gpu="T4",
+            gpu_fallbacks=(),
+            high_mem=False,
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "ephem_lock_clean",
+    )
+    sb_ephem._run_session_bootstrap_once = lambda _s: None  # type: ignore[method-assign]
+    ephem_sf = sb_ephem._state_file
+    assert ephem_sf is not None
+    sb_ephem._ensure_session()
+    assert Path(f"{ephem_sf}.sandbox.lock").exists()
+    sb_ephem.close()
+    assert not ephem_sf.exists()
+    assert not Path(f"{ephem_sf}.sandbox.lock").exists()

@@ -19,6 +19,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 import base64
 import contextlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import json
 import logging
 import os
@@ -347,6 +351,12 @@ _SINGLE_LABEL_HOST_RE = re.compile(
 )
 _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 _COLON_METRIC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:[0-9]+(?:\.[0-9]+)?$")
+_COLON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:$")
+_FLOAT_COLON_METRIC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:[0-9]+\.[0-9]+$")
+_SCALAR_NUM_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?[.,;!?)]*$")
+_KV_SCALAR_METRIC_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*=-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+)
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
@@ -565,6 +575,41 @@ _COLAB_SECRET_KEY_ALT = (
     r"|x-goog-colab-token"
     r"|access_token|refresh_token|id_token|client_secret"
 )
+_WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "colab-runtime-proxy-token",
+        "x-colab-runtime-proxy-token",
+        "x-goog-colab-token",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+    }
+)
+_WRAPPED_QUERY_URL_START_RE = re.compile(
+    r"(?:(?<=')|(?<=\")|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
+    re.IGNORECASE,
+)
+_URL_QUERY_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'<>()[]{}\\,;`")
+_LOG_HEADER_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:(?:[ \t]|$)")
+_STRICT_KV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=\s&]")
+_NEXT_LINE_METRIC_TAIL_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=|:(?:[ \t]|[0-9])))"
+)
+_WRAPPED_QUERY_NON_CONT_PREFIXES: tuple[str, ...] = (
+    "╭",
+    "│",
+    "╰",
+    "─",
+    "Traceback",
+    "During handling",
+    "The above exception",
+    'File "',
+    "File '",
+    "[colab]",
+    "SUMMARY ",
+)
 
 
 def _build_keyed_secret_re(
@@ -740,6 +785,190 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
     if _is_likely_basic_credential_token(match.group(2)):
         return f"{match.group(1)}[REDACTED]"
     return match.group(0)
+
+
+def _scan_wrapped_query_url_secret_spans(
+    text: str, start: int
+) -> tuple[list[tuple[int, int]], int]:
+    """Scan a wrapped `http(s)://`/`ws(s)://` URL from *start* for secret query value spans."""
+    n = len(text)
+    pos = start
+    state = "authority"
+    in_ipv6 = False
+    partial_key: list[str] = []
+    cur_secret_start: int | None = None
+    cur_secret_end = -1
+    secret_spans: list[tuple[int, int]] = []
+
+    def _flush_secret() -> None:
+        nonlocal cur_secret_start, cur_secret_end
+        if cur_secret_start is not None:
+            if cur_secret_end > cur_secret_start:
+                unwrapped_val = (
+                    text[cur_secret_start:cur_secret_end]
+                    .replace("\r", "")
+                    .replace("\n", "")
+                )
+                if unwrapped_val and unwrapped_val != "[REDACTED]":
+                    secret_spans.append((cur_secret_start, cur_secret_end))
+            cur_secret_start = None
+            cur_secret_end = -1
+
+    # Advance past scheme `://`
+    scheme_end = text.find("://", start)
+    if scheme_end == -1:
+        return [], start
+    pos = scheme_end + 3
+
+    while pos < n:
+        i = pos
+        while i < n:
+            ch = text[i]
+            if ch in ("\r", "\n"):
+                break
+            if state == "authority" and ch == "[":
+                in_ipv6 = True
+                i += 1
+                continue
+            if state == "authority" and in_ipv6 and ch == "]":
+                in_ipv6 = False
+                i += 1
+                continue
+            if ch in _URL_QUERY_STOP_CHARS:
+                _flush_secret()
+                return secret_spans, i
+            if state == "authority":
+                if ch == "/":
+                    state = "pre_query"
+                elif ch == "?":
+                    state = "query_key"
+                    partial_key.clear()
+                elif ch == "#":
+                    state = "fragment"
+            elif state == "pre_query":
+                if ch == "?":
+                    state = "query_key"
+                    partial_key.clear()
+                elif ch == "#":
+                    state = "fragment"
+            elif state == "query_key":
+                if ch == "=":
+                    key_name = "".join(partial_key).lower()
+                    partial_key.clear()
+                    if key_name in _WRAPPED_QUERY_SECRET_KEYS:
+                        state = "query_val_secret"
+                        cur_secret_start = i + 1
+                        cur_secret_end = i + 1
+                    else:
+                        state = "query_val_normal"
+                elif ch == "&":
+                    partial_key.clear()
+                elif ch == "#":
+                    partial_key.clear()
+                    state = "fragment"
+                else:
+                    partial_key.append(ch)
+            elif state == "query_val_normal":
+                if ch == "&":
+                    state = "query_key"
+                    partial_key.clear()
+                elif ch == "#":
+                    state = "fragment"
+            elif state == "query_val_secret":
+                if ch == "&":
+                    _flush_secret()
+                    state = "query_key"
+                    partial_key.clear()
+                elif ch == "#":
+                    _flush_secret()
+                    state = "fragment"
+                else:
+                    cur_secret_end = i + 1
+            i += 1
+
+        if i >= n or state == "fragment":
+            _flush_secret()
+            return secret_spans, i
+        nl_end = i + 2 if (text[i] == "\r" and i + 1 < n and text[i + 1] == "\n") else i + 1
+        if nl_end >= n:
+            _flush_secret()
+            return secret_spans, i
+        next_nl = text.find("\n", nl_end)
+        next_line_end = n if next_nl == -1 else next_nl
+        next_line = text[nl_end:next_line_end].rstrip("\r")
+        if (
+            not next_line
+            or next_line[0] in (" ", "\t")
+            or next_line.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
+            or (
+                next_line[0] in _URL_QUERY_STOP_CHARS
+                and not (state == "authority" and next_line[0] == "[")
+            )
+            or _SCHEME_PREFIX_RE.match(next_line)
+        ):
+            _flush_secret()
+            return secret_spans, i
+        tok_end = 0
+        while tok_end < len(next_line) and next_line[tok_end] not in _URL_QUERY_STOP_CHARS:
+            tok_end += 1
+        next_tok = next_line[:tok_end]
+        if (
+            not next_tok
+            or _COLON_METRIC_RE.match(next_tok)
+            or _LOG_HEADER_LINE_RE.match(next_line)
+            or _NEXT_LINE_METRIC_TAIL_RE.match(next_line)
+        ):
+            _flush_secret()
+            return secret_spans, i
+        if _STRICT_KV_ASSIGN_RE.match(next_tok):
+            if state == "query_key":
+                cand_key = ("".join(partial_key) + next_tok.partition("=")[0]).lower()
+                next_after_nl = (
+                    text[next_nl + 1 : next_nl + 2] if next_nl != -1 else ""
+                )
+                if (
+                    cand_key not in _WRAPPED_QUERY_SECRET_KEYS
+                    and "&" not in next_tok
+                    and next_after_nl != "&"
+                ):
+                    _flush_secret()
+                    return secret_spans, i
+            else:
+                _flush_secret()
+                return secret_spans, i
+        pos = nl_end
+
+    _flush_secret()
+    return secret_spans, pos
+
+
+def _redact_wrapped_url_query_secrets(text: str) -> str:
+    """Redact query-string runtime/OAuth tokens split across Rich/terminal line wraps in `http(s)://`/`ws(s)://` URLs."""
+    if not text or "\n" not in text or "://" not in text:
+        return text
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _WRAPPED_QUERY_URL_START_RE.search(text, pos)
+        if m is None:
+            break
+        url_spans, end_pos = _scan_wrapped_query_url_secret_spans(text, m.start())
+        if url_spans:
+            spans.extend(url_spans)
+        pos = max(end_pos, m.end())
+    if not spans:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    for s_start, s_end in spans:
+        if s_start < cursor:
+            continue
+        pieces.append(text[cursor:s_start])
+        pieces.append("[REDACTED]")
+        cursor = s_end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def _replace_colab_secret(match: re.Match[str]) -> str:
@@ -1167,6 +1396,14 @@ def _is_explicit_proxy_hostport(cand_host: str) -> bool:
     )
 
 
+def _is_numeric_explicit_proxy_hostport(cand_host: str) -> bool:
+    """Return True iff *cand_host* is an explicit proxy `host:port` with an ASCII-numeric port."""
+    if not _is_explicit_proxy_hostport(cand_host):
+        return False
+    port_s = _extract_host_port_suffix(cand_host)
+    return bool(port_s and port_s.isascii() and port_s.isdigit())
+
+
 def _is_portless_dotted_host(cand_host: str) -> bool:
     """Return True iff *cand_host* is a portless dotted/localhost/IPv6 host."""
     is_portless = (
@@ -1180,6 +1417,7 @@ def _find_proxy_host_after_at(
     *,
     host_match: Callable[[str], bool],
     min_at_pos: int = 0,
+    min_host_end: int = 0,
     skip_query_frag_email: bool = False,
 ) -> tuple[int, str]:
     """Return `(at_pos, cand_host)` for the effective proxy `@host[:port]` in *rest*, ignoring query/frag `@`."""
@@ -1198,6 +1436,8 @@ def _find_proxy_host_after_at(
             if rest[at_pos] != "@":
                 continue
             cand_host = _cand_host_after_at(rest, at_pos)
+            if at_pos + 1 + len(cand_host) <= min_host_end:
+                continue
             if skip_query_frag_email and _is_query_or_frag_email_userinfo(
                 rest[auth_host_start:at_pos], auth_host
             ):
@@ -1208,15 +1448,17 @@ def _find_proxy_host_after_at(
         auth_at = rest.rfind("@", min_at_pos, auth_end)
         if auth_at != -1:
             cand_host = _cand_host_after_at(rest, auth_at)
-            if host_match(cand_host):
+            if auth_at + 1 + len(cand_host) > min_host_end and host_match(cand_host):
                 return auth_at, cand_host
     return -1, ""
 
 
-def _extract_proxy_at_host(core: str) -> tuple[str, str]:
+def _extract_proxy_at_host(
+    core: str, *, allow_query_path_at: bool = True
+) -> tuple[str, str]:
     """Return `(before_at, cand_host)` for the proxy authority `@` in *core*, ignoring query/frag `@`."""
     auth_part = re.split(r"[/?#]", core, maxsplit=1)[0]
-    if len(auth_part) < len(core):
+    if allow_query_path_at and len(auth_part) < len(core):
         for at_pos in range(len(core) - 1, len(auth_part) - 1, -1):
             if core[at_pos] != "@":
                 continue
@@ -1232,23 +1474,43 @@ def _extract_proxy_at_host(core: str) -> tuple[str, str]:
     if "@" in auth_part:
         before_at, _sep, after_at = auth_part.rpartition("@")
         return before_at, after_at
+    if not allow_query_path_at and len(auth_part) < len(core):
+        return "", ""
     before_at, _sep, after_at = core.rpartition("@")
     return before_at, re.split(r"[/?#]", after_at, maxsplit=1)[0]
 
 
 def _joined_ends_with_explicit_proxy_hostport(
-    joined_core: str, *, min_at_pos: int = 0
+    joined_core: str,
+    *,
+    min_at_pos: int = 0,
+    min_host_end: int = 0,
+    require_numeric_port: bool = False,
 ) -> bool:
     """Return True iff *joined_core* ends in an explicit proxy `@host:port` (never portless host/email/metric)."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
     if m_pfx is None:
         return False
     rest = joined_core[m_pfx.end() :]
+    matcher = (
+        _is_numeric_explicit_proxy_hostport
+        if require_numeric_port
+        else _is_explicit_proxy_hostport
+    )
     at_pos, cand_host = _find_proxy_host_after_at(
-        rest, host_match=_is_explicit_proxy_hostport, min_at_pos=min_at_pos
+        rest,
+        host_match=matcher,
+        min_at_pos=min_at_pos,
+        min_host_end=min_host_end,
     )
     if at_pos == -1:
         return False
+    if not require_numeric_port:
+        port_s = _extract_host_port_suffix(cand_host)
+        if port_s and not (port_s.isascii() and port_s.isdigit()):
+            after_host = rest[at_pos + 1 + len(cand_host) :]
+            if after_host.startswith("/"):
+                return False
     auth_end = len(rest)
     for delim in ("/", "?", "#"):
         idx = rest.find(delim)
@@ -1277,7 +1539,7 @@ def _is_dotted_proxy_hostport(cand_host: str) -> bool:
 
 
 def _joined_ends_with_dotted_proxy_hostport(
-    joined_core: str, *, min_at_pos: int = 0
+    joined_core: str, *, min_at_pos: int = 0, min_host_end: int = 0
 ) -> bool:
     """Return True iff *joined_core* ends in an explicit dotted/localhost/IPv6 `@host:port`."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
@@ -1285,13 +1547,16 @@ def _joined_ends_with_dotted_proxy_hostport(
         return False
     rest = joined_core[m_pfx.end() :]
     at_pos, _cand_host = _find_proxy_host_after_at(
-        rest, host_match=_is_dotted_proxy_hostport, min_at_pos=min_at_pos
+        rest,
+        host_match=_is_dotted_proxy_hostport,
+        min_at_pos=min_at_pos,
+        min_host_end=min_host_end,
     )
     return at_pos != -1
 
 
 def _joined_ends_with_portless_dotted_proxy(
-    joined_core: str, *, min_at_pos: int = 0
+    joined_core: str, *, min_at_pos: int = 0, min_host_end: int = 0
 ) -> bool:
     """Return True iff *joined_core* ends in a portless dotted/localhost/IPv6 `@host`."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
@@ -1302,6 +1567,7 @@ def _joined_ends_with_portless_dotted_proxy(
         rest,
         host_match=_is_portless_dotted_host,
         min_at_pos=min_at_pos,
+        min_host_end=min_host_end,
         skip_query_frag_email=True,
     )
     return at_pos != -1
@@ -1332,18 +1598,65 @@ def _split_continuation_words(
     return ["".join(group) for group in _iter_continuation_word_groups(segs, seps)]
 
 
-def _is_forbidden_kv_token(word: str) -> bool:
+def _is_condition_or_scheme_kv_word(word: str) -> bool:
+    """Return True iff *word* is a `condition=...` tag or a KV whose value starts with a URI scheme."""
+    if not _KV_TOKEN_RE.match(word):
+        return False
+    _ql, core, _tr, _qr = _strip_url_candidate_affixes(word)
+    kv_key, _eq, kv_val = core.partition("=")
+    return kv_key.lower() == "condition" or bool(_SCHEME_PREFIX_RE.match(kv_val))
+
+
+def _has_intermediate_scalar_metric(
+    segs: Sequence[str], seps: Sequence[str] | None = None
+) -> bool:
+    """Return True iff *segs* contains an ML scalar metric (`key:val` or `key: val`) across continuations."""
+    if not segs:
+        return False
+    for idx, seg in enumerate(segs):
+        _ql, seg_core, _tr, _qr = _strip_url_candidate_affixes(seg)
+        if idx < len(segs) - 1 and _COLON_METRIC_RE.match(seg_core):
+            return True
+        if _FLOAT_COLON_METRIC_RE.match(seg_core):
+            return True
+        if (
+            seps is not None
+            and idx < len(segs) - 1
+            and idx < len(seps)
+            and (" " in seps[idx] or "\t" in seps[idx])
+            and _COLON_KEY_RE.match(seg)
+            and _SCALAR_NUM_RE.match(segs[idx + 1])
+        ):
+            return True
+    return False
+
+
+def _is_forbidden_kv_token(word: str, *, allow_quotes: bool = False) -> bool:
     """Return True iff *word* is a KV metric/config token (not a `=`-containing proxy password tail)."""
     if not _KV_TOKEN_RE.match(word):
         return False
     _ql, core, _tr, _qr = _strip_url_candidate_affixes(word)
+    kv_key, _eq, kv_val = core.partition("=")
+    if kv_key.lower() == "condition" or _SCHEME_PREFIX_RE.match(kv_val):
+        return True
     if "@" in core:
-        before_at, cand_host = _extract_proxy_at_host(core)
+        before_at, cand_host = _extract_proxy_at_host(
+            core, allow_query_path_at=allow_quotes
+        )
+        if not cand_host:
+            return True
         port_s = _extract_host_port_suffix(cand_host)
         if (
             port_s
             and port_s.isascii()
             and port_s.isdigit()
+            and _is_explicit_proxy_hostport(cand_host)
+        ):
+            return False
+        if (
+            allow_quotes
+            and port_s
+            and "/" not in core[len(before_at) + 1 :]
             and _is_explicit_proxy_hostport(cand_host)
         ):
             return False
@@ -1353,20 +1666,23 @@ def _is_forbidden_kv_token(word: str) -> bool:
 
 
 def _has_forbidden_kv_continuation(
-    segs: Sequence[str], seps: Sequence[str] | None = None
+    segs: Sequence[str],
+    seps: Sequence[str] | None = None,
+    *,
+    allow_quotes: bool = False,
 ) -> bool:
     for group in _iter_continuation_word_groups(segs, seps):
-        if _is_forbidden_kv_token("".join(group)):
+        if _is_forbidden_kv_token("".join(group), allow_quotes=allow_quotes):
             return True
         for idx, seg in enumerate(group):
-            if not _is_forbidden_kv_token(seg):
+            if not _is_forbidden_kv_token(seg, allow_quotes=allow_quotes):
                 continue
             tail_segs = group[idx + 1 :]
             if not tail_segs:
                 return True
             if any(_KV_TOKEN_RE.match(t) for t in tail_segs):
                 return True
-            if _is_forbidden_kv_token("".join(group[idx:])):
+            if _is_forbidden_kv_token("".join(group[idx:]), allow_quotes=allow_quotes):
                 return True
             if "@" not in seg and not (
                 seg.endswith("=") and tail_segs[0].startswith("@")
@@ -1375,18 +1691,25 @@ def _has_forbidden_kv_continuation(
                     "".join(group[idx:])
                 )
                 sub_cand_host = (
-                    _extract_proxy_at_host(sub_core)[1] if "@" in sub_core else ""
+                    _extract_proxy_at_host(sub_core, allow_query_path_at=allow_quotes)[1]
+                    if "@" in sub_core
+                    else ""
                 )
                 if not (
                     _is_dotted_proxy_hostport(sub_cand_host)
-                    and not _has_forbidden_email_continuation(tail_segs)
+                    and not _has_forbidden_email_continuation(
+                        tail_segs, allow_quotes=allow_quotes
+                    )
                 ):
                     return True
     return False
 
 
 def _has_forbidden_email_continuation(
-    segs: Sequence[str], seps: Sequence[str] | None = None
+    segs: Sequence[str],
+    seps: Sequence[str] | None = None,
+    *,
+    allow_quotes: bool = False,
 ) -> bool:
     for group in _iter_continuation_word_groups(segs, seps):
         _ql, word_core, _tr, _qr = _strip_url_candidate_affixes("".join(group))
@@ -1410,24 +1733,30 @@ def _has_forbidden_email_continuation(
                     break
                 if m_delim is not None:
                     break
-            if "@" in auth_tail or "=" in auth_tail or has_auth_kv:
+            if "=" in auth_tail or has_auth_kv:
                 return True
             _sub_ql, sub_core, _sub_tr, _sub_qr = _strip_url_candidate_affixes(
                 "".join(group[idx:])
             )
             sub_auth = re.split(r"[/?#]", sub_core, maxsplit=1)[0]
             cand_host = sub_auth.rpartition("@")[2]
-            if not _is_explicit_proxy_hostport(cand_host):
+            if "@" in auth_tail:
+                if not (allow_quotes and _is_dotted_proxy_hostport(cand_host)):
+                    return True
+            elif not _is_explicit_proxy_hostport(cand_host):
                 return True
     return False
 
 
 def _has_forbidden_continuation_token(
-    segs: Sequence[str], seps: Sequence[str] | None = None
+    segs: Sequence[str],
+    seps: Sequence[str] | None = None,
+    *,
+    allow_quotes: bool = False,
 ) -> bool:
     return _has_forbidden_kv_continuation(
-        segs, seps
-    ) or _has_forbidden_email_continuation(segs, seps)
+        segs, seps, allow_quotes=allow_quotes
+    ) or _has_forbidden_email_continuation(segs, seps, allow_quotes=allow_quotes)
 
 
 def _is_incomplete_at_host_url(seg: str, *, allow_quotes: bool = False) -> bool:
@@ -1519,27 +1848,52 @@ def _is_complete_url_refusing_join(
     else:
         s0_core = first_seg.rstrip(".,:;!?")
         s0_trail = first_seg[len(s0_core) :]
-    has_kv_next = _has_forbidden_kv_continuation(next_segs, next_seps)
+    has_kv_next = _has_forbidden_kv_continuation(
+        next_segs, next_seps, allow_quotes=allow_quotes
+    )
+    has_scalar_metric = _has_intermediate_scalar_metric(next_segs, next_seps)
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(s0_core)
     if m_pfx is None:
-        ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(joined_core)
-        return bool(has_kv_next and not ends_explicit_proxy)
+        ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(
+            joined_core, require_numeric_port=not allow_quotes
+        )
+        return bool(has_scalar_metric or (has_kv_next and not ends_explicit_proxy))
     first_rest = s0_core[m_pfx.end() :]
     first_auth = re.split(r"[/?#]", first_rest, maxsplit=1)[0]
     has_at_in_next = any("@" in seg for seg in next_segs)
-    min_at_pos = (
-        len(first_rest)
-        if (
-            "@" in s0_core
-            and (has_at_in_next or any(ch in first_rest for ch in ("/", "?", "#")))
-        )
-        else 0
+    first_has_delim = any(ch in first_rest for ch in ("/", "?", "#"))
+    lead_is_space_free = " " not in lead_sep and "\t" not in lead_sep
+    cont_is_space_free = lead_is_space_free and (
+        next_seps is None
+        or not any(" " in sep or "\t" in sep for sep in next_seps)
     )
+    if "@" in s0_core and has_at_in_next:
+        min_at_pos = len(first_rest)
+        min_host_end = 0
+    elif "@" in s0_core and first_has_delim:
+        if cont_is_space_free:
+            min_at_pos = len(first_auth)
+            min_host_end = len(first_rest) + len(s0_trail)
+        else:
+            min_at_pos = len(first_rest)
+            min_host_end = 0
+    else:
+        min_at_pos = 0
+        min_host_end = 0
     ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(
-        joined_core, min_at_pos=min_at_pos
+        joined_core, min_at_pos=min_at_pos, min_host_end=min_host_end
+    )
+    ends_numeric_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(
+        joined_core,
+        min_at_pos=min_at_pos,
+        min_host_end=min_host_end,
+        require_numeric_port=True,
+    )
+    ends_allowed_proxy = (
+        ends_explicit_proxy if allow_quotes else ends_numeric_explicit_proxy
     )
     ends_portless_dotted = _joined_ends_with_portless_dotted_proxy(
-        joined_core, min_at_pos=min_at_pos
+        joined_core, min_at_pos=min_at_pos, min_host_end=min_host_end
     )
     s0_is_incomplete_cred_prefix = (
         "@" not in s0_core
@@ -1549,18 +1903,21 @@ def _is_complete_url_refusing_join(
     )
     if (
         has_kv_next
-        and not ends_explicit_proxy
+        and not ends_allowed_proxy
         and not (s0_is_incomplete_cred_prefix and ends_portless_dotted)
     ):
         return True
-    has_email_next = _has_forbidden_email_continuation(next_segs, next_seps)
+    has_email_next = _has_forbidden_email_continuation(
+        next_segs, next_seps, allow_quotes=allow_quotes
+    )
     has_forbidden_next = has_kv_next or has_email_next
-    next_has_raw_kv = any(
-        _KV_TOKEN_RE.match(tok)
-        for tok in (*next_segs, *_split_continuation_words(next_segs, next_seps))
+    next_words = (*next_segs, *_split_continuation_words(next_segs, next_seps))
+    next_has_raw_kv = any(_KV_TOKEN_RE.match(tok) for tok in next_words)
+    next_has_condition_or_scheme_kv = any(
+        _is_condition_or_scheme_kv_word(tok) for tok in next_words
     )
     ends_dotted_proxy = _joined_ends_with_dotted_proxy_hostport(
-        joined_core, min_at_pos=min_at_pos
+        joined_core, min_at_pos=min_at_pos, min_host_end=min_host_end
     )
     if "@" in s0_core:
         if first_auth.startswith("[REDACTED]@"):
@@ -1595,15 +1952,20 @@ def _is_complete_url_refusing_join(
                 )
             )
             has_standalone_kv_seg = any(
-                _KV_TOKEN_RE.match(seg) and "@" not in seg for seg in next_segs
+                _KV_TOKEN_RE.match(seg)
+                and "@" not in seg
+                and not (
+                    allow_quotes
+                    and ends_dotted_proxy
+                    and not _KV_SCALAR_METRIC_RE.match(seg)
+                    and not _is_condition_or_scheme_kv_word(seg)
+                    and any("@" in g_seg for g_seg in grp)
+                )
+                for grp in _iter_continuation_word_groups(next_segs, next_seps)
+                for seg in grp
             )
             has_blocking_kv = has_kv_next or (
                 has_standalone_kv_seg and not s0_is_incomplete_host
-            )
-            lead_is_space_free = " " not in lead_sep and "\t" not in lead_sep
-            cont_is_space_free = lead_is_space_free and (
-                next_seps is None
-                or not any(" " in sep or "\t" in sep for sep in next_seps)
             )
             cont_before_last_at = (
                 _extract_proxy_at_host("".join(next_segs))[0] if has_at_in_next else ""
@@ -1627,10 +1989,19 @@ def _is_complete_url_refusing_join(
                     and ":" in "".join(next_segs[: first_space_idx + 1])
                 )
             )
-            has_leading_colon_metric = bool(
-                len(next_segs) >= 2
-                and _COLON_METRIC_RE.match(next_segs[0])
-                and not ends_dotted_proxy
+            _ep_at, _ep_host = _find_proxy_host_after_at(
+                joined_core[m_pfx.end() :],
+                host_match=(
+                    _is_explicit_proxy_hostport
+                    if allow_quotes
+                    else _is_numeric_explicit_proxy_hostport
+                ),
+                min_at_pos=min_at_pos,
+                min_host_end=min_host_end,
+            )
+            _ep_port = _extract_host_port_suffix(_ep_host) if _ep_at != -1 else ""
+            ends_invalid_port_proxy = bool(
+                _ep_port and not _is_valid_port_number(_ep_port)
             )
             can_extend_wrapped_email_user = bool(
                 not s0_has_cred_colon
@@ -1641,11 +2012,11 @@ def _is_complete_url_refusing_join(
                 and lead_is_space_free
                 and (":" in cont_before_last_at or s0_trail.startswith(":"))
                 and not has_forbidden_next
-                and not has_leading_colon_metric
+                and not has_scalar_metric
                 and (
                     (
                         cont_is_space_free
-                        and (ends_explicit_proxy or ends_portless_dotted)
+                        and (ends_allowed_proxy or ends_portless_dotted)
                         and (
                             not next_has_raw_kv
                             or (s0_trail.startswith(":") and ends_dotted_proxy)
@@ -1661,6 +2032,7 @@ def _is_complete_url_refusing_join(
             )
             can_extend_at_in_password = bool(
                 has_at_in_next
+                and not has_scalar_metric
                 and (
                     can_extend_wrapped_email_user
                     or (
@@ -1671,21 +2043,35 @@ def _is_complete_url_refusing_join(
                         )
                         and (
                             (
-                                ends_explicit_proxy
+                                ends_allowed_proxy
                                 and not has_email_next
                                 and (
                                     not has_blocking_kv
                                     or (allow_quotes and s0_is_incomplete_host)
                                 )
-                                and not has_leading_colon_metric
                                 and (
                                     not s0_looks_complete_host
-                                    or not next_has_raw_kv
                                     or (
-                                        ends_dotted_proxy
+                                        not next_has_raw_kv
+                                        and (
+                                            ends_dotted_proxy
+                                            or (not s0_port and not s0_has_path)
+                                            or not s0_has_cred_colon
+                                            or ends_invalid_port_proxy
+                                        )
+                                    )
+                                    or (
+                                        not next_has_condition_or_scheme_kv
                                         and s0_has_cred_colon
                                         and not s0_port
                                         and not s0_has_path
+                                        and (
+                                            ends_dotted_proxy
+                                            or (
+                                                allow_quotes
+                                                and ends_numeric_explicit_proxy
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1694,6 +2080,7 @@ def _is_complete_url_refusing_join(
                                 and not _has_forbidden_email_continuation(
                                     next_segs[:-1],
                                     next_seps[:-1] if next_seps is not None else None,
+                                    allow_quotes=allow_quotes,
                                 )
                                 and s0_has_invalid_port_tail
                                 and ends_portless_dotted
@@ -1701,6 +2088,19 @@ def _is_complete_url_refusing_join(
                         )
                     )
                 )
+            )
+            can_extend_boundary_at = bool(
+                not has_at_in_next
+                and s0_has_path
+                and cont_is_space_free
+                and (
+                    s0_has_cred_colon
+                    or s0_has_post_at_colon
+                    or s0_has_invalid_port_tail
+                )
+                and not has_forbidden_next
+                and not has_scalar_metric
+                and ends_allowed_proxy
             )
             next_joined = "".join(next_segs)
             next_port_tail = (
@@ -1718,26 +2118,29 @@ def _is_complete_url_refusing_join(
             )
             if (
                 not can_extend_at_in_password
+                and not can_extend_boundary_at
                 and not can_extend_port_tail
                 and (
                     _HOST_LIKE_RE.match(s0_host)
                     or _HOST_WITH_PORT_RE.match(s0_host)
                     or _HOST_WITH_ANY_PORT_RE.match(s0_host)
                     or has_forbidden_next
-                    or not ends_explicit_proxy
+                    or has_scalar_metric
+                    or not ends_allowed_proxy
                 )
             ):
                 return True
     if "@" not in s0_core and (
         _HOST_LIKE_RE.match(first_auth) or _HOSTPORT_RE.match(first_auth)
     ):
-        if has_forbidden_next:
+        if has_forbidden_next or has_scalar_metric:
             return True
         joined_rest = joined_core[m_pfx.end() :]
         joined_at, joined_cand_host = _find_proxy_host_after_at(
             joined_rest,
             host_match=_is_portless_dotted_host,
             min_at_pos=min_at_pos,
+            min_host_end=min_host_end,
             skip_query_frag_email=True,
         )
         ends_ipv6_proxy = bool(
@@ -1745,7 +2148,7 @@ def _is_complete_url_refusing_join(
             and joined_at != -1
             and joined_cand_host.startswith("[")
         )
-        if not ends_explicit_proxy and not (
+        if not ends_allowed_proxy and not (
             ends_ipv6_proxy
             and not _HOST_LIKE_RE.match(first_auth)
             and not _DOTTED_HOSTPORT_RE.match(first_auth)
@@ -1753,7 +2156,8 @@ def _is_complete_url_refusing_join(
             return True
         first_has_path = any(ch in first_rest for ch in ("/", "?", "#"))
         if next_has_raw_kv and (
-            first_has_path
+            next_has_condition_or_scheme_kv
+            or first_has_path
             or (
                 (
                     _HOST_LIKE_RE.match(first_auth)
@@ -1850,9 +2254,10 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
                     break_check_0(
                         [*next_from_0, *port_tail_segs],
                         [*next_seps_0, *port_tail_seps],
+                        allow_quotes=True,
                     )
                     if port_tail_segs
-                    else break_check_0(next_from_0, next_seps_0)
+                    else break_check_0(next_from_0, next_seps_0, allow_quotes=True)
                 )
                 if best is not None and (not has_later_cont or forbidden_break_0):
                     break
@@ -1877,9 +2282,12 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
                     break_check_b(
                         [*next_from_best, *port_tail_segs],
                         [*next_seps_best, *port_tail_seps],
+                        allow_quotes=True,
                     )
                     if port_tail_segs
-                    else break_check_b(next_from_best, next_seps_best)
+                    else break_check_b(
+                        next_from_best, next_seps_best, allow_quotes=True
+                    )
                 )
                 if not has_later_cont or forbidden_break_b:
                     break
@@ -2192,6 +2600,8 @@ def _redact_colab_secrets(text: str | None) -> str:
         )
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
+    if "\n" in redacted and "://" in redacted:
+        redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
     return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
@@ -2377,14 +2787,88 @@ def _is_new_reconcile_error(diag_lower: str) -> bool:
     )
 
 
-def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
-    if not sess_name:
-        return False
-    target = (
+def _effective_state_file_path(state_file: Path | None) -> Path:
+    return (
         state_file
         if state_file is not None
         else (Path.home() / ".config" / "colab-cli" / "sessions.json")
     )
+
+
+def _sandbox_lock_path_for_state(state_file: Path | None) -> Path:
+    return Path(f"{_effective_state_file_path(state_file)}.sandbox.lock")
+
+
+@contextlib.contextmanager
+def _acquire_state_sandbox_lock(state_file: Path | None) -> Iterator[None]:
+    """Serialize session precheck + `colab new` + endpoint capture on `<state_file>.sandbox.lock`.
+
+    Uses a distinct sidecar file rather than `<state_file>.lock`, which `google-colab-cli`
+    owns as an SQLite-backed `filelock.ReadWriteLock`. Opens a fresh fd per acquisition so
+    `fcntl.flock(LOCK_EX)` serializes both multi-process and multi-thread contention.
+    """
+    if fcntl is None:
+        yield
+        return
+    lock_path = _sandbox_lock_path_for_state(state_file)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        yield
+        return
+    fd: int | None = None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+        logger.warning(
+            "Could not acquire Colab sandbox sidecar lock %s (%s); continuing without lock",
+            lock_path,
+            exc,
+        )
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+        yield
+        return
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_state_file_session_keys(state_file: Path | None) -> set[str]:
+    """Return session names and recorded endpoints present in `colab-cli`'s `sessions.json`."""
+    target = _effective_state_file_path(state_file)
+    try:
+        if not target.is_file():
+            return set()
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    entries = data.get("sessions") if isinstance(data.get("sessions"), dict) else data
+    keys: set[str] = set()
+    for k, v in entries.items():
+        if isinstance(k, str) and k:
+            keys.add(k)
+        if isinstance(v, dict):
+            ep = v.get("endpoint")
+            if isinstance(ep, str) and ep.strip():
+                keys.add(ep.strip())
+    return keys
+
+
+def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
+    if not sess_name:
+        return False
+    target = _effective_state_file_path(state_file)
     try:
         if not target.is_file():
             return False
@@ -2940,7 +3424,11 @@ def _finalize_colab_cli_state_unlocked(state: _ColabCleanupState) -> None:
     for sf_path in list(ephem_candidates):
         if sf_path in pending_sf_refs:
             continue
-        for p in (sf_path, Path(f"{sf_path}.lock")):
+        for p in (
+            sf_path,
+            Path(f"{sf_path}.lock"),
+            Path(f"{sf_path}.sandbox.lock"),
+        ):
             try:
                 if p.exists():
                     p.unlink()
@@ -3697,7 +4185,11 @@ class ColabCliSandbox:
         for sf_path in list(ephem_candidates):
             if sf_path in pending_sf_refs:
                 continue
-            for p in (sf_path, Path(f"{sf_path}.lock")):
+            for p in (
+                sf_path,
+                Path(f"{sf_path}.lock"),
+                Path(f"{sf_path}.sandbox.lock"),
+            ):
                 try:
                     if p.exists():
                         p.unlink()
@@ -4200,7 +4692,11 @@ class ColabCliSandbox:
                         and self._state_file is not None
                         and self._ephemeral_state_file
                     ):
-                        for p in (self._state_file, Path(f"{self._state_file}.lock")):
+                        for p in (
+                            self._state_file,
+                            Path(f"{self._state_file}.lock"),
+                            Path(f"{self._state_file}.sandbox.lock"),
+                        ):
                             try:
                                 if p.exists():
                                     p.unlink()
@@ -4264,87 +4760,121 @@ class ColabCliSandbox:
             )
             last_detail = ""
             for shape_idx, use_high_mem in enumerate(shape_attempts):
-                pre_entries = self._list_session_entries()
-                if (
-                    pre_entries is None
-                    and idx == 0
-                    and shape_idx == 0
-                    and attach_probe_entries is not None
-                ):
-                    pre_entries = list(attach_probe_entries)
-                if pre_entries is not None and any(
-                    sess_name in (name, ep) for name, ep, _hw in pre_entries
-                ):
-                    logger.warning(
-                        "Colab session %s already exists in store before `colab new`; "
-                        "rotating to a fresh session name to avoid overwriting it.",
-                        sess_name,
-                    )
-                    sess_name = self._fresh_session_name(
-                        exclude={
-                            tok
-                            for name, ep, _hw in pre_entries
-                            for tok in (name, ep)
-                            if tok
-                        }
-                    )
-
-                # Clear any stale endpoint recorded from an earlier reconciled attempt
-                # before provisioning a fresh VM under `sess_name`.
-                self._session_endpoints.pop(sess_name, None)
-
-                new_args = ["new", "-s", sess_name]
-                if hw_kind == "gpu" and hw_val:
-                    new_args.extend(["--gpu", hw_val])
-                elif hw_kind == "tpu" and hw_val:
-                    new_args.extend(["--tpu", hw_val])
-                if use_high_mem:
-                    new_args.append("--high-mem")
-
                 registered_active = False
                 reconciled_attempt = False
                 timed_out_attempt = False
                 lower_attempt = ""
                 cp_new: subprocess.CompletedProcess[str] | None = None
-                try:
-                    try:
-                        cp_new = self._run_colab(new_args, timeout_sec=180)
-                    except subprocess.TimeoutExpired:
-                        with _defer_sigterm_exit():
-                            reusable = self._reconcile_timed_out_allocation(
-                                sess_name,
-                                pre_entries,
-                                requested_hw=hw_val or "CPU",
+                with _acquire_state_sandbox_lock(self._state_file):
+                    pre_entries = self._list_session_entries()
+                    if (
+                        pre_entries is None
+                        and idx == 0
+                        and shape_idx == 0
+                        and attach_probe_entries is not None
+                    ):
+                        pre_entries = list(attach_probe_entries)
+                    pre_state_keys = _read_state_file_session_keys(self._state_file)
+                    if (
+                        pre_entries is not None
+                        and any(
+                            sess_name in (name, ep)
+                            for name, ep, _hw in pre_entries
+                        )
+                    ) or sess_name in pre_state_keys:
+                        logger.warning(
+                            "Colab session %s already exists in store before `colab new`; "
+                            "rotating to a fresh session name to avoid overwriting it.",
+                            sess_name,
+                        )
+                        exclude_names: set[str] = {sess_name, *pre_state_keys}
+                        if pre_entries is not None:
+                            exclude_names.update(
+                                tok
+                                for name, ep, _hw in pre_entries
+                                for tok in (name, ep)
+                                if tok
                             )
-                            if not reusable:
-                                sess_name = self._fresh_session_name()
-                            reconciled_attempt = True
-                            timed_out_attempt = True
-                    if not timed_out_attempt:
-                        assert cp_new is not None
-                        if cp_new.returncode == 0:
+                        sess_name = self._fresh_session_name(exclude=exclude_names)
+
+                    # Clear any stale endpoint recorded from an earlier reconciled attempt
+                    # before provisioning a fresh VM under `sess_name`.
+                    self._session_endpoints.pop(sess_name, None)
+
+                    new_args = ["new", "-s", sess_name]
+                    if hw_kind == "gpu" and hw_val:
+                        new_args.extend(["--gpu", hw_val])
+                    elif hw_kind == "tpu" and hw_val:
+                        new_args.extend(["--tpu", hw_val])
+                    if use_high_mem:
+                        new_args.append("--high-mem")
+
+                    try:
+                        try:
+                            cp_new = self._run_colab(new_args, timeout_sec=180)
+                        except subprocess.TimeoutExpired:
                             with _defer_sigterm_exit():
-                                self._active_session = sess_name
-                                self._owns_session = True
-                                registered_active = True
-                                if sess_name not in self._provisioned_sessions:
-                                    self._provisioned_sessions.append(sess_name)
-                                self._allocated_hardware = hw_val or "CPU"
-                                self._capture_session_endpoint(
-                                    sess_name, query_cli_fallback=True
-                                )
-                                logger.info(
-                                    "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
+                                reusable = self._reconcile_timed_out_allocation(
                                     sess_name,
-                                    self._allocated_hardware,
-                                    use_high_mem,
+                                    pre_entries,
+                                    requested_hw=hw_val or "CPU",
                                 )
-                        else:
-                            with _defer_sigterm_exit():
-                                last_detail = _combine_colab_diag(
-                                    cp_new.stdout, cp_new.stderr, max_chars=800
-                                )
-                                lower_attempt = last_detail.lower()
+                                if not reusable:
+                                    sess_name = self._fresh_session_name()
+                                reconciled_attempt = True
+                                timed_out_attempt = True
+                        if not timed_out_attempt:
+                            assert cp_new is not None
+                            if cp_new.returncode == 0:
+                                with _defer_sigterm_exit():
+                                    self._active_session = sess_name
+                                    self._owns_session = True
+                                    registered_active = True
+                                    if sess_name not in self._provisioned_sessions:
+                                        self._provisioned_sessions.append(sess_name)
+                                    self._allocated_hardware = hw_val or "CPU"
+                                    self._capture_session_endpoint(
+                                        sess_name, query_cli_fallback=True
+                                    )
+                                    logger.info(
+                                        "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
+                                        sess_name,
+                                        self._allocated_hardware,
+                                        use_high_mem,
+                                    )
+                            else:
+                                with _defer_sigterm_exit():
+                                    last_detail = _combine_colab_diag(
+                                        cp_new.stdout, cp_new.stderr, max_chars=800
+                                    )
+                                    lower_attempt = last_detail.lower()
+                                    pre_has_sess = bool(
+                                        pre_entries is not None
+                                        and any(
+                                            sess_name in (name, ep)
+                                            for name, ep, _hw in pre_entries
+                                        )
+                                    )
+                                    should_reconcile = _is_new_reconcile_error(
+                                        lower_attempt
+                                    ) or (
+                                        not pre_has_sess
+                                        and _state_file_has_session(
+                                            self._state_file, sess_name
+                                        )
+                                    )
+                                    if should_reconcile:
+                                        reusable = self._reconcile_timed_out_allocation(
+                                            sess_name,
+                                            pre_entries,
+                                            requested_hw=hw_val or "CPU",
+                                        )
+                                        if not reusable:
+                                            sess_name = self._fresh_session_name()
+                                    reconciled_attempt = True
+                    except BaseException:
+                        with _defer_sigterm_exit():
+                            if not registered_active and not reconciled_attempt:
                                 pre_has_sess = bool(
                                     pre_entries is not None
                                     and any(
@@ -4352,74 +4882,47 @@ class ColabCliSandbox:
                                         for name, ep, _hw in pre_entries
                                     )
                                 )
-                                should_reconcile = _is_new_reconcile_error(
-                                    lower_attempt
-                                ) or (
-                                    not pre_has_sess
-                                    and _state_file_has_session(
+                                pre_eps = (
+                                    {ep for _name, ep, _hw in pre_entries}
+                                    if pre_entries is not None
+                                    else set()
+                                )
+                                refuse_unverified_named = bool(
+                                    pre_entries is None
+                                    and sess_name == self.config.session_name
+                                    and not self._ephemeral_state_file
+                                )
+                                if not pre_has_sess and _state_file_has_session(
+                                    self._state_file, sess_name
+                                ):
+                                    ep = _read_session_endpoint_from_state_file(
                                         self._state_file, sess_name
                                     )
-                                )
-                                if should_reconcile:
-                                    reusable = self._reconcile_timed_out_allocation(
-                                        sess_name,
-                                        pre_entries,
-                                        requested_hw=hw_val or "CPU",
-                                    )
-                                    if not reusable:
-                                        sess_name = self._fresh_session_name()
-                                reconciled_attempt = True
-                except BaseException:
-                    with _defer_sigterm_exit():
-                        if not registered_active and not reconciled_attempt:
-                            pre_has_sess = bool(
-                                pre_entries is not None
-                                and any(
-                                    sess_name in (name, ep)
-                                    for name, ep, _hw in pre_entries
-                                )
-                            )
-                            pre_eps = (
-                                {ep for _name, ep, _hw in pre_entries}
-                                if pre_entries is not None
-                                else set()
-                            )
-                            refuse_unverified_named = bool(
-                                pre_entries is None
-                                and sess_name == self.config.session_name
-                                and not self._ephemeral_state_file
-                            )
-                            if not pre_has_sess and _state_file_has_session(
-                                self._state_file, sess_name
-                            ):
-                                ep = _read_session_endpoint_from_state_file(
-                                    self._state_file, sess_name
-                                )
-                                if not refuse_unverified_named and not (
-                                    ep and ep in pre_eps
-                                ):
-                                    if ep:
-                                        self._session_endpoints[sess_name] = ep
-                                    self._record_pending_stop(sess_name)
-                            elif not pre_has_sess:
-                                reconcile_done = False
-                                try:
-                                    self._reconcile_timed_out_allocation(
-                                        sess_name,
-                                        pre_entries,
-                                        requested_hw=hw_val or "CPU",
-                                    )
-                                    reconcile_done = True
-                                except BaseException:
-                                    if not reconcile_done and not refuse_unverified_named:
-                                        ep = _read_session_endpoint_from_state_file(
-                                            self._state_file, sess_name
+                                    if not refuse_unverified_named and not (
+                                        ep and ep in pre_eps
+                                    ):
+                                        if ep:
+                                            self._session_endpoints[sess_name] = ep
+                                        self._record_pending_stop(sess_name)
+                                elif not pre_has_sess:
+                                    reconcile_done = False
+                                    try:
+                                        self._reconcile_timed_out_allocation(
+                                            sess_name,
+                                            pre_entries,
+                                            requested_hw=hw_val or "CPU",
                                         )
-                                        if not (ep and ep in pre_eps):
-                                            if ep:
-                                                self._session_endpoints[sess_name] = ep
-                                            self._record_pending_stop(sess_name)
-                    raise
+                                        reconcile_done = True
+                                    except BaseException:
+                                        if not reconcile_done and not refuse_unverified_named:
+                                            ep = _read_session_endpoint_from_state_file(
+                                                self._state_file, sess_name
+                                            )
+                                            if not (ep and ep in pre_eps):
+                                                if ep:
+                                                    self._session_endpoints[sess_name] = ep
+                                                self._record_pending_stop(sess_name)
+                        raise
 
                 if timed_out_attempt:
                     last_detail = f"colab new timed out after 180s (high_mem={use_high_mem})"

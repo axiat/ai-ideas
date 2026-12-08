@@ -3974,3 +3974,192 @@ def test_r12_p1_5_statusless_structured_error_rc0_clean_dirty_parity(
                 stdout=out, stderr="", returncode=0, capture_dir=cap
             )
             assert outcome.text == expected_text, (label, obj, outcome)
+
+
+def test_r13_p1_4_and_7_ascii_2xx_codes_and_nested_detail_six_path_parity(
+    tmp_path: Path,
+) -> None:
+    """R13-P1-4 & R13-P1-7: ASCII HTTP 2xx string codes stay OK; nested `detail` triggers across all 6 paths."""
+    from co_scientist.llm.cli_backend.base import CliBackendError, CliRetryableError
+    from co_scientist.llm.retry import CliRetryPolicy, backoff_seconds
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.24')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "cap_txt_r13"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": False}), encoding="utf-8"
+    )
+    cap_stream = tmp_path / "cap_stream_r13"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # R13-P1-4: ASCII 0 / 2xx string codes (including leading `+`, zero-padding, whitespace)
+    # MUST match integer 2xx (`OK`), while fullwidth digits and non-2xx codes stay rejected.
+    for ok_code in (
+        200,
+        202,
+        299,
+        "0",
+        "00",
+        "+0",
+        "+00",
+        "200",
+        "202",
+        "203",
+        "206",
+        "299",
+        " 202 ",
+        "+200",
+        "+299",
+        "0202",
+        "0" * 5000,
+    ):
+        raw = json.dumps({"response": "", "code": ok_code})
+        outcome = provider.parse_outcome(
+            stdout=raw, stderr="", returncode=0, capture_dir=cap_txt
+        )
+        assert outcome.text == "", (ok_code, outcome)
+
+    for bad_code in (
+        "\uff12\uff10\uff10",
+        "\uff12\uff10\uff12",
+        "+\uff12\uff10\uff10",
+        "199",
+        "300",
+        "400",
+        "-0",
+        "-200",
+        "+",
+        "200.0",
+        "2" + "0" * 5000,
+    ):
+        raw = json.dumps({"response": "", "code": bad_code})
+        with pytest.raises(CliBackendError) as exc_bad:
+            provider.parse_outcome(
+                stdout=raw, stderr="", returncode=0, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_bad.value, CliRetryableError), (
+            bad_code,
+            str(exc_bad.value),
+        )
+
+    # R13-P1-7: Nested `detail` (dict, JSON-encoded string, plain string) MUST raise
+    # CliRetryableError (30s) across ALL 6 paths (clean/dirty x json/stream/jmode-ev).
+    detail_retry_objs: list[dict[str, Any]] = [
+        {
+            "response": "",
+            "detail": {
+                "status": "RESOURCE_EXHAUSTED",
+                "code": 429,
+                "retryable": True,
+            },
+        },
+        {
+            "response": "",
+            "detail": json.dumps(
+                {"status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}
+            ),
+        },
+        {
+            "response": "",
+            "detail": "RESOURCE_EXHAUSTED: 429 Too Many Requests",
+        },
+    ]
+    for obj in detail_retry_objs:
+        raw = json.dumps(obj)
+        ev = json.dumps({"event": "result", "result": obj})
+        for label, cap, out in (
+            ("json-clean", cap_txt, raw),
+            ("json-dirty", cap_txt, raw + " cleanup"),
+            ("stream-clean", cap_stream, ev),
+            ("stream-dirty", cap_stream, ev + " cleanup"),
+            ("jmode-ev-clean", cap_txt, ev),
+            ("jmode-ev-dirty", cap_txt, ev + " cleanup"),
+        ):
+            with pytest.raises(CliRetryableError) as exc_det:
+                provider.parse_outcome(
+                    stdout=out, stderr="", returncode=0, capture_dir=cap
+                )
+            assert (
+                backoff_seconds(1, str(exc_det.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            ), (label, obj, str(exc_det.value))
+
+    # Bare stream result with `detail` only (dict, JSON string, plain string) across
+    # both stream-json and JSON mode (clean/dirty) and even after a stale SUCCESS event.
+    for bare_detail in (
+        {"status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
+        json.dumps({"status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}),
+        "RESOURCE_EXHAUSTED: 429 Too Many Requests",
+    ):
+        bare_ev = json.dumps({"event": "result", "result": {"detail": bare_detail}})
+        for label, cap, out in (
+            ("stream-clean", cap_stream, bare_ev),
+            ("stream-dirty", cap_stream, bare_ev + " cleanup"),
+            ("jmode-ev-clean", cap_txt, bare_ev),
+            ("jmode-ev-dirty", cap_txt, bare_ev + " cleanup"),
+            (
+                "stream-after-stale-success",
+                cap_stream,
+                '{"event":"result","result":{"status":"SUCCESS","response":"stale"}}\n'
+                + bare_ev,
+            ),
+        ):
+            with pytest.raises(CliRetryableError) as exc_bare:
+                provider.parse_outcome(
+                    stdout=out, stderr="", returncode=0, capture_dir=cap
+                )
+            assert (
+                backoff_seconds(1, str(exc_bare.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            ), (label, bare_detail, str(exc_bare.value))
+
+    # Terminal `detail` payloads (explicit `retryable:false` / 400 INVALID_ARGUMENT)
+    # MUST raise non-retryable CliBackendError across clean/dirty paths.
+    for term_detail in (
+        {"status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": False},
+        json.dumps({"status": "INVALID_ARGUMENT", "code": 400, "retryable": False}),
+        "INVALID_ARGUMENT: 400 Bad Request",
+    ):
+        raw_t = json.dumps({"response": "", "detail": term_detail})
+        for suffix in ("", " cleanup"):
+            with pytest.raises(CliBackendError) as exc_term_d:
+                provider.parse_outcome(
+                    stdout=raw_t + suffix,
+                    stderr="",
+                    returncode=0,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_term_d.value, CliRetryableError), (
+                term_detail,
+                suffix,
+                str(exc_term_d.value),
+            )
+
+    # Warning-only `detail` and benign metadata `detail` MUST remain non-triggering (`OK` on rc=0).
+    for benign_detail in (
+        {"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
+        {"level": "warn", "message": "rate limit approaching"},
+        "WARNING: RESOURCE_EXHAUSTED 429 Too Many Requests",
+        json.dumps({"severity": "WARNING", "code": 429}),
+        'AGY_ERROR: {"severity":"WARNING","status":"RESOURCE_EXHAUSTED"}',
+        {"model": "gemini", "latency_ms": 120},
+        json.dumps({"model": "gemini", "latency_ms": 120}),
+        {"status": "OK", "code": "202"},
+        "completed in 120ms",
+    ):
+        raw_b = json.dumps({"response": "", "detail": benign_detail})
+        ev_b = json.dumps({"event": "result", "result": {"response": "", "detail": benign_detail}})
+        for label, out in (("json-clean", raw_b), ("jmode-ev-clean", ev_b)):
+            res_b = provider.parse_outcome(
+                stdout=out, stderr="", returncode=0, capture_dir=cap_txt
+            )
+            assert res_b.text == "", (label, benign_detail, res_b)

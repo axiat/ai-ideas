@@ -1394,8 +1394,18 @@ def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
             return True
     elif isinstance(code, str):
         cs = code.strip().lower()
-        if cs and cs not in ("0", "200", "201", "204", "ok", "success"):
-            return True
+        if cs and cs not in ("ok", "success"):
+            is_ok_num = False
+            if cs.isascii():
+                num_part = cs[1:] if cs.startswith("+") else cs
+                if num_part.isdigit():
+                    trimmed = num_part.lstrip("0") or "0"
+                    if len(trimmed) <= 3:
+                        n = int(trimmed)
+                        if n == 0 or 200 <= n < 300:
+                            is_ok_num = True
+            if not is_ok_num:
+                return True
     reason = target.get("reason")
     if isinstance(reason, str):
         rs = reason.strip().lower()
@@ -1404,10 +1414,90 @@ def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
     return False
 
 
+def _has_structured_err_detail(val: Any, *, depth: int = 0) -> bool:
+    """Return True iff nested `detail` carries a non-warning structured or synthesized error signal."""
+    if depth > 4 or val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, dict):
+        if _is_non_error_log_only_err_meta(val, depth=depth):
+            return False
+        status_up = str(val.get("status") or "").strip().upper()
+        if status_up in _NON_ERROR_RESULT_STATUSES:
+            return False
+        if status_up in _ERROR_RESULT_STATUSES:
+            return True
+        if isinstance(val.get("retryable"), bool) or _has_structured_err_code_or_reason(val):
+            return True
+        raw_err = val.get("error")
+        if isinstance(raw_err, str):
+            if raw_err.strip() and not _is_warning_string(raw_err, depth=depth + 1):
+                return True
+        elif isinstance(raw_err, dict):
+            if raw_err and not _is_non_error_log_only_err_meta(raw_err, depth=depth + 1):
+                return True
+        elif raw_err and not isinstance(raw_err, bool):
+            return True
+        if "detail" in val and _has_structured_err_detail(val.get("detail"), depth=depth + 1):
+            return True
+        msg = val.get("message")
+        if isinstance(msg, str) and msg.strip() and not _is_warning_string(msg, depth=depth + 1):
+            synth = _synthesize_text_err_meta(msg)
+            if isinstance(synth, dict) and (
+                _is_transient_err_identity(synth)
+                or _is_terminal_client_err_identity(synth)
+                or _is_print_timeout_meta(synth)
+            ):
+                return True
+        return False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or _is_warning_string(s, depth=depth):
+            return False
+        probe = s
+        if "AGY_ERROR" in s:
+            blocks = _scan_agy_error_blocks(s, anchored=False)
+            non_log_blocks = [
+                blk
+                for blk in blocks
+                if not (
+                    isinstance(blk[3], dict)
+                    and _is_non_error_log_only_err_meta(blk[3], depth=depth + 1)
+                )
+            ]
+            if _has_actionable_agy_error(non_log_blocks, empty_output=False):
+                return True
+            if blocks and not non_log_blocks:
+                rem: list[str] = []
+                cur = 0
+                for b_start, b_end, _raw, _pd in blocks:
+                    rem.append(s[cur:b_start])
+                    cur = b_end
+                rem.append(s[cur:])
+                probe = "".join(rem).strip()
+            else:
+                probe = _filter_active_agy_errors(s, None, anchored=False).strip()
+            if not probe:
+                return False
+        if probe.startswith("{"):
+            try:
+                parsed = json.loads(probe)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                return _has_structured_err_detail(parsed, depth=depth + 1)
+        synth = _synthesize_text_err_meta(probe)
+        return isinstance(synth, dict) and (
+            _is_transient_err_identity(synth)
+            or _is_terminal_client_err_identity(synth)
+            or _is_print_timeout_meta(synth)
+        )
+    return False
+
+
 def _has_structured_error_result_trigger(
     target: dict[str, Any], *, from_result_event: bool = False
 ) -> bool:
-    """Return True iff *target* carries a structured error trigger (`retryable` or non-OK `code`/`reason`)."""
+    """Return True iff *target* carries a structured error trigger (`retryable`, `code`/`reason`, or `detail`)."""
     status_up = str(target.get("status") or "").strip().upper()
     has_non_empty_content = (
         isinstance(target.get("response"), str)
@@ -1421,6 +1511,7 @@ def _has_structured_error_result_trigger(
         and (
             isinstance(target.get("retryable"), bool)
             or _has_structured_err_code_or_reason(target)
+            or _has_structured_err_detail(target.get("detail"))
         )
     )
 
