@@ -315,7 +315,17 @@ def _is_agy_result_payload(obj: Any) -> bool:
         )
         if not has_level:
             if status_up in ("WARNING", "WARN"):
-                return has_result_body
+                return (
+                    (
+                        isinstance(obj.get("response"), str)
+                        and bool(obj["response"].strip())
+                    )
+                    or isinstance(obj.get("usage"), dict)
+                    or (
+                        isinstance(obj.get("num_turns"), int)
+                        and not isinstance(obj.get("num_turns"), bool)
+                    )
+                )
             return True
         # Structured log records with `"level"` (e.g. `{"level":"info","status":"ok","msg":...}`
         # or `{"level":"info","status":"SUCCESS","msg":"logger init"}`) must carry both a
@@ -705,7 +715,7 @@ def _is_warning_err_meta(meta: Any) -> bool:
         return False
     status_up = str(meta.get("status") or "").strip().upper()
     if status_up:
-        return status_up == "WARNING"
+        return status_up in ("WARNING", "WARN")
     return any(
         str(meta.get(k) or "").strip().upper() in ("WARNING", "WARN")
         for k in ("level", "severity")
@@ -881,6 +891,12 @@ def _err_meta_identities_conflict(
         and not _is_terminal_client_err_identity(base)
         and _is_transient_err_identity(overlay)
         and overlay.get("retryable") is not False
+    ):
+        return True
+    if (
+        not same_object
+        and _is_non_retryable_print_timeout_meta(overlay)
+        and not _is_print_timeout_meta(base)
     ):
         return True
     return (
@@ -1256,10 +1272,14 @@ def _extract_stream_error_event_meta(obj: dict[str, Any]) -> dict[str, Any] | No
     return dict(obj) if not _is_warning_only_err_meta(obj) else None
 
 
-def _diag_obj_has_structured_err(diag_obj: dict[str, Any]) -> bool:
+def _diag_obj_has_structured_err(
+    diag_obj: dict[str, Any], *, depth: int = 0
+) -> bool:
     """Return True iff *diag_obj* carries structured error fields beyond generic status/plain text."""
+    if depth > 4 or not isinstance(diag_obj, dict):
+        return False
     for key in ("code", "reason", "retryable"):
-        if key in diag_obj:
+        if key in diag_obj and diag_obj[key] is not None:
             return True
     status_norm = _norm_err_identity(diag_obj.get("status"))
     if status_norm and status_norm not in ("success", *_GENERIC_WRAPPER_STATUSES, "timeout"):
@@ -1267,11 +1287,21 @@ def _diag_obj_has_structured_err(diag_obj: dict[str, Any]) -> bool:
     for nested_key in ("error", "detail"):
         val = diag_obj.get(nested_key)
         if isinstance(val, dict):
-            return True
-        if isinstance(val, str) and (
-            "AGY_ERROR" in val or val.strip().startswith("{")
-        ):
-            return True
+            if _diag_obj_has_structured_err(val, depth=depth + 1):
+                return True
+        elif isinstance(val, str):
+            s = val.strip()
+            if "AGY_ERROR" in s:
+                return True
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError:
+                    return True
+                if isinstance(parsed, dict) and _diag_obj_has_structured_err(
+                    parsed, depth=depth + 1
+                ):
+                    return True
     return False
 
 

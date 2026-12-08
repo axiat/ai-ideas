@@ -317,7 +317,7 @@ _HOST_WITH_PORT_RE = re.compile(
     r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$"
 )
 _HOST_WITH_ANY_PORT_RE = re.compile(
-    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+|\[[0-9A-Fa-f:.]+\]):[0-9A-Za-z]+$"
+    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+|\[[0-9A-Fa-f:.]+\]):[0-9A-Za-z._:%+-]*$"
 )
 _SINGLE_LABEL_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
@@ -337,7 +337,21 @@ _PORT_CAST_ERR_RE = re.compile(
     r")",
     re.IGNORECASE | re.DOTALL,
 )
-_URL_CONT_CHAR = r"(?:[^\s'\"\\<>{}\[\],;()]++|\[[0-9A-Fa-f:.]+\])"
+_URLLIB3_FAILED_PARSE_URL_RE = re.compile(
+    r"(Failed\s+to\s+parse:[ \t]*(?:\r?\n)?)"
+    r"(\S++(?:\r?\n\S++)*+)",
+    re.IGNORECASE,
+)
+_PROXY_SCHEME_PREFIX_RE = re.compile(
+    r"^(?:http|https|socks4|socks4a|socks5|socks5h)://",
+    re.IGNORECASE,
+)
+_MIDWORD_WRAP_RE = re.compile(r"(?<=[a-z0-9_/-])\r?\n(?=[a-z0-9_/-])")
+_URL_CONT_CHAR = (
+    r"(?:[^\s'\"\\<>{}\[\],;()]++"
+    r"|\[[0-9A-Fa-f:.]++(?:\]|(?=\r?\n))"
+    r"|(?<=\n)[0-9A-Fa-f:.]*+\])"
+)
 _WRAPPED_PROXY_URL_RE = re.compile(
     r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
@@ -835,6 +849,8 @@ def _matches_proxy_host_port(
     if not _HOST_WITH_ANY_PORT_RE.match(cand_host):
         return False
     host_part, port_part = cand_host.rsplit(":", 1)
+    if not port_part and _is_query_or_frag_email_userinfo(userinfo, authority):
+        return False
     if (
         port_part.isdigit()
         or "." in host_part
@@ -922,6 +938,95 @@ def _redact_proxy_url_core(raw: str) -> str:
     return raw
 
 
+def _try_redact_failed_parse_candidate(joined: str) -> str | None:
+    """Attempt to redact a single or wrapped proxy URL from a `Failed to parse:` body."""
+    quote_l = ""
+    quote_r = ""
+    inner = joined
+    if len(inner) >= 2 and inner[0] in ("'", '"') and inner[-1] == inner[0]:
+        quote_l = quote_r = inner[0]
+        inner = inner[1:-1]
+    elif inner and inner[0] in ("'", '"'):
+        quote_l = inner[0]
+        inner = inner[1:]
+    core = inner.rstrip(".,:;!?")
+    trail = inner[len(core) :]
+    if not core or "@" not in core or not _PROXY_SCHEME_PREFIX_RE.match(core):
+        return None
+    if not trail and core[-1:] in (")", ">"):
+        core_no_close = core.rstrip(")>")
+        trail = core[len(core_no_close) :]
+        core = core_no_close
+    redacted_core = _redact_proxy_url_core(core)
+    if redacted_core == core:
+        return None
+    return quote_l + redacted_core + trail + quote_r
+
+
+def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
+    """Rejoin and redact `urllib3` `Failed to parse: <url>` bodies (including Rich-wrapped punctuation)."""
+    prefix = match.group(1)
+    raw_body = match.group(2)
+    if "@" not in raw_body:
+        return match.group(0)
+    parts = re.split(r"(\r?\n)", raw_body)
+    segs = parts[0::2]
+    max_segs = len(segs)
+    seen_scheme = bool(_PROXY_SCHEME_PREFIX_RE.match(segs[0].lstrip("'\"")))
+    for i in range(1, max_segs):
+        s_i = segs[i]
+        if s_i.startswith(("╭", "│", "╰", "─")) or s_i == "Traceback":
+            max_segs = i
+            break
+        if seen_scheme and _SCHEME_PREFIX_RE.match(s_i):
+            max_segs = i
+            break
+        if not seen_scheme and _PROXY_SCHEME_PREFIX_RE.match(
+            "".join(segs[: i + 1]).lstrip("'\"")
+        ):
+            seen_scheme = True
+    segs = segs[:max_segs]
+    if not segs:
+        return match.group(0)
+    last_at = max((i for i in range(len(segs)) if "@" in segs[i]), default=-1)
+    if last_at == -1:
+        return match.group(0)
+    while last_at >= 1 and _EMAIL_LIKE_RE.match(segs[last_at]):
+        prior_joined = "".join(segs[:last_at])
+        if _try_redact_failed_parse_candidate(prior_joined) is not None:
+            segs = segs[:last_at]
+            last_at -= 1
+            continue
+        prior_inner = prior_joined.lstrip("'\"")
+        if _PROXY_SCHEME_PREFIX_RE.match(prior_inner):
+            prior_rest = prior_inner[prior_inner.index("://") + 3 :]
+            prior_auth = re.split(r"[/?#]", prior_rest, maxsplit=1)[0]
+            if (
+                _HOST_LIKE_RE.match(prior_rest)
+                or (
+                    "@" in prior_auth
+                    and _HOST_WITH_PORT_RE.match(prior_auth.rpartition("@")[2])
+                )
+                or (_DOTTED_HOSTPORT_RE.match(prior_auth) and len(prior_inner) < 60)
+            ):
+                segs = segs[:last_at]
+                last_at -= 1
+                continue
+        break
+    if not any("@" in s for s in segs):
+        return match.group(0)
+    start_end = last_at
+    if segs[last_at].endswith("@") and last_at + 1 < len(segs):
+        start_end = last_at + 1
+    for end_idx in range(start_end, len(segs)):
+        joined = "".join(segs[: end_idx + 1])
+        redacted = _try_redact_failed_parse_candidate(joined)
+        if redacted is not None:
+            tail_after = "".join(parts[2 * end_idx + 1 :])
+            return prefix + redacted + tail_after
+    return match.group(0)
+
+
 def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
     """Rejoin and redact Rich/terminal-wrapped proxy URLs without merging unrelated log lines."""
     raw_match = match.group(0)
@@ -935,7 +1040,14 @@ def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
     segs = segs[:max_segs]
     last_at = max((i for i in range(1, len(segs)) if "@" in segs[i]), default=-1)
     if last_at == -1:
-        if segs[0].endswith("@") and len(segs) >= 2:
+        if len(segs) >= 2 and (
+            segs[0].endswith("@")
+            or (
+                "@" in segs[0]
+                and _redact_proxy_url_core(segs[0].rstrip(".,:;!?"))
+                == segs[0].rstrip(".,:;!?")
+            )
+        ):
             end_idx = 1
         else:
             return raw_match
@@ -954,16 +1066,17 @@ def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
             return raw_match
         if _DOTTED_HOSTPORT_RE.match(first_auth) and len(segs[0]) < 60:
             return raw_match
-    joined = "".join(segs[: end_idx + 1])
-    core = joined.rstrip(".,:;!?")
-    trail = joined[len(core) :]
-    if not core or "@" not in core:
-        return raw_match
-    redacted_core = _redact_proxy_url_core(core)
-    if redacted_core == core:
-        return raw_match
-    tail_after = "".join(parts[2 * end_idx + 1 :])
-    return redacted_core + trail + tail_after
+    for cand_end in range(end_idx, len(segs)):
+        joined = "".join(segs[: cand_end + 1])
+        core = joined.rstrip(".,:;!?")
+        trail = joined[len(core) :]
+        if not core or "@" not in core:
+            continue
+        redacted_core = _redact_proxy_url_core(core)
+        if redacted_core != core:
+            tail_after = "".join(parts[2 * cand_end + 1 :])
+            return redacted_core + trail + tail_after
+    return raw_match
 
 
 def _replace_proxy_scheme_url_in_text(match: re.Match[str]) -> str:
@@ -994,6 +1107,10 @@ def _redact_colab_secrets(text: str | None) -> str:
     redacted = _PORT_CAST_ERR_RE.sub(
         "Port could not be cast to integer value as '[REDACTED]'", redacted
     )
+    if "@" in redacted and "failed" in redacted.lower():
+        redacted = _URLLIB3_FAILED_PARSE_URL_RE.sub(
+            _replace_urllib3_failed_parse_url, redacted
+        )
     if "://" in redacted and "@" in redacted:
         if "\n" in redacted:
             redacted = _WRAPPED_PROXY_URL_RE.sub(_replace_wrapped_proxy_url, redacted)
@@ -1009,10 +1126,13 @@ def _redact_colab_secrets(text: str | None) -> str:
 
 def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
     low = (diag_lower or "").lower()
-    if "/unassign/" in low:
+    low_unwrapped = _MIDWORD_WRAP_RE.sub("", low)
+    if "/unassign/" in low or "/unassign/" in low_unwrapped:
         return False
     low_flat = re.sub(r"\s+", " ", low).strip()
-    return f"session '{sess_name.lower()}' not found" in low_flat
+    low_unwrapped_flat = re.sub(r"\s+", " ", low_unwrapped).strip()
+    target = f"session '{sess_name.lower()}' not found"
+    return target in low_flat or target in low_unwrapped_flat
 
 
 def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
@@ -1020,7 +1140,11 @@ def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
     masked = low
     sess_low = (sess_name or "").strip().lower()
     if sess_low:
-        esc = re.escape(sess_low)
+        esc = (
+            r"(?:\r?\n)?".join(re.escape(ch) for ch in sess_low)
+            if ("\n" in masked and sess_low not in masked and len(sess_low) <= 64)
+            else re.escape(sess_low)
+        )
         masked = re.sub(
             rf"(?m)^(?:\[colab\]\s*)?stopping\s+session\s+'{esc}'\.\.\.",
             "stopping session '<session>'...",
@@ -1033,9 +1157,9 @@ def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
         )
         if sess_low not in _UNASSIGN_TRANSPORT_ERR_TOKENS:
             masked = re.sub(rf"(?<!\()'{esc}'", "'<session>'", masked)
-        masked = masked.replace(f"[{sess_low}]", "[<session>]")
+        masked = re.sub(rf"\[{esc}\]", "[<session>]", masked)
     return re.sub(
-        r"/unassign/[^\s:'\"(),]+(?:\r?\n[a-z0-9_.-]+(?=:))?",
+        r"/unassign/[^\s:'\"(),]+(?:\r?\n[a-z0-9_.-]+)*+(?=:)|/unassign/[^\s:'\"(),]+",
         "/unassign/_ep_",
         masked,
     )
@@ -1043,23 +1167,38 @@ def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
 
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
     low = (diag_lower or "").lower()
+    low_unwrapped = _MIDWORD_WRAP_RE.sub("", low)
     low_flat = re.sub(r"\s+", " ", low).strip()
-    if f"session '{sess_name.lower()}' not found" in low_flat:
+    low_unwrapped_flat = re.sub(r"\s+", " ", low_unwrapped).strip()
+    target = f"session '{sess_name.lower()}' not found"
+    if target in low_flat or target in low_unwrapped_flat:
         return True
-    if any(tok in low_flat for tok in _SESSION_ALREADY_GONE_TOKENS):
+    if any(
+        tok in low_flat or tok in low_unwrapped_flat
+        for tok in _SESSION_ALREADY_GONE_TOKENS
+    ):
         return True
-    if "/unassign/" in low:
-        masked = _mask_unassign_session_refs(sess_name, low)
-        masked = re.sub(r"\s+", " ", masked).strip()
+    if "/unassign/" in low or "/unassign/" in low_unwrapped:
+        masked_space = re.sub(
+            r"\s+", " ", _mask_unassign_session_refs(sess_name, low)
+        ).strip()
+        masked_unwrapped = re.sub(
+            r"\s+", " ", _mask_unassign_session_refs(sess_name, low_unwrapped)
+        ).strip()
         if (
-            not any(tok in masked for tok in _UNASSIGN_TRANSPORT_ERR_TOKENS)
-            and _NON_404_HTTP_ERR_RE.search(masked) is None
+            not any(
+                tok in masked_space or tok in masked_unwrapped
+                for tok in _UNASSIGN_TRANSPORT_ERR_TOKENS
+            )
+            and _NON_404_HTTP_ERR_RE.search(masked_space) is None
+            and _NON_404_HTTP_ERR_RE.search(masked_unwrapped) is None
         ):
-            return (
-                ": not found" in masked
-                or "404 client error" in masked
-                or "404 not found" in masked
-                or _HTTP_404_STATUS_RE.search(masked) is not None
+            return any(
+                ": not found" in view
+                or "404 client error" in view
+                or "404 not found" in view
+                or _HTTP_404_STATUS_RE.search(view) is not None
+                for view in (masked_space, masked_unwrapped)
             )
     return False
 

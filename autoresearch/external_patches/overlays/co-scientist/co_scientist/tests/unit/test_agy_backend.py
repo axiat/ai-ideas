@@ -3250,3 +3250,96 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
             capture_dir=cap_txt,
         )
     assert not isinstance(exc_r8_3_succ_rc1.value, CliRetryableError)
+
+    # Hardening regressions:
+    # (a) Non-retryable `print_timeout` payload MUST NOT inherit `retryable:true` from
+    #     unrelated terminal errors in `stderr` or `before_text` (clean & trailing-line parity).
+    for suffix in ("", "\nfailed to clean up child process\n"):
+        with pytest.raises(CliBackendError) as exc_pt_401:
+            provider.parse_outcome(
+                stdout='{"status":"ERROR","finished_reason":"print_timeout"}' + suffix,
+                stderr='AGY_ERROR: {"status":"UNAUTHENTICATED","code":401,"retryable":true}\n',
+                returncode=3,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_pt_401.value, CliRetryableError), (
+            suffix,
+            str(exc_pt_401.value),
+        )
+    with pytest.raises(CliBackendError) as exc_pt_before:
+        provider.parse_outcome(
+            stdout=(
+                'AGY_ERROR: {"status":"UNAUTHENTICATED","code":401,"retryable":true}\n'
+                '{"status":"ERROR","finished_reason":"print_timeout"}'
+            ),
+            stderr="",
+            returncode=3,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_pt_before.value, CliRetryableError)
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","finished_reason":"print_timeout"}',
+            stderr='AGY_ERROR: {"reason":"print_timeout","retryable":true}\n',
+            returncode=3,
+            capture_dir=cap_txt,
+        )
+
+    # (b) Generic wrapper nested dicts carrying only plain-text transient messages MUST NOT
+    #     wipe `stderr` `retryable:false` (matching plain-string `error`/`message` & trailing-line).
+    for nested_generic_504 in (
+        '{"status":"ERROR","error":{"status":"ERROR","message":"HTTP 504 Gateway Timeout"}}',
+        '{"status":"ERROR","error":{"status":"FAILED","message":"503 Service Unavailable"}}',
+        '{"status":"ERROR","detail":{"status":"ERROR","message":"503 Service Unavailable"}}',
+    ):
+        for suffix in ("", "\nfailed to clean up child process\n"):
+            with pytest.raises(CliBackendError) as exc_nested_wrap:
+                provider.parse_outcome(
+                    stdout=nested_generic_504 + suffix,
+                    stderr='AGY_ERROR: {"status":"UNAUTHENTICATED","code":401,"retryable":false}\n',
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_nested_wrap.value, CliRetryableError), (
+                nested_generic_504,
+                suffix,
+                str(exc_nested_wrap.value),
+            )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"status":"ERROR","message":"HTTP 504 Gateway Timeout"}}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # (c) `"status":"WARN"` warning dicts and bare `{"status":"WARNING","response":""}` records
+    #     must not wipe valid `SUCCESS` results in JSON or `stream-json` modes.
+    for trailing_warn_ext in (
+        '{"error":{"status":"WARN","message":"deprecated"}}',
+        '{"status":"WARNING","response":""}',
+    ):
+        out_ok_ext = provider.parse_outcome(
+            stdout=f"{succ_line}\n{trailing_warn_ext}",
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+        assert out_ok_ext.text == "done" and out_ok_ext.input_tokens == 12
+    out_inline_warn = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"done","error":{"status":"WARN","message":"deprecated"}}',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert out_inline_warn.text == "done"
+    out_stream_warn_status = provider.parse_outcome(
+        stdout=(
+            '{"event":"result","result":{"status":"SUCCESS","response":"done"}}\n'
+            '{"event":"result","result":{"error":{"status":"WARN","message":"cache"}}}\n'
+        ),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_stream,
+    )
+    assert out_stream_warn_status.text == "done"

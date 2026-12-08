@@ -7849,3 +7849,141 @@ def test_r8_p1_colab_urllib3_rich80_port_cast_malformed_port_and_wrapped_unassig
         )
         is True
     )
+
+    # Hardening regressions:
+    # (a) Real urllib3 + Rich 80-col wrapped & single-line `Failed to parse:` proxy URLs with
+    #     punctuation in passwords (`,`, `(`, `)`, `;`, `'`, `"`, `[`, `]`), split `scheme://`,
+    #     and wrapped broken host/IPv6/port tails leak ZERO chars and preserve unrelated lines.
+    for raw_fp, secret_toks in (
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:PPPPPPPPPPPP,Q,Q,Q,\nQ,Q@proxy.example:65536\n"
+            "Traceback (most recent call last):",
+            ("PPPP", ",Q"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:PPPP(Q)(Q)\n(Q)@proxy.example:65536",
+            ("PPPP", "(Q)"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:PPPP[Q][Q]\n[Q]@proxy.example:65536",
+            ("PPPP", "[Q]"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:PPPP;Q;Q\n;Q@proxy.example:65536",
+            ("PPPP", ";Q"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:PPPP'QQQQ\nQQQQ@proxy.example:65536",
+            ("PPPP", "QQQQ"),
+        ),
+        (
+            'LocationParseError: Failed to parse: \n'
+            'http://alice:PPPP"QQQQ\nQQQQ@proxy.example:65536',
+            ("PPPP", "QQQQ"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http:\n//alice:MYSECRET/abc@proxy.example:65536",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "socks\n5h://alice:MYSECRET/abc@proxy.example:65536",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:MYSECRET/abc@p-\n1.example:65536",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:MYSECRET/abc@[::1\n]:65536",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "http://alice:MYSECRET/abc@proxy.example:-\n1",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "LocationParseError: Failed to parse: \n"
+            "'http:/\n/alice:MYSECRET/abc@proxy.example:65536'",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "ProxyError: http://alice:MYSECRET/abc@p-\n1.example:65536",
+            ("MYSECRET", "/abc"),
+        ),
+        (
+            "ProxyError: http://alice:MYSECRET/abc@[::1\n]:65536",
+            ("MYSECRET", "/abc"),
+        ),
+    ):
+        red_fp = _redact_colab_secrets(raw_fp)
+        for tok in (*secret_toks, "alice:"):
+            assert tok not in red_fp, (raw_fp, red_fp)
+        assert _redact_colab_secrets(red_fp) == red_fp
+    assert (
+        _redact_colab_secrets(
+            "Failed to parse: http://proxy.example:8080\nalice@example.com"
+        )
+        == "Failed to parse: http://proxy.example:8080\nalice@example.com"
+    )
+    assert (
+        _redact_colab_secrets(
+            "Failed to parse: http://alice:MYSECRET/abc@proxy.example:8080\nbob@example.com"
+        )
+        == "Failed to parse: http://[REDACTED]@proxy.example:8080\nbob@example.com"
+    )
+
+    # (b) `build_colab_cli_env` redacts malformed non-alphanumeric & empty ports (`:-1`, `:80:80`, `:80.5`, `:+80`, `:/path`).
+    for bad_non_alnum_proxy in (
+        "http://alice:MYSECRET/abc@proxy.corp.com:-1",
+        "http://alice:MYSECRET/abc@proxy.corp.com:80:80",
+        "http://alice:MYSECRET/abc@proxy.corp.com:80.5",
+        "http://alice:MYSECRET/abc@proxy.corp.com:+80",
+        "http://alice:MYSECRET/abc@proxy.corp.com:/path",
+        "http://alice:MYSECRET/abc@[::1]:-1",
+        "http://alice:MYSECRET/abc@proxy:-1",
+    ):
+        with pytest.raises(ValueError) as exc_mp:
+            build_colab_cli_env(ColabCliConfig(proxy_url=bad_non_alnum_proxy))
+        assert "MYSECRET" not in str(exc_mp.value) and "/abc" not in str(exc_mp.value), (
+            bad_non_alnum_proxy,
+            str(exc_mp.value),
+        )
+
+    # (c) Mid-word wrapped transport errors return False while narrow-wrapped `/unassign/` and
+    #     wrapped 60-char session names containing transport tokens return True.
+    for midword_not_gone in (
+        "Proxy\nError: cannot reach https://colab.research.google.com/tun/m/unassign/m-s-abc: Not Found",
+        "Tunn\nel connection failed while calling /unassign/m-s-abc: Not Found",
+        "Connection\nreset by peer while calling /unassign/m-s-abc: Not Found",
+        "HTTP\n502 Bad Gateway while calling /unassign/m-s-abc: Not Found",
+    ):
+        assert _is_session_already_gone("s1", midword_not_gone.lower()) is False, (
+            midword_not_gone
+        )
+    assert (
+        _is_session_already_gone(
+            "s1",
+            "ColabRequestError: Failed to issue request GET "
+            "https://colab.research.google.com/tun/m/unas\nsign/m-s-abc: Not Found",
+        )
+        is True
+    )
+    long_sess = "my-" + ("x" * 42) + "proxyerror"
+    assert (
+        _is_session_already_gone(
+            long_sess,
+            f"[colab] Stopping session 'my-{'x' * 42}\nproxyerror'...\n"
+            "ColabRequestError: GET https://colab.research.google.com/tun/m/unassign/m-s-abc: Not Found",
+        )
+        is True
+    )
