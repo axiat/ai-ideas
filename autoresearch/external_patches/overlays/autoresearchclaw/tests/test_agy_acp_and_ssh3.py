@@ -9203,3 +9203,261 @@ def test_r11_p1_colab_proxy_query_metrics_ipv6_wrap_port_cast_and_label_hardenin
                     assert lk not in red_r11, (cols, proxy_val, lk, red_r11[-300:])
                 assert "[REDACTED]" in red_r11, (cols, proxy_val, red_r11[-300:])
                 assert _redact_colab_secrets(red_r11) == red_r11
+
+
+def test_r12_p1_colab_redaction_wrap_unicode_kv_and_query_regressions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R12-P1-1,2,3,4,6,7: Rich comma-wrap, Unicode ports, email+@ wraps, non-numeric :tag metrics, =/single-label proxies, and 3-line query wraps."""
+    import subprocess
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliConfig,
+        _redact_colab_secrets,
+        build_colab_cli_env,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    # R12-P1-1: Rich wraps right before `, label empty or too long` (synthetic + live 40/60/80/100-col)
+    for wrapped_lbl in (
+        "LocationParseError: Failed to parse: \n'tok..s3cr3t'\n, label empty or too long",
+        "LocationParseError: Failed to parse: \n\"tok..s3cr3t\"\n, label empty or too long",
+    ):
+        red_lbl = _redact_colab_secrets(wrapped_lbl)
+        assert "tok.." not in red_lbl and "s3cr3t" not in red_lbl, red_lbl
+        assert "[REDACTED]" in red_lbl, red_lbl
+        assert _redact_colab_secrets(red_lbl) == red_lbl
+
+    # R12-P1-2: Unicode non-decimal digits (`²`, `³`, `₁`, `①`) MUST NOT raise ValueError
+    for ch in ("²", "³", "₁", "①"):
+        for raw_uni in (
+            f"http://user:pass@localhost:{ch}\nnext",
+            f"Failed to parse: http://user:pass@host:{ch}\nnext",
+            f"http://user:pass@proxy.example:{ch}/path?email=a@b.com",
+        ):
+            red_uni = _redact_colab_secrets(raw_uni)
+            assert "pass" not in red_uni, (ch, raw_uni, red_uni)
+            assert "[REDACTED]" in red_uni, (ch, raw_uni, red_uni)
+            assert _redact_colab_secrets(red_uni) == red_uni
+
+    # R12-P1-3: Wrapped email username + `@` in password
+    for raw_em, leaks_em in (
+        (
+            "http://alice@corp.com:p@ss.word123456789\n0@proxy.corp.com:65536",
+            ("alice", "ss.word"),
+        ),
+        (
+            "http://colab-runner@corp.example.org:mySuperLongP@ss.word12345678901234567890123\n4@proxy.example.org:65536",
+            ("colab-runner", "mySuperLongP", "ss.word"),
+        ),
+    ):
+        for pfx in ("", "InvalidURL: Failed to parse: \n"):
+            red_em = _redact_colab_secrets(pfx + raw_em)
+            for lk in leaks_em:
+                assert lk not in red_em, (pfx + raw_em, lk, red_em)
+            assert "[REDACTED]@proxy." in red_em, (pfx + raw_em, red_em)
+            assert _redact_colab_secrets(red_em) == red_em
+
+    # R12-P1-4: Non-numeric `:tag` KV tokens (Git SSH / Docker / HF refs) MUST NOT drop metrics
+    for raw_tag, expected_tag_metrics in (
+        (
+            "TensorBoard: http://tensorboard:6006\ncondition=git@github.com:lab/model.git accuracy: 0.81",
+            {"git@github.com:lab/model.git/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://example.com\ncondition=git@github.com:lab/model.git accuracy: 0.81",
+            {"git@github.com:lab/model.git/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://tensorboard:6006\nimage=user@registry.io:latest accuracy: 0.81",
+            {"accuracy": 0.81},
+        ),
+        (
+            "http://example.com\nimage=repo@registry.io:v2-prod loss: 0.12",
+            {"loss": 0.12},
+        ),
+        (
+            "http://localhost:8888\nrepo=org@hf.co:main/weights accuracy: 0.91",
+            {"accuracy": 0.91},
+        ),
+        (
+            "http://tensorboard:6006\ncondition=git@[::1]:lab/repo accuracy: 0.81",
+            {"git@[::1]:lab/repo/accuracy": 0.81, "accuracy": 0.81},
+        ),
+    ):
+        red_tag = _redact_colab_secrets(raw_tag)
+        assert red_tag == raw_tag, (raw_tag, red_tag)
+        assert parse_metrics(red_tag) == expected_tag_metrics, (
+            raw_tag,
+            parse_metrics(red_tag),
+        )
+
+    # R12-P1-6: Dotted/path `@`-in-password URLs with `=` tail or single-label internal proxy
+    for raw_p6, leaks_p6 in (
+        (
+            "http://user:p@ss.word1234567890123456789\nk=v@proxy.example:65536",
+            ("ss.word", "k=v"),
+        ),
+        (
+            "http://user:p@ss.word12345678901234567890123456789012345678901234567890123456789\nk=v@proxy.example:65536",
+            ("ss.word", "k=v"),
+        ),
+        (
+            "http://alice@corp.com:p@ss.word123456789\ntok=sec@proxy.corp.com:65536",
+            ("alice", "ss.word", "tok=sec"),
+        ),
+        (
+            "http://user:p@ss.word\nk=v@[::1]:8080",
+            ("ss.word", "k=v"),
+        ),
+        (
+            "http://user:p@ss.word1234567890123456789\nmoresecret@squid:65536",
+            ("ss.word", "moresecret"),
+        ),
+        (
+            "http://user:p@ss.word12345678901234567890123456789012345678901234567890123456789\nmoresecret@squid:65536",
+            ("ss.word", "moresecret"),
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss.word secret_tok@proxy:65536",
+            ("ss.word", "secret_tok"),
+        ),
+        (
+            "http://user:p@a.b:12/secret\n1234@proxy:65536",
+            ("a.b:12", "secret", "1234"),
+        ),
+        (
+            "http://alice@corp.example:1234\nsecretpass@squid:3128",
+            ("alice", "corp.example", "1234", "secretpass"),
+        ),
+    ):
+        red_p6 = _redact_colab_secrets(raw_p6)
+        for lk in leaks_p6:
+            assert lk not in red_p6, (raw_p6, lk, red_p6)
+        assert "[REDACTED]@" in red_p6, (raw_p6, red_p6)
+        assert _redact_colab_secrets(red_p6) == red_p6
+
+    # R12-P1-7: 3-line wrapped proxy URL with query string after email-like segment + wrapped `?\nfoo=bar`
+    for raw_p7, leaks_p7 in (
+        (
+            "InvalidURL: Failed to parse: \nhttps://user:p@ss12345678901234567890123\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("p@ss", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://svc-account.corp.example.org:808\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("svc-account", "808", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://alice.longname@corp.example.org:\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("alice.longname", "corp.example.org", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://user:p@ss12345678901234567890123\nsecret.token12345678901234@proxy.internl\n:65536/connect?\nfoo=bar",
+            ("p@ss", "secret.token"),
+        ),
+        (
+            "https://user:p@ss12345678901234567890123\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("p@ss", "secret.token"),
+        ),
+        (
+            "https://svc-account.corp.example.org:808\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("svc-account", "808", "secret.token"),
+        ),
+        (
+            "https://alice.longname@corp.example.org:\nsecret.token12345678901234@proxy.internl\n:65536/connect?foo=bar",
+            ("alice.longname", "corp.example.org", "secret.token"),
+        ),
+    ):
+        red_p7 = _redact_colab_secrets(raw_p7)
+        for lk in leaks_p7:
+            assert lk not in red_p7, (raw_p7, lk, red_p7)
+        assert "[REDACTED]@proxy.internl:65536/connect?" in red_p7, (raw_p7, red_p7)
+        assert _redact_colab_secrets(red_p7) == red_p7
+
+    benign_email_metric = (
+        "http://example.com\n123\ncontact@example.com\n"
+        "condition=bert@step:10 accuracy: 0.81"
+    )
+    red_benign_em = _redact_colab_secrets(benign_email_metric)
+    assert red_benign_em == benign_email_metric
+    assert parse_metrics(red_benign_em) == {
+        "bert@step:10/accuracy": 0.81,
+        "accuracy": 0.81,
+    }
+
+    # Live `/Users/qinningxu/.local/bin/colab --auth oauth2 sessions` checks for R12-P1-1,3,6,7
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        live_cases: list[tuple[str, str, tuple[str, ...]]] = [
+            (
+                "40",
+                "http://" + "tok.." + ("s" * (38 - 5)) + "/rest@proxy.example:8080",
+                ("tok..", "ssssss"),
+            ),
+            (
+                "60",
+                "http://" + "tok.." + ("s" * (58 - 5)) + "/rest@proxy.example:8080",
+                ("tok..", "ssssss"),
+            ),
+            (
+                "80",
+                "http://" + "tok.." + ("s" * (78 - 5)) + "/rest@proxy.example:8080",
+                ("tok..", "ssssss"),
+            ),
+            (
+                "100",
+                "http://" + "tok.." + ("s" * (98 - 5)) + "/rest@proxy.example:8080",
+                ("tok..", "ssssss"),
+            ),
+            (
+                "40",
+                "http://alice@corp.com:p@ss.word1234567890@proxy.corp.com:65536",
+                ("alice", "ss.word"),
+            ),
+            (
+                "80",
+                "http://colab-runner@corp.example.org:mySuperLongP@ss.word123456789012345678901234@proxy.example.org:65536",
+                ("colab-runner", "mySuperLongP", "ss.word"),
+            ),
+            (
+                "40",
+                "http://user:p@ss.word1234567890123456789k=v@proxy.example:65536",
+                ("ss.word", "k=v"),
+            ),
+            (
+                "40",
+                "http://user:p@ss.word1234567890123456789moresecret@squid:65536",
+                ("ss.word", "moresecret"),
+            ),
+            (
+                "40",
+                "https://user:p@ss12345678901234567890123secret.token12345678901234@proxy.internl:65536/connect?foo=bar",
+                ("p@ss", "secret.token"),
+            ),
+        ]
+        for cols, proxy_val, leak_toks in live_cases:
+            with monkeypatch.context() as mp_r12:
+                mp_r12.setenv("COLUMNS", cols)
+                mp_r12.setenv("HTTPS_PROXY", proxy_val)
+                mp_r12.setenv("HTTP_PROXY", proxy_val)
+                live_env = build_colab_cli_env(
+                    ColabCliConfig(colab_binary=real_colab, auto_proxy=False)
+                )
+                cp_r12 = subprocess.run(
+                    [real_colab, "--auth", "oauth2", "sessions"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=live_env,
+                    timeout=20,
+                    check=False,
+                )
+                raw_r12 = f"{cp_r12.stdout}\n{cp_r12.stderr}".strip()
+                red_r12 = _redact_colab_secrets(raw_r12)
+                for lk in leak_toks:
+                    assert lk not in red_r12, (cols, proxy_val, lk, red_r12[-300:])
+                assert "[REDACTED]" in red_r12, (cols, proxy_val, red_r12[-300:])
+                assert _redact_colab_secrets(red_r12) == red_r12

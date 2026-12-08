@@ -3889,3 +3889,88 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 assert not isinstance(
                     exc_r11_9_stale_code.value, CliRetryableError
                 )
+
+
+def test_r12_p1_5_statusless_structured_error_rc0_clean_dirty_parity(
+    tmp_path: Path,
+) -> None:
+    """R12-P1-5: statusless structured-error payloads with exit 0 raise across all clean/dirty paths."""
+    from co_scientist.llm.cli_backend.base import CliBackendError, CliRetryableError
+    from co_scientist.llm.retry import CliRetryPolicy, backoff_seconds
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.24')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "cap_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": False}), encoding="utf-8"
+    )
+    cap_stream = tmp_path / "cap_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    failing_cases: list[tuple[dict[str, Any], bool, float | None]] = [
+        ({"response": "", "code": 429, "retryable": True}, True, 30.0),
+        ({"response": "", "code": 400, "retryable": False}, False, None),
+        ({"response": "", "reason": "quota_exceeded"}, True, 30.0),
+        ({"response": "", "code": 429}, True, 30.0),
+        ({"response": "", "retryable": False}, False, None),
+        ({"response": "", "code": 503, "message": "unavailable"}, True, None),
+    ]
+    for obj, expect_retryable, expect_backoff in failing_cases:
+        raw = json.dumps(obj)
+        ev = json.dumps({"event": "result", "result": obj})
+        for label, cap, out in (
+            ("json-clean", cap_txt, raw),
+            ("json-dirty", cap_txt, raw + " cleanup"),
+            ("jmode-ev-clean", cap_txt, ev),
+            ("jmode-ev-dirty", cap_txt, ev + " cleanup"),
+            ("stream-clean", cap_stream, ev),
+            ("stream-dirty", cap_stream, ev + " cleanup"),
+        ):
+            if expect_retryable:
+                with pytest.raises(CliRetryableError) as exc_ret:
+                    provider.parse_outcome(
+                        stdout=out, stderr="", returncode=0, capture_dir=cap
+                    )
+                if expect_backoff is not None:
+                    assert (
+                        backoff_seconds(
+                            1, str(exc_ret.value), CliRetryPolicy(), jitter=1
+                        )
+                        == expect_backoff
+                    ), (label, obj, str(exc_ret.value))
+            else:
+                with pytest.raises(CliBackendError) as exc_term:
+                    provider.parse_outcome(
+                        stdout=out, stderr="", returncode=0, capture_dir=cap
+                    )
+                assert not isinstance(exc_term.value, CliRetryableError), (
+                    label,
+                    obj,
+                    str(exc_term.value),
+                )
+
+    benign_cases: list[tuple[dict[str, Any], str]] = [
+        ({"response": "hi", "retryable": False}, "hi"),
+        ({"response": "hi", "reason": "max_tokens"}, "hi"),
+        ({"response": "", "status": "SUCCESS", "code": 0}, ""),
+    ]
+    for obj, expected_text in benign_cases:
+        raw = json.dumps(obj)
+        ev = json.dumps({"event": "result", "result": obj})
+        for label, cap, out in (
+            ("json-clean", cap_txt, raw),
+            ("jmode-ev-clean", cap_txt, ev),
+        ):
+            outcome = provider.parse_outcome(
+                stdout=out, stderr="", returncode=0, capture_dir=cap
+            )
+            assert outcome.text == expected_text, (label, obj, outcome)

@@ -1404,6 +1404,27 @@ def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
     return False
 
 
+def _has_structured_error_result_trigger(
+    target: dict[str, Any], *, from_result_event: bool = False
+) -> bool:
+    """Return True iff *target* carries a structured error trigger (`retryable` or non-OK `code`/`reason`)."""
+    status_up = str(target.get("status") or "").strip().upper()
+    has_non_empty_content = (
+        isinstance(target.get("response"), str)
+        and bool(target["response"].strip())
+    ) or target.get("structured_output") is not None
+    return (
+        status_up not in _NON_ERROR_RESULT_STATUSES
+        and not _is_warning_only_err_meta(target)
+        and (bool(status_up) or not has_non_empty_content)
+        and (from_result_event or _is_agy_result_payload(target))
+        and (
+            isinstance(target.get("retryable"), bool)
+            or _has_structured_err_code_or_reason(target)
+        )
+    )
+
+
 def _extract_error_result_diag(
     target: dict[str, Any],
     *,
@@ -1424,19 +1445,8 @@ def _extract_error_result_diag(
     ).strip().lower()
     is_err_status = status_up in _ERROR_RESULT_STATUSES
     is_timeout_fin = fin_reason in ("print_timeout", "deadline_exceeded", "timeout")
-    has_non_empty_content = (
-        isinstance(target.get("response"), str)
-        and bool(target["response"].strip())
-    ) or target.get("structured_output") is not None
-    has_structured_trigger = (
-        status_up not in _NON_ERROR_RESULT_STATUSES
-        and not _is_warning_only_err_meta(target)
-        and (bool(status_up) or not has_non_empty_content)
-        and (from_result_event or _is_agy_result_payload(target))
-        and (
-            isinstance(target.get("retryable"), bool)
-            or _has_structured_err_code_or_reason(target)
-        )
+    has_structured_trigger = _has_structured_error_result_trigger(
+        target, from_result_event=from_result_event
     )
     if require_error_trigger and not (
         is_err_status or has_err or is_timeout_fin or has_structured_trigger
@@ -2245,9 +2255,11 @@ class AgyCliProvider(AgentCliProvider):
             "deadline_exceeded",
             "timeout",
         )
+        has_structured_error = _has_structured_error_result_trigger(payload)
         is_error_payload = (
             status_bad
             or has_payload_error
+            or has_structured_error
             or is_timeout_reason
             or (returncode != 0 and status.upper() != "SUCCESS")
         )
@@ -2322,6 +2334,7 @@ class AgyCliProvider(AgentCliProvider):
             or status_bad
             or is_timeout_reason
             or has_payload_error
+            or has_structured_error
             or stderr_deadline
             or agy_err_timeout
             or actionable_agy_err

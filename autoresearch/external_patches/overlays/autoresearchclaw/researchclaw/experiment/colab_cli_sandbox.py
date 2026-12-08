@@ -384,7 +384,7 @@ _URLLIB3_INVALID_LABEL_RE = re.compile(
     r"|(?P<q4>\\')(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
     r'|(?P<q5>\\\\")(?!\[REDACTED\]\\\\")(?:(?!Failed\s+to\s+parse:).)*?\\\\"'
     r'|(?P<q6>\\")(?!\[REDACTED\]\\")(?:(?!Failed\s+to\s+parse:).)*?\\"'
-    r"),\s*label\s+empty\s+or\s+too\s+long",
+    r")\s*,\s*label\s+empty\s+or\s+too\s+long",
     re.IGNORECASE | re.DOTALL,
 )
 _PORT_CAST_ERR_PREFIX_RE = re.compile(
@@ -920,7 +920,13 @@ def _extract_host_port_suffix(host: str) -> str:
 
 def _is_valid_port_number(port: str) -> bool:
     """Return True iff *port* is a 1–5 digit TCP port within `0..65535`."""
-    return bool(port and port.isdigit() and len(port) <= 5 and int(port) <= 65535)
+    return bool(
+        port
+        and port.isascii()
+        and port.isdigit()
+        and len(port) <= 5
+        and int(port) <= 65535
+    )
 
 
 def _is_query_or_frag_email_userinfo(userinfo: str, authority: str) -> bool:
@@ -932,7 +938,7 @@ def _is_query_or_frag_email_userinfo(userinfo: str, authority: str) -> bool:
     ):
         return False
     auth_port = _extract_host_port_suffix(authority)
-    if auth_port and (not auth_port.isdigit() or int(auth_port) > 65535):
+    if auth_port and not _is_valid_port_number(auth_port):
         return False
     if _QUERY_PARAM_BEFORE_AT_RE.search(userinfo):
         return True
@@ -1184,6 +1190,9 @@ def _is_dotted_proxy_hostport(cand_host: str) -> bool:
     """Return True iff *cand_host* is an explicit dotted/localhost/IPv6 `host:port` (excluding numeric version tags like `v1.0:10`)."""
     if not _is_explicit_proxy_hostport(cand_host):
         return False
+    port_s = _extract_host_port_suffix(cand_host)
+    if not (port_s and port_s.isascii() and port_s.isdigit()):
+        return False
     if cand_host.startswith("["):
         return True
     host_part = cand_host.rsplit(":", 1)[0].rstrip(".")
@@ -1258,7 +1267,13 @@ def _is_forbidden_kv_token(word: str) -> bool:
     if "@" in core:
         before_at, _sep, after_at = core.rpartition("@")
         cand_host = re.split(r"[/?#]", after_at, maxsplit=1)[0]
-        if _is_explicit_proxy_hostport(cand_host):
+        port_s = _extract_host_port_suffix(cand_host)
+        if (
+            port_s
+            and port_s.isascii()
+            and port_s.isdigit()
+            and _is_explicit_proxy_hostport(cand_host)
+        ):
             return False
         if before_at.endswith("=") and _HOST_LIKE_RE.match(cand_host):
             return False
@@ -1315,11 +1330,17 @@ def _has_forbidden_email_continuation(
             if not tail_segs:
                 return True
             tail = "".join(tail_segs)
-            if (
-                "@" in tail
-                or "=" in tail
-                or any(_KV_TOKEN_RE.match(t) for t in tail_segs)
-            ):
+            auth_tail = re.split(r"[/?#]", tail, maxsplit=1)[0]
+            has_auth_kv = False
+            for t in tail_segs:
+                m_delim = re.search(r"[/?#]", t)
+                t_head = t[: m_delim.start()] if m_delim is not None else t
+                if t_head and _KV_TOKEN_RE.match(t_head):
+                    has_auth_kv = True
+                    break
+                if m_delim is not None:
+                    break
+            if "@" in auth_tail or "=" in auth_tail or has_auth_kv:
                 return True
             _sub_ql, sub_core, _sub_tr, _sub_qr = _strip_url_candidate_affixes(
                 "".join(group[idx:])
@@ -1464,7 +1485,7 @@ def _is_complete_url_refusing_join(
             s0_red_rest = s0_red[m_pfx.end() :]
             s0_at = s0_red_rest.find("@")
             s0_host = _cand_host_after_at(s0_red_rest, s0_at) if s0_at != -1 else ""
-            s0_has_cred_colon = ":" in first_auth.partition("@")[0]
+            s0_has_cred_colon = ":" in first_auth.rpartition("@")[0]
             s0_has_path = any(ch in first_rest for ch in ("/", "?", "#"))
             s0_port = _extract_host_port_suffix(s0_host)
             s0_has_post_at_colon = bool(s0_port)
@@ -1572,9 +1593,16 @@ def _is_complete_url_refusing_join(
                                     not has_blocking_kv
                                     or (allow_quotes and s0_is_incomplete_host)
                                 )
+                                and not has_leading_colon_metric
                                 and (
                                     not s0_looks_complete_host
-                                    or (ends_dotted_proxy and not next_has_raw_kv)
+                                    or not next_has_raw_kv
+                                    or (
+                                        ends_dotted_proxy
+                                        and s0_has_cred_colon
+                                        and not s0_port
+                                        and not s0_has_path
+                                    )
                                 )
                             )
                             or (
