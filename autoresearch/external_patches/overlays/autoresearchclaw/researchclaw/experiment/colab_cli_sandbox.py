@@ -350,55 +350,53 @@ _SINGLE_LABEL_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
 )
 _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_METRIC_IDENT_PAT = r"(?:[A-Za-z_][A-Za-z0-9_.-]*|[0-9]+[A-Za-z_][A-Za-z0-9_.-]*)"
 _COLON_METRIC_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*:[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+    rf"^{_METRIC_IDENT_PAT}:[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
 )
-_COLON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:$")
+_COLON_KEY_RE = re.compile(rf"^{_METRIC_IDENT_PAT}:$")
 _FLOAT_COLON_METRIC_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*:(?:[+-]?[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[+-]?[0-9]+[eE][+-]?[0-9]+|[+-][0-9]+)$"
+    rf"^{_METRIC_IDENT_PAT}:(?:[+-]?[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[+-]?[0-9]+[eE][+-]?[0-9]+|[+-][0-9]+)$"
 )
 _SCALAR_NUM_RE = re.compile(r"^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?[.,;!?)]*$")
 _KV_SCALAR_METRIC_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*=[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+    rf"^{_METRIC_IDENT_PAT}=[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
 )
-_URLLIB3_INVALID_HOST_PORT_RE = re.compile(
-    r"Failed\s+to\s+parse:\s*(?:"
-    r"'(?!\[REDACTED\]')(?:(?!Failed\s+to\s+parse:).)*?'"
-    r'|"(?!\[REDACTED\]")(?:(?!Failed\s+to\s+parse:).)*?"'
-    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
-    r'|\\"(?!\[REDACTED\]\\")(?:(?!Failed\s+to\s+parse:).)*?\\"'
-    r")\s+is\s+not\s+a\s+valid\s+host(\s+or\s+port)?",
-    re.IGNORECASE | re.DOTALL,
-)
-_URLLIB3_INVALID_HOST_CHAR_RE = re.compile(
-    r"Failed\s+to\s+parse:\s*Host\s+(?:"
-    r"'(?!\[REDACTED\]')(?:(?!Failed\s+to\s+parse:).)*?'"
-    r'|"(?!\[REDACTED\]")(?:(?!Failed\s+to\s+parse:).)*?"'
-    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
-    r'|\\"(?!\[REDACTED\]\\")(?:(?!Failed\s+to\s+parse:).)*?\\"'
-    r")(\s+contains\s+invalid(?:\s+percent-\s*encoded\s+control)?\s+character)",
-    re.IGNORECASE | re.DOTALL,
-)
-_URLLIB3_INVALID_IDNA_LABEL_RE = re.compile(
-    r"Failed\s+to\s+parse:\s*Name\s+(?:"
-    r"'(?!\[REDACTED\]')(?:(?!Failed\s+to\s+parse:).)*?'"
-    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
-    r")\s+is\s+not\s+a\s+valid\s+IDNA\s+label",
-    re.IGNORECASE | re.DOTALL,
-)
 _URLLIB3_WS = r"(?:\s|\\{1,2}[rn])"
-_URLLIB3_INVALID_LABEL_RE = re.compile(
-    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*(?:"
+_URLLIB3_QUOTED_ARG_PAT = (
     rf"(?P<q1>')(?!\[REDACTED\]')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?'"
     rf'|(?P<q2>")(?!\[REDACTED\]")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?"'
     rf"|(?P<q3>\\\\')(?!\[REDACTED\]\\\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\'"
     rf"|(?P<q4>\\')(?!\[REDACTED\]\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\'"
     rf'|(?P<q5>\\\\")(?!\[REDACTED\]\\\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\"'
     rf'|(?P<q6>\\")(?!\[REDACTED\]\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\"'
+)
+_URLLIB3_INVALID_HOST_PORT_RE = re.compile(
+    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*(?:"
+    rf"{_URLLIB3_QUOTED_ARG_PAT}"
+    rf"){_URLLIB3_WS}+is{_URLLIB3_WS}+not{_URLLIB3_WS}+a{_URLLIB3_WS}+valid{_URLLIB3_WS}+host"
+    rf"(?P<or_port>{_URLLIB3_WS}+or{_URLLIB3_WS}+port)?",
+    re.IGNORECASE | re.DOTALL,
+)
+_URLLIB3_INVALID_HOST_CHAR_RE = re.compile(
+    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*Host{_URLLIB3_WS}+(?:"
+    rf"{_URLLIB3_QUOTED_ARG_PAT}"
+    rf")(?P<tail>{_URLLIB3_WS}+contains{_URLLIB3_WS}+invalid(?:{_URLLIB3_WS}+percent-{_URLLIB3_WS}*encoded{_URLLIB3_WS}+control)?{_URLLIB3_WS}+character)",
+    re.IGNORECASE | re.DOTALL,
+)
+_URLLIB3_INVALID_IDNA_LABEL_RE = re.compile(
+    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*Name{_URLLIB3_WS}+(?:"
+    rf"{_URLLIB3_QUOTED_ARG_PAT}"
+    rf"){_URLLIB3_WS}+is{_URLLIB3_WS}+not{_URLLIB3_WS}+a{_URLLIB3_WS}+valid{_URLLIB3_WS}+IDNA{_URLLIB3_WS}+label",
+    re.IGNORECASE | re.DOTALL,
+)
+_URLLIB3_INVALID_LABEL_RE = re.compile(
+    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*(?:"
+    rf"{_URLLIB3_QUOTED_ARG_PAT}"
     rf"){_URLLIB3_WS}*,{_URLLIB3_WS}*label{_URLLIB3_WS}+empty{_URLLIB3_WS}+or{_URLLIB3_WS}+too{_URLLIB3_WS}+long",
     re.IGNORECASE | re.DOTALL,
 )
@@ -441,35 +439,61 @@ _UNASSIGN_EP_MASK_RE = re.compile(
 )
 _UNASSIGN_CONT_LINE_RE = re.compile(r"(\r?\n)([a-z0-9_.-]+)")
 _MIDWORD_WRAP_RE = re.compile(r"(?<=[a-z0-9_/-])\r?\n(?=[a-z0-9_/-])")
+_RICH_VBAR_PAT = r"(?:│|\\{1,2}[uU]2502)"
+_RICH_VBAR_RE = re.compile(_RICH_VBAR_PAT)
+_RICH_BOX_NEW_LINE_BODY = (
+    rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*(?:(?:❱|\\{{1,2}}[uU]2771)[ \t]*)?\d+[ \t]*{_RICH_VBAR_PAT}"
+)
+_ESC_NL_PAT = r"(?:(?<!\\)\\r\\n|(?<!\\)\\\\r\\\\n|(?<!\\)\\n|(?<!\\)\\\\n)"
+_RAW_RICH_BORDER_SEP = (
+    rf"(?:[ \t]*+{_RICH_VBAR_PAT})++[ \t]*+\r?\n"
+    rf"(?!{_RICH_BOX_NEW_LINE_BODY})"
+    rf"(?:[ \t]*+{_RICH_VBAR_PAT}[ \t]*+)++"
+)
+_ESC_RICH_BORDER_SEP = (
+    rf"(?:[ \t]*+{_RICH_VBAR_PAT})++[ \t]*+{_ESC_NL_PAT}"
+    rf"(?!{_RICH_BOX_NEW_LINE_BODY})"
+    rf"(?:[ \t]*+{_RICH_VBAR_PAT}[ \t]*+)++"
+)
+_RAW_WRAP_SEP_PAT = rf"(?:{_RAW_RICH_BORDER_SEP}|\r?\n)"
+_ESC_WRAP_SEP_PAT = rf"(?:{_ESC_RICH_BORDER_SEP}|{_ESC_NL_PAT})"
+_RAW_WRAP_SEP_SPLIT_RE = re.compile(rf"({_RAW_WRAP_SEP_PAT})")
+_ESC_WRAP_SEP_SPLIT_RE = re.compile(rf"({_ESC_WRAP_SEP_PAT})")
 _URL_CONT_CHAR = (
-    r"(?:(?<=\n)[0-9A-Fa-f:.]*+\]"
-    r"|\[[0-9A-Fa-f:.]++(?:\]|(?=\r?\n))"
-    r"|[^\s'\"\\<>{}\[\],;()]++)"
+    r"(?:(?:(?<=\n)|(?<=│ ))[0-9A-Fa-f:.]*+\]"
+    r"|\[[0-9A-Fa-f:.]++\]"
+    r"|\[[0-9A-Fa-f:.]*+(?=\r?\n|[ \t]*│)"
+    r"|(?:(?!"
+    + f",{_ANY_URI_SCHEME}://"
+    + r")[^\s'\"\\<>{}\[\];()│╭╰─])++)"
 )
 _WRAPPED_PROXY_URL_RE = re.compile(
     r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_URL_CONT_CHAR}*+"
-    rf"(?:\r?\n{_URL_CONT_CHAR}++)++",
+    rf"(?:{_RAW_WRAP_SEP_PAT}{_URL_CONT_CHAR}++)++",
     re.IGNORECASE,
 )
 _ESCAPED_URL_CONT_CHAR = (
     r"(?:(?<=\\n)[0-9A-Fa-f:.]*+\]"
-    r"|\[[0-9A-Fa-f:.]++(?:\]|(?=(?<!\\)\\r\\n|(?<!\\)\\n))"
-    r"|[^\s'\"\\<>{}\[\],;()]++)"
+    r"|\[[0-9A-Fa-f:.]++\]"
+    rf"|\[[0-9A-Fa-f:.]*+(?={_ESC_NL_PAT}|[ \t]*{_RICH_VBAR_PAT})"
+    r"|(?:(?!"
+    + f",{_ANY_URI_SCHEME}://"
+    + r")[^\s'\"\\<>{}\[\];()│╭╰─])++)"
 )
 _ESCAPED_WRAPPED_PROXY_URL_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?:(?<=\\n)(?<!\\\\n))|(?:(?<=\\r)(?<!\\\\r))|(?:(?<=\\t)(?<!\\\\t))|(?<![A-Za-z0-9+.'\"-]))"
+    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_ESCAPED_URL_CONT_CHAR}*+"
-    rf"(?:(?:(?<!\\)\\r\\n|(?<!\\)\\n){_ESCAPED_URL_CONT_CHAR}++)++",
+    rf"(?:{_ESC_WRAP_SEP_PAT}{_ESCAPED_URL_CONT_CHAR}++)++",
     re.IGNORECASE,
 )
 _PROXY_SCHEME_URL_IN_TEXT_RE = re.compile(
     r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
-    r"[^\s'\"\\<>{}\[\],;()/?#]*+[/?#][^\s'\"\\<>{}\[\],;()@]*+@"
-    r"(?:[^\s'\"\\<>{}\[\],;()]|\[[0-9A-Fa-f:.]+\])++",
+    r"[^\s'\"\\<>{}\[\],;()/?#│╭╰─]*+[/?#][^\s'\"\\<>{}\[\],;()@│╭╰─]*+@"
+    r"(?:[^\s'\"\\<>{}\[\],;()│╭╰─]|\[[0-9A-Fa-f:.]+\])++",
     re.IGNORECASE,
 )
 _DICT_CONT_PRIMITIVE_RE = re.compile(
@@ -604,32 +628,31 @@ _WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
     }
 )
 _WRAPPED_QUERY_URL_START_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
+    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://"
+    r"|(?:^|(?<=[\s'\"(:])|(?<=\\n)|(?<=\\r)|(?<=\\t))/[A-Za-z0-9_./%-]*+"
+    r"(?:(?:\r?\n|\\{1,2}r\\{1,2}n|\\{1,2}n)[A-Za-z0-9_./%-]++){0,4}\?",
     re.IGNORECASE,
 )
 _URL_QUERY_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'<>()[]{}\\,;`")
 _LOG_HEADER_LINE_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t]|\\{1,2}t|$)"
+    rf"^{_METRIC_IDENT_PAT}[ \t]*:(?:[ \t]|\\{{1,2}}t|$)"
 )
 _SPACE_COLON_METRIC_LINE_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+:(?:[ \t]|\\{1,2}t)*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{1,2}[rnt])"
+    rf"^{_METRIC_IDENT_PAT}[ \t]+:(?:[ \t]|\\{{1,2}}t)*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{{1,2}}[rnt])"
 )
 _SPACE_EQ_METRIC_LINE_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+=[ \t]*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{1,2}[rnt])"
+    rf"^{_METRIC_IDENT_PAT}[ \t]+=[ \t]*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{{1,2}}[rnt])"
 )
-_STRICT_KV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=\s&]")
+_STRICT_KV_ASSIGN_RE = re.compile(rf"^{_METRIC_IDENT_PAT}=[^=\s&]")
 _NEXT_LINE_METRIC_TAIL_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+(?:"
+    rf"^{_METRIC_IDENT_PAT}[ \t]+(?:"
     r"[0-9]+(?:/[0-9]+)?[ \t]*:(?:[ \t]|\\{1,2}t|$)"
-    r"|[A-Za-z_][A-Za-z0-9_.-]*(?:[ \t]*=[ \t]*[^=\s&]|[ \t]*:(?:[ \t]|\\{1,2}t|[+-]?[0-9]))"
+    rf"|{_METRIC_IDENT_PAT}(?:[ \t]*=[ \t]*[^=\s&]|[ \t]*:(?:[ \t]|\\{{1,2}}t|[+-]?[0-9]))"
     r")"
 )
-_RICH_VBAR_PAT = r"(?:│|\\{1,2}[uU]2502)"
-_RICH_BOX_CONT_PREFIX_RE = re.compile(rf"^[ \t]*{_RICH_VBAR_PAT}[ \t]+")
-_RICH_BOX_NEW_LINE_RE = re.compile(
-    rf"^[ \t]*{_RICH_VBAR_PAT}[ \t]*(?:(?:❱|\\{{1,2}}[uU]2771)[ \t]*)?\d+[ \t]*{_RICH_VBAR_PAT}"
-)
-_RICH_BOX_RIGHT_BORDER_RE = re.compile(rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*$")
+_RICH_BOX_CONT_PREFIX_RE = re.compile(rf"^(?:[ \t]*{_RICH_VBAR_PAT}[ \t]*)+")
+_RICH_BOX_NEW_LINE_RE = re.compile(rf"^{_RICH_BOX_NEW_LINE_BODY}")
+_RICH_BOX_RIGHT_BORDER_RE = re.compile(rf"(?:[ \t]*{_RICH_VBAR_PAT})+[ \t]*$")
 _WRAPPED_QUERY_NON_CONT_PREFIXES: tuple[str, ...] = (
     "╭",
     "│",
@@ -882,6 +905,8 @@ def _next_lines_have_query_amp(
             if m_rb is None:
                 return False
             line = _RICH_BOX_RIGHT_BORDER_RE.sub("", line[m_rb.end() :])
+            if _RICH_VBAR_RE.search(line):
+                return False
         if (
             not line
             or line[0] in (" ", "\t")
@@ -920,18 +945,31 @@ def _next_lines_have_query_amp(
 
 
 def _scan_wrapped_query_url_secret_spans(
-    text: str, start: int
+    text: str, start: int, *, match_end: int | None = None
 ) -> tuple[list[tuple[int, int]], int]:
-    """Scan a wrapped `http(s)://`/`ws(s)://` URL from *start* for secret query value spans."""
+    """Scan a wrapped `http(s)://`/`ws(s)://` or relative `/...?` URL from *start* for secret query value spans."""
     n = len(text)
     pos = start
-    state = "authority"
+    is_relative = bool(
+        start < n
+        and text[start] == "/"
+        and match_end is not None
+        and match_end > start
+        and text[match_end - 1] == "?"
+    )
+    state = "query_key" if is_relative else "authority"
     bracket_depth = 0
     expected_bs = 0
     win = text[max(0, start - 512) : min(n, start + 4096)]
     win_low = win.lower()
+    prev_raw_nl = text.rfind("\n", 0, start)
+    raw_line_start = prev_raw_nl + 1
+    odd_single_esc_dq = (
+        _count_single_escaped_dquotes(text, raw_line_start, start) % 2
+    ) == 1
     allow_double = (
-        (start >= 3 and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t"))
+        odd_single_esc_dq
+        or (start >= 3 and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t"))
         or (start >= 2 and text[start - 2 : start] == '\\"')
         or any(
             tok in win_low
@@ -947,14 +985,15 @@ def _scan_wrapped_query_url_secret_spans(
             )
         )
     )
-    # Detect whether the URL starts inside a Rich boxed source/locals frame (`│ ... │` or `\u2502 ... \u2502`).
-    prev_raw_nl = text.rfind("\n", 0, start)
+    # Detect whether the URL starts inside a Rich boxed source/locals/panel/table frame (`│ ... │` or `\u2502 ... \u2502`).
     prev_esc_nl = text.rfind("\\n", 0, start)
     if prev_esc_nl > prev_raw_nl:
         line_prefix = text[prev_esc_nl + 2 : start]
     else:
-        line_prefix = text[prev_raw_nl + 1 : start]
-    in_rich_box = bool(_RICH_BOX_CONT_PREFIX_RE.match(line_prefix))
+        line_prefix = text[raw_line_start:start]
+    in_rich_box = bool(
+        _RICH_BOX_CONT_PREFIX_RE.match(line_prefix) or _RICH_VBAR_RE.search(line_prefix)
+    )
 
     partial_key: list[str] = []
     cur_secret_start: int | None = None
@@ -979,11 +1018,15 @@ def _scan_wrapped_query_url_secret_spans(
             cur_secret_start = None
             cur_secret_end = -1
 
-    # Advance past scheme `://`
-    scheme_end = text.find("://", start)
-    if scheme_end == -1:
-        return [], start
-    pos = scheme_end + 3
+    if is_relative:
+        assert match_end is not None
+        pos = match_end
+    else:
+        # Advance past scheme `://`
+        scheme_end = text.find("://", start)
+        if scheme_end == -1:
+            return [], start
+        pos = scheme_end + 3
 
     while pos < n:
         i = pos
@@ -1002,17 +1045,22 @@ def _scan_wrapped_query_url_secret_spans(
                     break
             if in_rich_box and ch in (" ", "\t", "│", "\\"):
                 k = i
-                while k < n and text[k] in (" ", "\t"):
-                    k += 1
-                vbar_len = 0
-                if k < n and text[k] == "│":
-                    vbar_len = 1
-                elif k + 6 <= n and text[k : k + 6].lower() == "\\u2502":
-                    vbar_len = 6
-                elif k + 7 <= n and text[k : k + 7].lower() == "\\\\u2502":
-                    vbar_len = 7
-                if vbar_len:
+                vbar_count = 0
+                while k < n:
+                    while k < n and text[k] in (" ", "\t"):
+                        k += 1
+                    vbar_len = 0
+                    if k < n and text[k] == "│":
+                        vbar_len = 1
+                    elif k + 6 <= n and text[k : k + 6].lower() == "\\u2502":
+                        vbar_len = 6
+                    elif k + 7 <= n and text[k : k + 7].lower() == "\\\\u2502":
+                        vbar_len = 7
+                    if not vbar_len:
+                        break
+                    vbar_count += 1
                     k += vbar_len
+                if vbar_count:
                     while k < n and text[k] in (" ", "\t"):
                         k += 1
                     if k >= n or text[k] in ("\r", "\n"):
@@ -1155,6 +1203,9 @@ def _scan_wrapped_query_url_secret_spans(
                 return secret_spans, i
             next_content_start = nl_end + m_rb.end()
             next_line = _RICH_BOX_RIGHT_BORDER_RE.sub("", raw_next_line[m_rb.end() :])
+            if _RICH_VBAR_RE.search(next_line):
+                _flush_secret()
+                return secret_spans, i
         else:
             next_line = raw_next_line
 
@@ -1247,8 +1298,12 @@ def _scan_wrapped_query_url_secret_spans(
 
 
 def _redact_wrapped_url_query_secrets(text: str) -> str:
-    """Redact query-string runtime/OAuth tokens split across Rich/terminal line wraps in `http(s)://`/`ws(s)://` URLs."""
-    if not text or (("\n" not in text) and ("\\n" not in text)) or "://" not in text:
+    """Redact query-string runtime/OAuth tokens split across Rich/terminal line wraps in absolute or relative URLs."""
+    if (
+        not text
+        or (("\n" not in text) and ("\\n" not in text))
+        or (("://" not in text) and ("?" not in text))
+    ):
         return text
     spans: list[tuple[int, int]] = []
     pos = 0
@@ -1257,25 +1312,44 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
         m = _WRAPPED_QUERY_URL_START_RE.search(text, pos)
         if m is None:
             break
-        url_spans, end_pos = _scan_wrapped_query_url_secret_spans(text, m.start())
+        url_spans, end_pos = _scan_wrapped_query_url_secret_spans(
+            text, m.start(), match_end=m.end()
+        )
         if url_spans:
             spans.extend(url_spans)
         next_pos = max(end_pos, m.end())
-        # Re-scan nested `http(s)://`/`ws(s)://` URLs embedded inside non-secret query params.
-        nested_m = _WRAPPED_QUERY_URL_START_RE.search(text, m.end(), next_pos)
-        if nested_m is not None and not any(
-            s_start <= nested_m.start() < s_end for s_start, s_end in url_spans
-        ):
-            pos = nested_m.start()
-        else:
-            pos = next_pos
+        # Scan ALL nested URL starts inside [m.end(), next_pos) that are not already covered by a secret span.
+        nested_pos = m.end()
+        while nested_pos < next_pos:
+            nested_m = _WRAPPED_QUERY_URL_START_RE.search(text, nested_pos, next_pos)
+            if nested_m is None:
+                break
+            if any(
+                s_start <= nested_m.start() < s_end for s_start, s_end in spans
+            ):
+                nested_pos = nested_m.end()
+                continue
+            nested_spans, nested_end = _scan_wrapped_query_url_secret_spans(
+                text, nested_m.start(), match_end=nested_m.end()
+            )
+            if nested_spans:
+                spans.extend(nested_spans)
+            nested_pos = nested_m.end()
+            next_pos = max(next_pos, nested_end)
+        pos = next_pos
     if not spans:
         return text
+    spans.sort(key=lambda sp: (sp[0], -sp[1]))
+    merged: list[tuple[int, int]] = []
+    for s_start, s_end in spans:
+        if merged and s_start <= merged[-1][1]:
+            if s_end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], s_end)
+        else:
+            merged.append((s_start, s_end))
     pieces: list[str] = []
     cursor = 0
-    for s_start, s_end in spans:
-        if s_start < cursor:
-            continue
+    for s_start, s_end in merged:
         pieces.append(text[cursor:s_start])
         pieces.append("[REDACTED]")
         cursor = s_end
@@ -1440,7 +1514,7 @@ def _redact_scoped_colab_tokens(text: str) -> str:
 def _cand_host_after_at(rest: str, at_pos: int) -> str:
     after_at = rest[at_pos + 1 :]
     host_end = len(after_at)
-    for delim in ("/", "?", "#"):
+    for delim in ("/", "?", "#", ","):
         d_idx = after_at.find(delim)
         if d_idx != -1 and d_idx < host_end:
             host_end = d_idx
@@ -1534,8 +1608,42 @@ def _redact_proxy_url_core(raw: str, *, strict_proxy: bool = False) -> str:
             auth_end = idx
     authority = rest[:auth_end]
     if "@" in authority:
+        csv_tail = ""
+        if not strict_proxy and "," in authority:
+            for at_idx, ch in enumerate(authority):
+                if ch != "@":
+                    continue
+                rest_after_at = authority[at_idx + 1 :]
+                comma_pos = rest_after_at.find(",")
+                if comma_pos <= 0:
+                    continue
+                cand_host = rest_after_at[:comma_pos]
+                after_comma = rest_after_at[comma_pos + 1 :]
+                if (
+                    _HOST_LIKE_RE.match(cand_host) or _HOSTPORT_RE.match(cand_host)
+                ) and (
+                    "@" not in after_comma
+                    or _EMAIL_LIKE_RE.match(after_comma.split(",", 1)[0])
+                ):
+                    cut = at_idx + 1 + comma_pos
+                    csv_tail = authority[cut:]
+                    authority = authority[:cut]
+                    break
         userinfo, _sep, hostport = authority.rpartition("@")
         if userinfo and userinfo != "[REDACTED]":
+            if not strict_proxy and "," in userinfo:
+                if ":" not in userinfo:
+                    return raw
+                if ":" not in hostport:
+                    left_hp, _comma, right_local = userinfo.partition(",")
+                    if (
+                        _DOTTED_HOSTPORT_RE.match(left_hp)
+                        and "," not in right_local
+                        and ":" not in right_local
+                        and _EMAIL_LIKE_RE.match(f"{right_local}@{hostport}")
+                        and not rest[auth_end:].startswith("/")
+                    ):
+                        return raw
             if "@" in rest[auth_end:]:
                 tail_ats = [
                     idx for idx in range(auth_end, len(rest)) if rest[idx] == "@"
@@ -1581,7 +1689,7 @@ def _redact_proxy_url_core(raw: str, *, strict_proxy: bool = False) -> str:
                             cand_host
                         ) or _SINGLE_LABEL_HOST_RE.match(cand_host):
                             return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-            return f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
+            return f"{raw[:auth_start]}[REDACTED]@{hostport}{csv_tail}{rest[auth_end:]}"
     elif "@" in rest:
         # Two-pass fallback for unescaped `/`, `?`, or `#` inside proxy userinfo before `@host[:port]`.
         at_positions = [idx for idx, ch in enumerate(rest) if ch == "@"]
@@ -2252,6 +2360,12 @@ def _is_complete_url_refusing_join(
     if "@" in s0_core:
         if first_auth.startswith("[REDACTED]@"):
             return True
+        if "," in first_auth and not has_at_in_next:
+            left_csv, _c, right_csv = first_auth.partition(",")
+            if (
+                _HOST_LIKE_RE.match(left_csv) or _DOTTED_HOSTPORT_RE.match(left_csv)
+            ) and _EMAIL_LIKE_RE.match(right_csv):
+                return True
         s0_red = _redact_proxy_url_core(s0_core)
         if s0_red != s0_core:
             s0_red_rest = s0_red[m_pfx.end() :]
@@ -2420,10 +2534,31 @@ def _is_complete_url_refusing_join(
                 )
             )
             first_after_auth = first_rest[len(first_auth) :] + s0_trail
+            next_joined = "".join(next_segs)
+            next_joined_core = (
+                _strip_url_candidate_affixes(next_joined)[1]
+                if allow_quotes
+                else next_joined.rstrip(".,:;!?")
+            )
+            s0_last_at_host = _cand_host_after_at(s0_core, s0_core.rfind("@"))
+            s0_ends_numeric_hostport = bool(
+                s0_last_at_host
+                and _is_numeric_explicit_proxy_hostport(s0_last_at_host)
+            )
+            cont_is_pure_port_digits = bool(
+                s0_ends_numeric_hostport
+                and s0_core.endswith(f"@{s0_last_at_host}")
+                and not s0_trail
+                and next_joined_core.isascii()
+                and next_joined_core.isdigit()
+            )
+            has_colon_key_next = any(_COLON_KEY_RE.match(seg) for seg in next_segs)
             can_extend_boundary_at = bool(
                 not has_at_in_next
                 and s0_has_path
                 and cont_is_space_free
+                and not has_colon_key_next
+                and (not s0_ends_numeric_hostport or cont_is_pure_port_digits)
                 and (
                     s0_has_cred_colon
                     or s0_has_post_at_colon
@@ -2448,7 +2583,6 @@ def _is_complete_url_refusing_join(
                     )
                 )
             )
-            next_joined = "".join(next_segs)
             next_port_tail = (
                 next_joined[1:].rstrip(".,:;!?)>}'\"\\")
                 if next_joined.startswith(":")
@@ -2545,7 +2679,7 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
             outer_ser_q = '"'
         elif odd_sq and not odd_dq:
             outer_ser_q = "'"
-        parts = re.split(r"([ \t]*(?:(?<!\\)\\r\\n|(?<!\\)\\n)[ \t]*|[ \t]+)", raw_body)
+        parts = re.split(rf"([ \t]*{_ESC_NL_PAT}[ \t]*|[ \t]+)", raw_body)
     else:
         parts = re.split(r"([ \t]*\r?\n[ \t]*|[ \t]+)", raw_body)
     segs = parts[0::2]
@@ -2663,6 +2797,10 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
     if best is not None:
         end_idx, _joined, redacted = best
         tail_after = "".join(parts[2 * end_idx + 1 :])
+        if tail_after and "@" in tail_after and "failed" in tail_after.lower():
+            tail_after = _URLLIB3_FAILED_PARSE_URL_RE.sub(
+                _replace_urllib3_failed_parse_url, tail_after
+            )
         return prefix + redacted + tail_after
     return match.group(0)
 
@@ -2673,10 +2811,20 @@ def _replace_wrapped_proxy_url(
     """Rejoin and redact Rich/terminal-wrapped proxy URLs without merging unrelated log lines."""
     raw_match = match.group(0)
     parts = (
-        re.split(r"((?<!\\)\\r\\n|(?<!\\)\\n)", raw_match)
+        _ESC_WRAP_SEP_SPLIT_RE.split(raw_match)
         if escaped
-        else re.split(r"(\r?\n)", raw_match)
+        else _RAW_WRAP_SEP_SPLIT_RE.split(raw_match)
     )
+
+    def _redact_tail(tail: str) -> str:
+        if tail and "://" in tail and "@" in tail:
+            if escaped:
+                return _ESCAPED_WRAPPED_PROXY_URL_RE.sub(
+                    lambda m: _replace_wrapped_proxy_url(m, escaped=True), tail
+                )
+            return _WRAPPED_PROXY_URL_RE.sub(_replace_wrapped_proxy_url, tail)
+        return tail
+
     segs = parts[0::2]
     max_segs = len(segs)
     for i in range(1, max_segs):
@@ -2685,6 +2833,11 @@ def _replace_wrapped_proxy_url(
             break
     segs = segs[:max_segs]
     if len(segs) < 2 or not any("@" in s for s in segs):
+        if len(parts) > 2:
+            tail_after = "".join(parts[1:])
+            redacted_tail = _redact_tail(tail_after)
+            if redacted_tail != tail_after:
+                return parts[0] + redacted_tail
         return raw_match
     best: tuple[int, str, str, str] | None = None
     for cand_end in range(1, len(segs)):
@@ -2727,8 +2880,13 @@ def _replace_wrapped_proxy_url(
             best = (cand_end, joined, redacted_core, trail)
     if best is not None:
         cand_end, _joined, redacted_core, trail = best
-        tail_after = "".join(parts[2 * cand_end + 1 :])
+        tail_after = _redact_tail("".join(parts[2 * cand_end + 1 :]))
         return redacted_core + trail + tail_after
+    if len(parts) > 2:
+        tail_after = "".join(parts[1:])
+        redacted_tail = _redact_tail(tail_after)
+        if redacted_tail != tail_after:
+            return parts[0] + redacted_tail
     return raw_match
 
 
@@ -2799,7 +2957,7 @@ def _find_next_unescaped_dquote(text: str, start: int, end: int) -> int:
     return -1
 
 
-def _replace_urllib3_invalid_label(match: re.Match[str]) -> str:
+def _pick_urllib3_quote(match: re.Match[str]) -> str:
     esc_q = (
         match.group("q3")
         or match.group("q4")
@@ -2807,17 +2965,36 @@ def _replace_urllib3_invalid_label(match: re.Match[str]) -> str:
         or match.group("q6")
     )
     if esc_q:
-        q = esc_q
-    elif match.group("q2"):
+        return esc_q
+    if match.group("q2"):
         text = match.string
         line_start = text.rfind("\n", 0, match.start()) + 1
-        q = (
+        return (
             '"'
             if (_count_unescaped_quote(text, line_start, match.start(), "'") % 2) == 1
             else "'"
         )
-    else:
-        q = "'"
+    return "'"
+
+
+def _replace_urllib3_invalid_host_port(match: re.Match[str]) -> str:
+    q = _pick_urllib3_quote(match)
+    suffix = " or port" if match.group("or_port") else ""
+    return f"Failed to parse: {q}[REDACTED]{q} is not a valid host{suffix}"
+
+
+def _replace_urllib3_invalid_host_char(match: re.Match[str]) -> str:
+    q = _pick_urllib3_quote(match)
+    return f"Failed to parse: Host {q}[REDACTED]{q}{match.group('tail')}"
+
+
+def _replace_urllib3_invalid_idna_label(match: re.Match[str]) -> str:
+    q = _pick_urllib3_quote(match)
+    return f"Failed to parse: Name {q}[REDACTED]{q} is not a valid IDNA label"
+
+
+def _replace_urllib3_invalid_label(match: re.Match[str]) -> str:
+    q = _pick_urllib3_quote(match)
     return f"Failed to parse: {q}[REDACTED]{q}, label empty or too long"
 
 
@@ -2942,18 +3119,13 @@ def _redact_colab_secrets(text: str | None) -> str:
         return ""
     redacted = _ANSI_ESCAPE_RE.sub("", str(text))
     redacted = _URLLIB3_INVALID_HOST_PORT_RE.sub(
-        lambda m: (
-            "Failed to parse: '[REDACTED]' is not a valid host or port"
-            if m.group(1)
-            else "Failed to parse: '[REDACTED]' is not a valid host"
-        ),
-        redacted,
+        _replace_urllib3_invalid_host_port, redacted
     )
     redacted = _URLLIB3_INVALID_HOST_CHAR_RE.sub(
-        r"Failed to parse: Host '[REDACTED]'\1", redacted
+        _replace_urllib3_invalid_host_char, redacted
     )
     redacted = _URLLIB3_INVALID_IDNA_LABEL_RE.sub(
-        "Failed to parse: Name '[REDACTED]' is not a valid IDNA label", redacted
+        _replace_urllib3_invalid_idna_label, redacted
     )
     redacted = _URLLIB3_INVALID_LABEL_RE.sub(
         _replace_urllib3_invalid_label, redacted
@@ -2975,7 +3147,9 @@ def _redact_colab_secrets(text: str | None) -> str:
         )
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
-    if (("\n" in redacted) or ("\\n" in redacted)) and "://" in redacted:
+    if (("\n" in redacted) or ("\\n" in redacted)) and (
+        ("://" in redacted) or ("?" in redacted)
+    ):
         redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
@@ -3608,6 +3782,9 @@ class _ColabCleanupState:
     pending_stop_state_files: dict[str, Path | None] = field(default_factory=dict)
     session_endpoints: dict[str, str] = field(default_factory=dict)
     ephemeral_state_files_to_clean: set[Path] = field(default_factory=set)
+    lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
 
 def _resolve_stop_target(
@@ -3752,7 +3929,7 @@ def _stop_session_for_state(
 
 def _finalize_colab_cli_state(state: _ColabCleanupState) -> None:
     """Deterministic GC / `atexit` teardown for owned Colab sessions and ephemeral state files."""
-    with _defer_sigterm_exit():
+    with _defer_sigterm_exit(), state.lock:
         _finalize_colab_cli_state_unlocked(state)
 
 
@@ -3854,6 +4031,7 @@ class ColabCliSandbox:
             state_file=state_file,
             ephemeral_state_file=ephemeral_state_file,
         )
+        self._session_lock = self._cleanup_state.lock
         self._session_setup_done: bool = False
         self._allocated_hardware: str = ""
         self._invalidated_attached_sessions: set[str] = set()
@@ -4514,72 +4692,73 @@ class ColabCliSandbox:
 
     def close(self) -> None:
         """Release any agent-provisioned Colab VM so idle compute units are never burned."""
-        with _defer_sigterm_exit():
+        with _defer_sigterm_exit(), self._session_lock:
             self._close_unlocked()
 
     def _close_unlocked(self) -> None:
-        sess = self._active_session
-        owns = self._owns_session
-        self._active_session = None
-        self._owns_session = False
-        self._session_setup_done = False
+        with self._session_lock:
+            sess = self._active_session
+            owns = self._owns_session
+            self._active_session = None
+            self._owns_session = False
+            self._session_setup_done = False
 
-        to_stop: list[str] = [
-            target
-            for target in self._pending_stop_sessions
-            if not (self.config.keep_alive and sess and target == sess)
-        ]
-        if sess and owns and not self.config.keep_alive and sess not in to_stop:
-            to_stop.append(sess)
+            to_stop: list[str] = [
+                target
+                for target in self._pending_stop_sessions
+                if not (self.config.keep_alive and sess and target == sess)
+            ]
+            if sess and owns and not self.config.keep_alive and sess not in to_stop:
+                to_stop.append(sess)
 
-        remaining_failed: list[str] = []
-        if to_stop:
-            if not self._colab_bin:
-                remaining_failed.extend(to_stop)
-            else:
-                for target in to_stop:
-                    target_sf = self._pending_stop_state_files.get(
-                        target, self._state_file
-                    )
-                    if not self._stop_session_checked(
-                        target,
-                        timeout_sec=45.0,
-                        state_file_override=target_sf,
-                    ):
-                        remaining_failed.append(target)
-                        if target not in self._pending_stop_state_files:
-                            self._pending_stop_state_files[target] = target_sf
-                    else:
-                        self._pending_stop_state_files.pop(target, None)
+            remaining_failed: list[str] = []
+            if to_stop:
+                if not self._colab_bin:
+                    remaining_failed.extend(to_stop)
+                else:
+                    for target in to_stop:
+                        target_sf = self._pending_stop_state_files.get(
+                            target, self._state_file
+                        )
+                        if not self._stop_session_checked(
+                            target,
+                            timeout_sec=45.0,
+                            state_file_override=target_sf,
+                        ):
+                            remaining_failed.append(target)
+                            if target not in self._pending_stop_state_files:
+                                self._pending_stop_state_files[target] = target_sf
+                        else:
+                            self._pending_stop_state_files.pop(target, None)
 
-        self._pending_stop_sessions = remaining_failed
-        pending_sf_refs = {
-            self._pending_stop_state_files.get(t, self._state_file)
-            for t in remaining_failed
-        }
+            self._pending_stop_sessions = remaining_failed
+            pending_sf_refs = {
+                self._pending_stop_state_files.get(t, self._state_file)
+                for t in remaining_failed
+            }
 
-        ephem_candidates: set[Path] = set(self._ephemeral_state_files_to_clean)
-        if (
-            self._state_file is not None
-            and self._ephemeral_state_file
-            and not self.config.keep_alive
-        ):
-            ephem_candidates.add(self._state_file)
-
-        for sf_path in list(ephem_candidates):
-            if sf_path in pending_sf_refs:
-                continue
-            for p in (
-                sf_path,
-                Path(f"{sf_path}.lock"),
-                Path(f"{sf_path}.sandbox.lock"),
+            ephem_candidates: set[Path] = set(self._ephemeral_state_files_to_clean)
+            if (
+                self._state_file is not None
+                and self._ephemeral_state_file
+                and not self.config.keep_alive
             ):
-                try:
-                    if p.exists():
-                        p.unlink()
-                except OSError:
-                    pass
-            self._ephemeral_state_files_to_clean.discard(sf_path)
+                ephem_candidates.add(self._state_file)
+
+            for sf_path in list(ephem_candidates):
+                if sf_path in pending_sf_refs:
+                    continue
+                for p in (
+                    sf_path,
+                    Path(f"{sf_path}.lock"),
+                    Path(f"{sf_path}.sandbox.lock"),
+                ):
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
+                self._ephemeral_state_files_to_clean.discard(sf_path)
 
     def _ensure_ephemeral_state_file(self) -> None:
         """Switch to an isolated ephemeral session state file so user stores are never mutated."""
@@ -4590,7 +4769,7 @@ class ColabCliSandbox:
 
     def _invalidate_dead_session(self) -> None:
         """Clear cached warm-session state when the remote Colab VM has expired or disconnected."""
-        with _defer_sigterm_exit():
+        with _defer_sigterm_exit(), self._session_lock:
             stale = self._active_session
             was_owned = self._owns_session
             self._active_session = None
@@ -5015,7 +5194,24 @@ class ColabCliSandbox:
             return chain
         return [("cpu", "")]
 
+    def _set_active_session_guarded(self, sess_name: str, *, owns: bool) -> None:
+        prev_sess = self._active_session
+        prev_owns = self._owns_session
+        if (
+            prev_sess
+            and prev_owns
+            and not self.config.keep_alive
+            and prev_sess != sess_name
+        ):
+            self._record_pending_stop(prev_sess)
+        self._active_session = sess_name
+        self._owns_session = owns
+
     def _ensure_session(self) -> str:
+        with self._session_lock:
+            return self._ensure_session_locked()
+
+    def _ensure_session_locked(self) -> str:
         if self._active_session:
             try:
                 self._run_session_bootstrap_once(self._active_session)
@@ -5043,8 +5239,9 @@ class ColabCliSandbox:
                 clean_list = self._probe_existing_sessions_stdout()
                 attach_probe_entries = _parse_session_entries(clean_list)
                 if _session_line_matches(clean_list, self.config.session_name):
-                    self._active_session = self.config.session_name
-                    self._owns_session = False
+                    self._set_active_session_guarded(
+                        self.config.session_name, owns=False
+                    )
                     self._allocated_hardware = "attached"
                     self._capture_session_endpoint(
                         self.config.session_name,
@@ -5089,8 +5286,9 @@ class ColabCliSandbox:
                     self._use_default_store = True
                     self._state_file = None
                     self._ephemeral_state_file = False
-                    self._active_session = self.config.session_name
-                    self._owns_session = False
+                    self._set_active_session_guarded(
+                        self.config.session_name, owns=False
+                    )
                     self._allocated_hardware = "attached"
                     self._capture_session_endpoint(
                         self.config.session_name,
@@ -5211,8 +5409,9 @@ class ColabCliSandbox:
                             assert cp_new is not None
                             if cp_new.returncode == 0:
                                 with _defer_sigterm_exit():
-                                    self._active_session = sess_name
-                                    self._owns_session = True
+                                    self._set_active_session_guarded(
+                                        sess_name, owns=True
+                                    )
                                     registered_active = True
                                     if sess_name not in self._provisioned_sessions:
                                         self._provisioned_sessions.append(sess_name)

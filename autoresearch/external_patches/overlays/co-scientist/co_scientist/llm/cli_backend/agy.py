@@ -130,11 +130,13 @@ _WARNING_FATAL_OUTER_KEYS: tuple[str, ...] = (
     "status",
     "code",
     "reason",
+    "retryable",
     "message",
     "msg",
     "level",
     "severity",
 )
+_MAX_DIAG_DEPTH = 16
 _ERROR_RESULT_DIAG_KEYS: tuple[str, ...] = (
     "status",
     "error",
@@ -325,6 +327,13 @@ def _is_agy_result_payload(obj: Any) -> bool:
                 return True
         elif isinstance(err_val, dict):
             if err_val and not _is_non_error_log_only_err_meta(err_val):
+                return True
+        elif isinstance(err_val, list):
+            if (
+                err_val
+                and not _is_non_error_log_only_err_meta({"error": err_val})
+                and _sanitize_diag_value(err_val) is not None
+            ):
                 return True
         elif err_val and not isinstance(err_val, bool):
             return True
@@ -758,7 +767,7 @@ def _is_warning_err_meta(meta: Any) -> bool:
 
 def _is_warning_string(text: str, *, depth: int = 0) -> bool:
     """Return True iff *text* is a warning string or JSON-encoded warning-only dict."""
-    if depth > 4:
+    if depth > _MAX_DIAG_DEPTH:
         return False
     s = (text or "").strip()
     if not s:
@@ -782,7 +791,7 @@ def _is_warning_string(text: str, *, depth: int = 0) -> bool:
 
 def _is_warning_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
     """Return True iff *meta* is a warning dict or wraps only nested warning `error`/`detail` dicts/strings."""
-    if depth > 4 or not isinstance(meta, dict):
+    if depth > _MAX_DIAG_DEPTH or not isinstance(meta, dict):
         return False
     if _is_warning_err_meta(meta):
         return True
@@ -808,7 +817,7 @@ def _is_warning_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
 
 
 def _scan_embedded_json_dicts(
-    text: str, *, max_attempts: int = 16
+    text: str, *, max_failed_attempts: int = 32
 ) -> list[tuple[int, int, dict[str, Any]]]:
     """Return `(start, end, obj)` for top-level JSON dicts embedded inside *text*."""
     if not text or "{" not in text:
@@ -817,15 +826,15 @@ def _scan_embedded_json_dicts(
     found: list[tuple[int, int, dict[str, Any]]] = []
     pos = 0
     n = len(text)
-    attempts = 0
-    while pos < n and attempts < max_attempts:
+    failed = 0
+    while pos < n and failed < max_failed_attempts:
         brace_pos = text.find("{", pos)
         if brace_pos == -1:
             break
-        attempts += 1
         try:
             obj, end_pos = decoder.raw_decode(text, brace_pos)
         except json.JSONDecodeError:
+            failed += 1
             pos = brace_pos + 1
             continue
         if isinstance(obj, dict):
@@ -834,10 +843,52 @@ def _scan_embedded_json_dicts(
     return found
 
 
+def _scan_embedded_json_containers(
+    text: str, *, max_failed_attempts: int = 32
+) -> list[tuple[int, int, dict[str, Any] | list[Any]]]:
+    """Return `(start, end, obj)` for top-level JSON dicts and arrays embedded inside *text*."""
+    if not text or ("{" not in text and "[" not in text):
+        return []
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, int, dict[str, Any] | list[Any]]] = []
+    pos = 0
+    n = len(text)
+    failed_braces = 0
+    failed_brackets = 0
+    while pos < n:
+        brace_pos = (
+            text.find("{", pos) if failed_braces < max_failed_attempts else -1
+        )
+        bracket_pos = (
+            text.find("[", pos) if failed_brackets < max_failed_attempts else -1
+        )
+        if brace_pos == -1 and bracket_pos == -1:
+            break
+        if brace_pos == -1 or (bracket_pos != -1 and bracket_pos < brace_pos):
+            cand_pos = bracket_pos
+            is_bracket = True
+        else:
+            cand_pos = brace_pos
+            is_bracket = False
+        try:
+            obj, end_pos = decoder.raw_decode(text, cand_pos)
+        except json.JSONDecodeError:
+            if is_bracket:
+                failed_brackets += 1
+            else:
+                failed_braces += 1
+            pos = cand_pos + 1
+            continue
+        if isinstance(obj, (dict, list)):
+            found.append((cand_pos, end_pos, obj))
+        pos = end_pos
+    return found
+
+
 def _strip_non_error_log_text(text: str, *, depth: int = 0) -> str:
-    """Remove warning/non-error-log `AGY_ERROR:` blocks and embedded JSON log dicts from *text*."""
+    """Remove warning/non-error-log `AGY_ERROR:` blocks and recursively sanitize embedded JSON logs."""
     s = (text or "").strip()
-    if not s or depth > 4:
+    if not s or depth > _MAX_DIAG_DEPTH:
         return s
     if "AGY_ERROR" in s:
         blocks = _scan_agy_error_blocks(s, anchored=False)
@@ -855,16 +906,26 @@ def _strip_non_error_log_text(text: str, *, depth: int = 0) -> str:
             if cur > 0:
                 rem.append(s[cur:])
                 s = "".join(rem).strip()
-    if s and "{" in s:
-        embedded = _scan_embedded_json_dicts(s)
+    if s and ("{" in s or "[" in s):
+        embedded = _scan_embedded_json_containers(s)
         if embedded:
             rem_e: list[str] = []
             cur_e = 0
+            changed = False
             for e_start, e_end, e_obj in embedded:
-                if _is_non_error_log_only_err_meta(e_obj, depth=depth + 1):
+                if not e_obj:
+                    continue
+                sanitized = _sanitize_diag_value(e_obj, depth=depth + 1)
+                if sanitized is None:
                     rem_e.append(s[cur_e:e_start])
                     cur_e = e_end
-            if cur_e > 0:
+                    changed = True
+                elif sanitized != e_obj:
+                    rem_e.append(s[cur_e:e_start])
+                    rem_e.append(json.dumps(sanitized, sort_keys=True))
+                    cur_e = e_end
+                    changed = True
+            if changed:
                 rem_e.append(s[cur_e:])
                 s = "".join(rem_e).strip()
     return s
@@ -872,14 +933,14 @@ def _strip_non_error_log_text(text: str, *, depth: int = 0) -> str:
 
 def _is_non_error_log_string(text: str, *, depth: int = 0) -> bool:
     """Return True iff *text* is a warning string or consists solely of non-error JSON/`AGY_ERROR:` log blocks."""
-    if depth > 4:
+    if depth > _MAX_DIAG_DEPTH:
         return False
     s = (text or "").strip()
     if not s:
         return False
     if _is_warning_string(s, depth=depth):
         return True
-    if "AGY_ERROR" in s or "{" in s:
+    if "AGY_ERROR" in s or "{" in s or "[" in s:
         cleaned = _strip_non_error_log_text(s, depth=depth)
         if not cleaned:
             return True
@@ -888,8 +949,10 @@ def _is_non_error_log_string(text: str, *, depth: int = 0) -> bool:
 
 def _sanitize_diag_value(val: Any, *, depth: int = 0) -> Any:
     """Strip warning/non-error-log subfields from an `error`/`detail` diagnostic value."""
-    if depth > 4 or val is None:
+    if val is None:
         return None
+    if depth > _MAX_DIAG_DEPTH:
+        return val
     if isinstance(val, bool):
         return val
     if isinstance(val, dict):
@@ -907,7 +970,7 @@ def _sanitize_diag_value(val: Any, *, depth: int = 0) -> Any:
         return out or None
     if isinstance(val, list):
         kept: list[Any] = []
-        for item in val[:32]:
+        for item in val:
             si = _sanitize_diag_value(item, depth=depth + 1)
             if si is None or (isinstance(si, str) and not si.strip()):
                 continue
@@ -924,7 +987,7 @@ def _sanitize_diag_value(val: Any, *, depth: int = 0) -> Any:
 
 def _is_non_error_log_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
     """Return True iff *meta* is a non-error log dict (`trace`/`debug`/`info`/`warn`) or wraps only such logs."""
-    if depth > 4 or not isinstance(meta, dict):
+    if depth > _MAX_DIAG_DEPTH or not isinstance(meta, dict):
         return False
     if _is_non_error_json_log(meta) or _is_warning_only_err_meta(meta, depth=depth):
         return True
@@ -952,7 +1015,7 @@ def _is_non_error_log_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
             if not all(
                 (isinstance(it, dict) and _is_non_error_log_only_err_meta(it, depth=depth + 1))
                 or (isinstance(it, str) and _is_non_error_log_string(it, depth=depth + 1))
-                for it in nv[:32]
+                for it in nv
             ):
                 return False
         elif isinstance(nv, str):
@@ -1279,11 +1342,11 @@ def _synthesize_text_err_meta(text: str) -> dict[str, Any] | None:
 
 def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
     """Normalize structured or plain-text error metadata, unwrapping nested `error`/`detail` dicts/lists."""
-    if depth > 4 or raw is None:
+    if depth > _MAX_DIAG_DEPTH or raw is None:
         return None
     if isinstance(raw, list):
         merged_list: dict[str, Any] | None = None
-        for item in raw[:32]:
+        for item in raw:
             if isinstance(item, dict) and _is_non_error_log_only_err_meta(
                 item, depth=depth + 1
             ):
@@ -1308,23 +1371,57 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
         if _is_non_error_log_string(s, depth=depth):
             return None
         if "{" in s:
+            embedded_dicts = _scan_embedded_json_dicts(s)
             embedded_meta: dict[str, Any] | None = None
-            for e_start, e_end, e_obj in _scan_embedded_json_dicts(s):
+            embedded_has_structured = False
+            outer_parts: list[str] = []
+            outer_cur = 0
+            for e_start, e_end, e_obj in embedded_dicts:
+                outer_parts.append(s[outer_cur:e_start])
+                outer_parts.append(" ")
+                outer_cur = e_end
                 if _is_non_error_log_only_err_meta(e_obj, depth=depth + 1):
                     continue
                 is_whole_str = e_start == 0 and e_end == len(s)
+                has_struct_err = _diag_obj_has_structured_err(
+                    e_obj, depth=depth + 1
+                )
                 if not is_whole_str and not (
                     _has_structured_err_detail(e_obj, depth=depth + 1)
-                    or _diag_obj_has_structured_err(e_obj, depth=depth + 1)
+                    or has_struct_err
                 ):
                     continue
                 cand_e = _normalize_err_meta(e_obj, depth=depth + 1)
                 if cand_e is not None:
+                    if has_struct_err:
+                        embedded_has_structured = True
                     embedded_meta = _merge_err_meta(
                         embedded_meta, cand_e, same_object=True
                     )
+            outer_parts.append(s[outer_cur:])
+            outer_text = _strip_non_error_log_text(
+                "".join(outer_parts), depth=depth
+            )
+            outer_meta = _synthesize_text_err_meta(outer_text) if outer_text else None
             if embedded_meta is not None:
+                if outer_meta is not None:
+                    if (
+                        _is_terminal_http_status_or_code(outer_meta)
+                        or _is_print_timeout_meta(outer_meta)
+                        or not embedded_has_structured
+                    ):
+                        return _merge_err_meta(
+                            embedded_meta, outer_meta, same_object=True
+                        )
+                    return _merge_err_meta(
+                        outer_meta, embedded_meta, same_object=True
+                    )
                 return embedded_meta
+            if outer_meta is not None and (
+                _is_terminal_http_status_or_code(outer_meta)
+                or _is_print_timeout_meta(outer_meta)
+            ):
+                return outer_meta
             s = _strip_non_error_log_text(s, depth=depth)
             if not s:
                 return None
@@ -1354,7 +1451,7 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
             if nv and all(
                 (isinstance(it, dict) and _is_non_error_log_only_err_meta(it, depth=depth + 1))
                 or (isinstance(it, str) and _is_non_error_log_string(it, depth=depth + 1))
-                for it in nv[:32]
+                for it in nv
             ):
                 saw_warning_nested = True
                 continue
@@ -1488,18 +1585,12 @@ def _diag_obj_has_structured_err(
     diag_obj: dict[str, Any], *, depth: int = 0
 ) -> bool:
     """Return True iff *diag_obj* carries structured error fields beyond generic status/plain text."""
-    if depth > 4 or not isinstance(diag_obj, dict):
+    if depth > _MAX_DIAG_DEPTH or not isinstance(diag_obj, dict):
         return False
     if isinstance(diag_obj.get("retryable"), bool):
         return True
-    for key in ("code", "reason"):
-        v = diag_obj.get(key)
-        if (isinstance(v, str) and bool(v.strip())) or (
-            isinstance(v, (int, float))
-            and not isinstance(v, bool)
-            and math.isfinite(v)
-        ):
-            return True
+    if _has_structured_err_code_or_reason(diag_obj):
+        return True
     status_norm = _norm_err_identity(diag_obj.get("status"))
     if status_norm and status_norm not in ("success", *_GENERIC_WRAPPER_STATUSES):
         return True
@@ -1509,7 +1600,7 @@ def _diag_obj_has_structured_err(
             if _diag_obj_has_structured_err(val, depth=depth + 1):
                 return True
         elif isinstance(val, list):
-            for item in val[:32]:
+            for item in val:
                 if isinstance(item, dict) and _diag_obj_has_structured_err(
                     item, depth=depth + 1
                 ):
@@ -1607,11 +1698,11 @@ def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
 
 def _has_structured_err_detail(val: Any, *, depth: int = 0) -> bool:
     """Return True iff nested `detail` carries a non-warning structured or synthesized error signal."""
-    if depth > 4 or val is None or isinstance(val, bool):
+    if depth > _MAX_DIAG_DEPTH or val is None or isinstance(val, bool):
         return False
     if isinstance(val, list):
         return any(
-            _has_structured_err_detail(item, depth=depth + 1) for item in val[:32]
+            _has_structured_err_detail(item, depth=depth + 1) for item in val
         )
     if isinstance(val, dict):
         if _is_non_error_log_only_err_meta(val, depth=depth):
@@ -1629,6 +1720,15 @@ def _has_structured_err_detail(val: Any, *, depth: int = 0) -> bool:
                 return True
         elif isinstance(raw_err, dict):
             if raw_err and not _is_non_error_log_only_err_meta(raw_err, depth=depth + 1):
+                return True
+        elif isinstance(raw_err, list):
+            if (
+                raw_err
+                and not _is_non_error_log_only_err_meta(
+                    {"error": raw_err}, depth=depth
+                )
+                and _sanitize_diag_value(raw_err, depth=depth + 1) is not None
+            ):
                 return True
         elif raw_err and not isinstance(raw_err, bool):
             return True
@@ -1717,6 +1817,12 @@ def _extract_error_result_diag(
         has_err = bool(raw_err.strip()) and not _is_non_error_log_string(raw_err)
     elif isinstance(raw_err, dict):
         has_err = bool(raw_err) and not _is_non_error_log_only_err_meta(raw_err)
+    elif isinstance(raw_err, list):
+        has_err = bool(
+            raw_err
+            and not _is_non_error_log_only_err_meta({"error": raw_err})
+            and _sanitize_diag_value(raw_err) is not None
+        )
     else:
         has_err = bool(raw_err and not isinstance(raw_err, bool))
     fin_reason = str(

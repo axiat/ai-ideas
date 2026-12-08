@@ -10489,3 +10489,479 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
                     json.loads(json.loads(red_loc))
                 elif ser_lbl == "repr":
                     compile(red_loc, "<repr>", "eval")
+
+
+def test_r14_p1_colab_concurrent_session_metrics_relative_invalidurl_nested_ipv6_comma_and_rich_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 15 regressions for `R14-P1-6`..`R14-P1-15` in `colab_cli_sandbox.py`."""
+    import io
+    import subprocess
+    import threading
+    import time
+
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich.traceback import Traceback
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.exceptions import MaxRetryError
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+        build_colab_cli_env,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    # ------------------------------------------------------------------
+    # R14-P1-6: Concurrent `_ensure_session()` on shared `ColabCliSandbox` allocates only 1 VM,
+    # and displaced owned sessions under `keep_alive=False` are enqueued for stop.
+    # ------------------------------------------------------------------
+    sf_p6 = tmp_path / "p6_sessions.json"
+    sb_p6 = ColabCliSandbox(
+        ColabCliConfig(
+            session_name="",
+            gpu="T4",
+            reuse_session=True,
+            keep_alive=False,
+            state_file=str(sf_p6),
+            auto_proxy=False,
+        ),
+        tmp_path / "p6_work",
+    )
+    sb_p6._colab_bin = "/bin/echo"
+    created_p6: list[str] = []
+    stopped_p6: list[str] = []
+    rec_lock = threading.Lock()
+
+    def _fake_run_p6(
+        sub_args: list[str],
+        *,
+        timeout_sec: float = 120.0,
+        state_file_override: object = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(sub_args, 0, stdout="", stderr="")
+        if sub_args[0] == "new":
+            sess = sub_args[sub_args.index("-s") + 1]
+            time.sleep(0.05)
+            with rec_lock:
+                created_p6.append(sess)
+            return subprocess.CompletedProcess(
+                sub_args, 0, stdout=f"Created {sess}", stderr=""
+            )
+        if sub_args[0] == "stop":
+            sess = sub_args[sub_args.index("-s") + 1]
+            with rec_lock:
+                stopped_p6.append(sess)
+            return subprocess.CompletedProcess(
+                sub_args, 0, stdout=f"Stopped {sess}", stderr=""
+            )
+        return subprocess.CompletedProcess(sub_args, 0, stdout="", stderr="")
+
+    sb_p6._run_colab = _fake_run_p6  # type: ignore[method-assign]
+    barrier_p6 = threading.Barrier(4)
+    got_p6: list[str] = []
+
+    def _worker_p6() -> None:
+        barrier_p6.wait()
+        got_p6.append(sb_p6._ensure_session())
+
+    threads_p6 = [threading.Thread(target=_worker_p6) for _ in range(4)]
+    for t in threads_p6:
+        t.start()
+    for t in threads_p6:
+        t.join()
+    assert len(created_p6) == 1, created_p6
+    assert len(got_p6) == 4 and set(got_p6) == {created_p6[0]}, (got_p6, created_p6)
+    # Verify defensive displacement queues prior owned session for stop as well.
+    sb_p6._set_active_session_guarded("rc-displaced", owns=True)
+    assert created_p6[0] in sb_p6._pending_stop_sessions
+    sb_p6.close()
+    assert set(stopped_p6) == {created_p6[0], "rc-displaced"}, stopped_p6
+
+    # ------------------------------------------------------------------
+    # R14-P1-7: `Failed to parse:` proxy URL with `/`/`?`/`#` password preserves next-line ML metrics.
+    # ------------------------------------------------------------------
+    for raw_p7, exp_m7, keep_p7 in (
+        (
+            "Failed to parse: http://user:pa/ss@\nproxy.corp:8080\nprimary_metric: 0.9123",
+            {"primary_metric": 0.9123},
+            "\nprimary_metric: 0.9123",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\nprimary_metric: 0.9123",
+            {"primary_metric": 0.9123},
+            "\nprimary_metric: 0.9123",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\nloss: 0.5",
+            {"loss": 0.5},
+            "\nloss: 0.5",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\nval_loss: 0.25",
+            {"val_loss": 0.25},
+            "\nval_loss: 0.25",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\n3d_iou: 0.75",
+            {"3d_iou": 0.75},
+            "\n3d_iou: 0.75",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\naccuracy : 0.95",
+            {"accuracy": 0.95},
+            "\naccuracy : 0.95",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\nval_acc: 0.88",
+            {"val_acc": 0.88},
+            "\nval_acc: 0.88",
+        ),
+        (
+            "Failed to parse: http://user:pa/ss@proxy.corp:8080\nEpoch 1: loss=0.5",
+            parse_metrics("Epoch 1: loss=0.5"),
+            "\nEpoch 1: loss=0.5",
+        ),
+        (
+            "Failed to parse: http://user:pa?ss@proxy.corp:8080\nprimary_metric: 0.9123",
+            {"primary_metric": 0.9123},
+            "\nprimary_metric: 0.9123",
+        ),
+        (
+            "Failed to parse: http://user:pa#ss@proxy.corp:8080\nprimary_metric: 0.9123",
+            {"primary_metric": 0.9123},
+            "\nprimary_metric: 0.9123",
+        ),
+    ):
+        red_p7 = _redact_colab_secrets(raw_p7)
+        assert "pa/ss" not in red_p7 and "pa?ss" not in red_p7 and "pa#ss" not in red_p7
+        assert "[REDACTED]@proxy.corp:8080" in red_p7, (raw_p7, red_p7)
+        assert keep_p7 in red_p7, (raw_p7, red_p7)
+        assert parse_metrics(red_p7) == exp_m7, (raw_p7, red_p7, parse_metrics(red_p7))
+        assert _redact_colab_secrets(red_p7) == red_p7
+    red_p7_port = _redact_colab_secrets("Failed to parse: http://user:pa/ss@proxy.corp:80\n80")
+    assert red_p7_port == "Failed to parse: http://[REDACTED]@proxy.corp:8080"
+
+    # ------------------------------------------------------------------
+    # R14-P1-8: Wrapped query-secret scanner preserves digit-leading ML metrics (`3d_iou`, `2d_map`).
+    # ------------------------------------------------------------------
+    for raw_p8, exp_m8, keep_p8 in (
+        ("https://example.org/?token=abc\n3d_iou: 0.75\n", {"3d_iou": 0.75}, "3d_iou: 0.75\n"),
+        ("https://example.org/?token=abc\n2d_map : 0.81\n", {"2d_map": 0.81}, "2d_map : 0.81\n"),
+        ("https://example.org/?token=abc\n3d_iou=0.75\n", parse_metrics("3d_iou=0.75\n"), "3d_iou=0.75\n"),
+    ):
+        red_p8 = _redact_colab_secrets(raw_p8)
+        assert "abc" not in red_p8 and "[REDACTED]" in red_p8, (raw_p8, red_p8)
+        assert keep_p8 in red_p8, (raw_p8, red_p8)
+        assert parse_metrics(red_p8) == exp_m8, (raw_p8, red_p8, parse_metrics(red_p8))
+        assert _redact_colab_secrets(red_p8) == red_p8
+        j_p8 = _redact_colab_secrets(json.dumps({"stderr": raw_p8}))
+        assert "abc" not in j_p8 and keep_p8 in json.loads(j_p8)["stderr"]
+
+    # ------------------------------------------------------------------
+    # R14-P1-9: Relative-path wrapped runtime token (synthetic + live urllib3 MaxRetryError 40/60/80 cols).
+    # ------------------------------------------------------------------
+    for raw_p9 in (
+        "/api/contents/artifact.zip?authuser=0&co\nlab-runtime-proxy-token=0123456789abcdef\n0123456789abcdef",
+        "/api/contents/workspace/very_long_subdi\nr/artifact.zip?authuser=0&colab-runtime-\nproxy-token=0123456789abcdef\n0123456789abcdef",
+    ):
+        for blob_p9 in (raw_p9, json.dumps({"stderr": raw_p9}), json.dumps(json.dumps({"stderr": raw_p9}))):
+            red_p9 = _redact_colab_secrets(blob_p9)
+            assert "0123456789abcdef" not in red_p9 and "[REDACTED]" in red_p9, (blob_p9, red_p9)
+            assert _redact_colab_secrets(red_p9) == red_p9
+
+    pool_p9 = HTTPSConnectionPool("8080-m-s-abc.prod.colab.dev", 443)
+    rel_u9 = "/api/contents/artifact.zip?authuser=0&colab-runtime-proxy-token=0123456789abcdef0123456789abcdef"
+    for w_p9 in (40, 60, 80):
+        buf_p9 = io.StringIO()
+        c_p9 = Console(file=buf_p9, width=w_p9, force_terminal=False, color_system=None)
+        try:
+            raise MaxRetryError(pool_p9, rel_u9, Exception("boom"))
+        except Exception:
+            c_p9.print(Traceback())
+        live_p9 = buf_p9.getvalue()
+        for ser_lbl, blob_p9 in (
+            ("raw", live_p9),
+            ("json", json.dumps({"stderr": live_p9})),
+            ("json2", json.dumps(json.dumps({"stderr": live_p9}))),
+            ("repr", repr(live_p9)),
+        ):
+            red_p9 = _redact_colab_secrets(blob_p9)
+            assert "0123456789abcdef" not in red_p9 and "[REDACTED]" in red_p9, (
+                w_p9,
+                ser_lbl,
+                red_p9[-300:],
+            )
+            assert _redact_colab_secrets(red_p9) == red_p9
+            if ser_lbl == "json":
+                json.loads(red_p9)
+            elif ser_lbl == "json2":
+                json.loads(json.loads(red_p9))
+            elif ser_lbl == "repr":
+                compile(red_p9, "<repr>", "eval")
+
+    # ------------------------------------------------------------------
+    # R14-P1-10: 40/60-col InvalidURL / InvalidHostChar / InvalidIDNALabel in 1x & 2x JSON.
+    # ------------------------------------------------------------------
+    for syn_10, lk_10 in (
+        ("InvalidURL: Failed to parse: \n'user:MYSEC_SLASH' is not a valid host \nor port", "MYSEC_SLASH"),
+        ("InvalidURL: Failed to parse: 'user:MYSEC' is not a valid \nhost or port", "MYSEC"),
+        ("InvalidURL: Failed to parse: Host \n'user:MYSEC_CHAR' contains \ninvalid character", "MYSEC_CHAR"),
+        ("InvalidURL: Failed to parse: Name \n'user:MYSEC_IDNA' is not a valid \nIDNA label", "MYSEC_IDNA"),
+    ):
+        for ser_lbl, blob_10 in (
+            ("raw", syn_10),
+            ("json", json.dumps({"stderr": syn_10})),
+            ("json2", json.dumps(json.dumps({"stderr": syn_10}))),
+            ("repr", repr(syn_10)),
+        ):
+            red_10 = _redact_colab_secrets(blob_10)
+            assert lk_10 not in red_10 and "[REDACTED]" in red_10, (ser_lbl, red_10)
+            assert _redact_colab_secrets(red_10) == red_10
+            if ser_lbl == "json":
+                json.loads(red_10)
+            elif ser_lbl == "json2":
+                json.loads(json.loads(red_10))
+            elif ser_lbl == "repr":
+                compile(red_10, "<repr>", "eval")
+
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        sf_p10 = tmp_path / "p10_sessions.json"
+        for cols_10, proxy_10, lk_10 in (
+            ("40", "http://user:MYSEC_SLASH/PW@[2001:db8::1]:8080", "MYSEC_SLASH"),
+            ("60", "http://user:MYSEC/PART2@127.0.0.1:1", "MYSEC"),
+        ):
+            with monkeypatch.context() as mp_10:
+                mp_10.setenv("COLUMNS", cols_10)
+                mp_10.setenv("HTTPS_PROXY", proxy_10)
+                mp_10.setenv("HTTP_PROXY", proxy_10)
+                env_10 = build_colab_cli_env(
+                    ColabCliConfig(colab_binary=real_colab, auto_proxy=False)
+                )
+                cp_10 = subprocess.run(
+                    [real_colab, "--config", str(sf_p10), "sessions"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env_10,
+                    timeout=20,
+                    check=False,
+                )
+                comb_10 = f"{cp_10.stdout}\n{cp_10.stderr}".strip()
+                if "to authorize colab-cli" not in comb_10.lower():
+                    j1_10 = json.dumps({"stderr": comb_10})
+                    r1_10 = _redact_colab_secrets(j1_10)
+                    assert lk_10 not in r1_10 and "[REDACTED]" in r1_10, (
+                        cols_10,
+                        r1_10[-300:],
+                    )
+                    assert _redact_colab_secrets(r1_10) == r1_10
+                    assert json.loads(r1_10)["stderr"]
+
+    # ------------------------------------------------------------------
+    # R14-P1-11: Nested wrapped query URLs (sorted/merged spans + all nested matches).
+    # ------------------------------------------------------------------
+    for raw_p11, leaks_p11 in (
+        (
+            "https://outer.test/?next=https://inner.test/?token\n=INNERtest1234&access_token=OUTERtest6789",
+            ("INNERtest1234", "OUTERtest6789"),
+        ),
+        (
+            "https://outer.colab.dev/proxy?next=https://inner.colab.dev/ws?token=INNER_AAA\nINNER_BBB&access_token=OUTER_CCC\nOUTER_DDD",
+            ("INNER_AAA", "INNER_BBB", "OUTER_CCC", "OUTER_DDD"),
+        ),
+        (
+            "https://a.com/?token=https://b.com/\nfoo&next=https://c.com/?colab-runtime-proxy-t\noken=SECRET_C1\nSECRET_C2",
+            ("b.com", "SECRET_C1", "SECRET_C2"),
+        ),
+    ):
+        for blob_11 in (raw_p11, json.dumps({"stderr": raw_p11}), json.dumps(json.dumps({"stderr": raw_p11}))):
+            red_11 = _redact_colab_secrets(blob_11)
+            for lk in leaks_p11:
+                assert lk not in red_11, (blob_11, lk, red_11)
+            assert red_11.count("[REDACTED]") >= 2, (blob_11, red_11)
+            assert _redact_colab_secrets(red_11) == red_11
+
+    # ------------------------------------------------------------------
+    # R14-P1-12: IPv6 bracket boundary wrap `@[\n2001:db8::1]:8080` with `/`/`?`/`#` passwords.
+    # ------------------------------------------------------------------
+    for sep_12 in ("/", "?", "#"):
+        raw_12 = f"ProxyError: http://user:p{sep_12}w@[\n2001:db8::1]:8080"
+        for blob_12 in (raw_12, json.dumps({"stderr": raw_12}), json.dumps(json.dumps({"stderr": raw_12}))):
+            red_12 = _redact_colab_secrets(blob_12)
+            assert f"p{sep_12}w" not in red_12 and "[REDACTED]@[2001:db8::1]:8080" in red_12, (
+                blob_12,
+                red_12,
+            )
+            assert _redact_colab_secrets(red_12) == red_12
+
+    # ------------------------------------------------------------------
+    # R14-P1-13: Adjacent wrapped `HTTP_PROXY=` and `HTTPS_PROXY=` lines redact BOTH proxies
+    # while keeping `=`-containing wrapped proxy passwords redacted.
+    # ------------------------------------------------------------------
+    p13 = "http://trainer:SecretAlphaBetaGamma123456@proxy.example.org:8080"
+    buf_13 = io.StringIO()
+    Console(file=buf_13, width=40, force_terminal=False, color_system=None).print(
+        Text(f"HTTP_PROXY={p13}\nHTTPS_PROXY={p13}")
+    )
+    raw_13 = buf_13.getvalue()
+    for blob_13 in (raw_13, json.dumps({"stderr": raw_13})):
+        red_13 = _redact_colab_secrets(blob_13)
+        assert "SecretAlpha" not in red_13 and "BetaGamma" not in red_13
+        assert red_13.count("[REDACTED]@proxy.example.org:8080") == 2, (blob_13, red_13)
+        assert _redact_colab_secrets(red_13) == red_13
+    benign_then_proxy = (
+        "http://example.com\nHTTPS_PROXY=http://trainer:SecretSecond123456\n7890@proxy.example.org:8080"
+    )
+    red_btp = _redact_colab_secrets(benign_then_proxy)
+    assert "SecretSecond" not in red_btp and "[REDACTED]@proxy.example.org:8080" in red_btp
+    red_eq_13 = _redact_colab_secrets("http://trainer:abc\nfoo=bar@proxy.example.org:8080")
+    assert red_eq_13 == "http://[REDACTED]@proxy.example.org:8080"
+
+    # ------------------------------------------------------------------
+    # R14-P1-14: RFC 3986 comma `,` in wrapped proxy password while preserving benign CSVs.
+    # ------------------------------------------------------------------
+    raw_14 = "http://trainer:abCDefghijkLmnopqrstu,vwx\nyz012345@proxy.example.org:8080\n"
+    for blob_14 in (raw_14, json.dumps({"stderr": raw_14}), json.dumps(json.dumps({"stderr": raw_14}))):
+        red_14 = _redact_colab_secrets(blob_14)
+        assert "abCDefg" not in red_14 and "yz012345" not in red_14
+        assert "[REDACTED]@proxy.example.org:8080" in red_14, (blob_14, red_14)
+        assert _redact_colab_secrets(red_14) == red_14
+    for benign_csv in (
+        "http://example.test:8080,alice@example.test\nnext_line",
+        "https://one.invalid,owner@example.invalid\nnext_line",
+        "http://example.test:8080,alice@example.test\nprimary_metric: 0.9123",
+    ):
+        assert _redact_colab_secrets(benign_csv) == benign_csv
+    csv_tail = "http://trainer:ab,cd\nef@proxy.example.org:8080,alice@example.com"
+    assert _redact_colab_secrets(csv_tail) == "http://[REDACTED]@proxy.example.org:8080,alice@example.com"
+
+    # ------------------------------------------------------------------
+    # R14-P1-15: Double-JSON & Rich boxed (`Panel`, `Table`, `Traceback` source/locals) wrapped leaks.
+    # ------------------------------------------------------------------
+    # (a) 2x-JSON query token inside JSON error field
+    s15a = json.dumps(
+        {
+            "error": json.dumps(
+                "url='https://runtime.test/api/?token=012\n3456789abcdef0123456789abcdef&x=1'"
+            )
+        }
+    )
+    r15a = _redact_colab_secrets(s15a)
+    assert "012" not in r15a and "3456789abcdef" not in r15a and "[REDACTED]" in r15a
+    assert (
+        json.loads(json.loads(r15a)["error"])
+        == "url='https://runtime.test/api/?token=[REDACTED]&x=1'"
+    )
+    assert _redact_colab_secrets(r15a) == r15a
+
+    # (b) 2x-JSON wrapped proxy URL
+    s15b = json.dumps(
+        json.dumps(
+            {
+                "error": "http://trainer:abcdefghijklmnopqrstuvwxy\nz0123456789@proxy.example.org:8080"
+            }
+        )
+    )
+    r15b = _redact_colab_secrets(s15b)
+    assert "abcdefghij" not in r15b and "z0123456789" not in r15b
+    assert json.loads(json.loads(r15b))["error"] == "http://[REDACTED]@proxy.example.org:8080"
+    assert _redact_colab_secrets(r15b) == r15b
+
+    # (c) Rich Panel(Text(p)) at 40 cols + source gutter box
+    p15 = "http://trainer:RealTbProxySecret1234567890@proxy.example.org:8080"
+    u15 = "wss://runtime.test/colab/ssh?colab-runtime-proxy-token=AuditToken123&x=1"
+    buf_pan = io.StringIO()
+    Console(file=buf_pan, width=40, force_terminal=False, color_system=None).print(
+        Panel(Text(p15))
+    )
+    for ser_lbl, blob_pan in (
+        ("raw", buf_pan.getvalue()),
+        ("json", json.dumps({"stderr": buf_pan.getvalue()})),
+        ("json2", json.dumps(json.dumps({"stderr": buf_pan.getvalue()}))),
+    ):
+        r_pan = _redact_colab_secrets(blob_pan)
+        assert "RealTbProxySecret" not in r_pan and "567890" not in r_pan
+        assert "[REDACTED]@proxy.example.org:8080" in r_pan, (ser_lbl, r_pan)
+        assert _redact_colab_secrets(r_pan) == r_pan
+
+    src_box = (
+        '│   3 │   p = "http://trainer:RealTbProxySecret123456 │\n'
+        '│     │ 7890@proxy.example.org:8080"                  │'
+    )
+    for ser_lbl, blob_sb in (
+        ("raw", src_box),
+        ("json", json.dumps({"stderr": src_box})),
+        ("json2", json.dumps(json.dumps({"stderr": src_box}))),
+    ):
+        r_sb = _redact_colab_secrets(blob_sb)
+        assert "RealTbProxySecret" not in r_sb and "7890" not in r_sb
+        assert "[REDACTED]@proxy.example.org:8080" in r_sb, (ser_lbl, r_sb)
+        assert _redact_colab_secrets(r_sb) == r_sb
+
+    # (d) Rich Table(overflow="fold") + real Traceback double-pipe locals
+    buf_tbl = io.StringIO()
+    tbl_15 = Table()
+    tbl_15.add_column("k")
+    tbl_15.add_column("v", overflow="fold")
+    tbl_15.add_row("url", u15)
+    tbl_15.add_row("proxy", p15)
+    tbl_15.add_row("metric", "0.95")
+    Console(file=buf_tbl, width=40, force_terminal=False, color_system=None).print(tbl_15)
+    for ser_lbl, blob_tbl in (
+        ("raw", buf_tbl.getvalue()),
+        ("json", json.dumps({"stderr": buf_tbl.getvalue()})),
+    ):
+        r_tbl = _redact_colab_secrets(blob_tbl)
+        assert "AuditToken" not in r_tbl and "uditToken" not in r_tbl
+        assert "RealTbProxy" not in r_tbl and "567890" not in r_tbl
+        assert "0.95" in r_tbl
+        assert _redact_colab_secrets(r_tbl) == r_tbl
+        if ser_lbl == "json":
+            json.loads(r_tbl)
+
+    repro_fp = tmp_path / "repro_r14_tb.py"
+    repro_fp.write_text(
+        f"def boom():\n    p = {p15!r}\n    u = {u15!r}\n    raise RuntimeError('boom')\n",
+        encoding="utf-8",
+    )
+    ns_tb: dict[str, object] = {}
+    exec(compile(repro_fp.read_text(encoding="utf-8"), str(repro_fp), "exec"), ns_tb)
+    for w_tb in (55, 60):
+        buf_tb = io.StringIO()
+        c_tb = Console(file=buf_tb, width=w_tb, force_terminal=False, color_system=None)
+        try:
+            ns_tb["boom"]()  # type: ignore[operator]
+        except Exception:
+            c_tb.print(
+                Traceback(
+                    show_locals=True,
+                    width=w_tb,
+                    word_wrap=True,
+                    locals_overlow="fold",
+                )
+            )
+        tb_raw = buf_tb.getvalue()
+        for ser_lbl, blob_tb in (
+            ("raw", tb_raw),
+            ("json", json.dumps({"stderr": tb_raw})),
+        ):
+            r_tb = _redact_colab_secrets(blob_tb)
+            assert "AuditToken123" not in r_tb, (w_tb, ser_lbl, r_tb[-600:])
+            assert "RealTbProxySecret1234567890" not in r_tb, (
+                w_tb,
+                ser_lbl,
+                r_tb[-600:],
+            )
+            assert _redact_colab_secrets(r_tb) == r_tb
+            if ser_lbl == "json":
+                json.loads(r_tb)

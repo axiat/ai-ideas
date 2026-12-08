@@ -4289,3 +4289,356 @@ def test_r13_p1_4_and_7_ascii_2xx_codes_and_nested_detail_six_path_parity(
             capture_dir=cap_txt,
         )
         assert res_be.text == "", (benign_extra, res_be)
+
+
+def test_r14_p1_agy_retryable_http_prefix_list_json_cap_depth_and_array_debris(
+    tmp_path: Path,
+) -> None:
+    """Round 15 regressions for `R14-P1-1..5,16,17` in `agy.py`."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r14_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text"}), encoding="utf-8"
+    )
+
+    # R14-P1-1: Informational/warning sub-detail must NOT discard explicit `retryable` boolean.
+    for stdout_1, stderr_1 in (
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "detail": {
+                        "retryable": True,
+                        "detail": {"level": "info", "message": "backoff scheduled"},
+                    },
+                }
+            ),
+            "",
+        ),
+        (
+            "",
+            'AGY_ERROR: {"retryable": true, "detail": {"level": "info", "message": "backoff"}}',
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "detail": {
+                        "retryable": True,
+                        "error": {"status": "WARNING", "message": "retrying"},
+                    },
+                }
+            ),
+            "",
+        ),
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=stdout_1, stderr=stderr_1, returncode=1, capture_dir=cap_txt
+            )
+
+    for stdout_1f, stderr_1f in (
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "detail": {
+                        "retryable": False,
+                        "detail": {"level": "info", "message": "backoff scheduled"},
+                    },
+                }
+            ),
+            'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "detail": {
+                        "retryable": False,
+                        "error": [{"level": "info", "message": "telemetry"}],
+                    },
+                }
+            ),
+            'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_1f:
+            provider.parse_outcome(
+                stdout=stdout_1f, stderr=stderr_1f, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_1f.value, CliRetryableError), (
+            stdout_1f,
+            str(exc_1f.value),
+        )
+
+    # R14-P1-2: Prefixed HTTP 401/403/400 with embedded JSON body preserves outer terminal HTTP status;
+    # benign `code: 0` does not qualify as a structured error.
+    for payload_2, stderr_2 in (
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 401 Unauthorized: {"error": "invalid_token", "error_description": "Token expired"}',
+            },
+            'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 403 Forbidden: {"status":"ERROR","message":"access denied"}',
+            },
+            'AGY_ERROR: {"code": 503, "status": "UNAVAILABLE"}',
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 400 Bad Request: {"error":"invalid schema field"}',
+            },
+            'AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 401 Unauthorized: {"error":"token quota reset required, rate limit check skipped"}',
+            },
+            "",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "detail": 'HTTP 401 Unauthorized: {"code": 0, "msg": "rate limit"}',
+            },
+            "",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "detail": 'HTTP 401 Unauthorized: {"code": 0, "message": "rate limit"}',
+            },
+            "",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'Rate limit check failed: {"code": 401, "status": "UNAUTHENTICATED"}',
+            },
+            "",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 429 Too Many Requests: {"retryable": false, "status": "RESOURCE_EXHAUSTED"}',
+            },
+            "",
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_2:
+            provider.parse_outcome(
+                stdout=json.dumps(payload_2),
+                stderr=stderr_2,
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_2.value, CliRetryableError), (
+            payload_2,
+            stderr_2,
+            str(exc_2.value),
+        )
+
+    with pytest.raises(CliRetryableError) as exc_2_ok:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": 'Backend request failed: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_2_ok.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_2_ok.value)
+
+    # R14-P1-3: Log-only `list` in `error` preserves SUCCESS answers and `detail.error` parity.
+    ok_3a = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"done"}\n{"error":[{"level":"info","message":"telemetry flushed"}]}',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_3a.text == "done"
+
+    for ok_3_payload in (
+        {
+            "response": "",
+            "detail": {
+                "message": "session completed",
+                "error": [{"level": "info", "message": "telemetry"}],
+            },
+        },
+        {
+            "response": "",
+            "detail": {"error": [[{"level": "info", "message": "nested"}]]},
+        },
+    ):
+        ok_3b = provider.parse_outcome(
+            stdout=json.dumps(ok_3_payload),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+        assert ok_3b.text == "", (ok_3_payload, ok_3b)
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "response": "",
+                    "detail": {
+                        "message": "session completed",
+                        "error": [{"code": 429, "retryable": True}],
+                    },
+                }
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+
+    # R14-P1-4: JSON-encoded `error`/`detail` recursively strips nested non-error logs.
+    d4 = {"code": 429, "detail": {"level": "debug", "message": "print_timeout"}}
+    with pytest.raises(CliRetryableError) as exc_4a:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "detail": json.dumps(d4)}),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_4a.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_4a.value)
+
+    with pytest.raises(CliRetryableError) as exc_4_arr:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": json.dumps(
+                        [
+                            {"level": "info", "message": "print_timeout"},
+                            {"code": 429},
+                        ]
+                    ),
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_4_arr.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_4_arr.value)
+
+    inner4 = {
+        "status": "FAILED",
+        "detail": {
+            "level": "info",
+            "status": "RESOURCE_EXHAUSTED",
+            "code": 429,
+            "retryable": True,
+        },
+    }
+    for field4 in ("error", "detail"):
+        with pytest.raises(CliBackendError) as exc_4b:
+            provider.parse_outcome(
+                stdout=json.dumps({"status": "FAILED", field4: json.dumps(inner4)}),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_4b.value, CliRetryableError), (
+            field4,
+            str(exc_4b.value),
+        )
+
+    # R14-P1-5: No `[:32]` truncation — the 33rd diagnostic entry is preserved and classified.
+    err5 = [{"level": "info", "message": "retrying"}] * 32 + [
+        {"code": 429, "retryable": True}
+    ]
+    for stdout_5, rc_5 in (
+        (json.dumps({"status": "ERROR", "error": err5}), 1),
+        (json.dumps({"response": "", "detail": err5}), 0),
+        (json.dumps({"response": "", "detail": json.dumps(err5)}), 0),
+    ):
+        with pytest.raises(CliRetryableError) as exc_5:
+            provider.parse_outcome(
+                stdout=stdout_5, stderr="", returncode=rc_5, capture_dir=cap_txt
+            )
+        assert (
+            backoff_seconds(1, str(exc_5.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (rc_5, str(exc_5.value))
+
+    # R14-P1-16: Deep error nesting (`depth > 4` and `depth > _MAX_DIAG_DEPTH`) fails closed.
+    deep5 = {
+        "detail": {
+            "detail": {
+                "detail": {
+                    "detail": {"detail": {"code": 429, "retryable": True}}
+                }
+            }
+        }
+    }
+    deep20: dict[str, Any] = {"code": 429, "retryable": True}
+    for _ in range(20):
+        deep20 = {"detail": deep20}
+    for stdout_16, rc_16 in (
+        (json.dumps({"status": "ERROR", "error": deep5}), 1),
+        (json.dumps({"status": "SUCCESS", "response": "done", "error": deep5}), 0),
+        (json.dumps({"status": "SUCCESS", "response": "done", "error": deep20}), 0),
+    ):
+        with pytest.raises(CliRetryableError) as exc_16:
+            provider.parse_outcome(
+                stdout=stdout_16, stderr="", returncode=rc_16, capture_dir=cap_txt
+            )
+        assert (
+            backoff_seconds(1, str(exc_16.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (rc_16, str(exc_16.value))
+
+    # R14-P1-17: JSON-encoded info/warning arrays leave zero `'[]'` debris on SUCCESS payloads.
+    for stdout_17 in (
+        json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "done",
+                "error": '[{"level":"info","message":"hi"}]',
+            }
+        ),
+        '{"status":"SUCCESS","response":"done"}\n{"error": "[{\\"level\\":\\"info\\",\\"message\\":\\"hi\\"}]"}',
+        json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "done",
+                "error": '["WARNING: slow connection"]',
+            }
+        ),
+    ):
+        ok_17 = provider.parse_outcome(
+            stdout=stdout_17, stderr="", returncode=0, capture_dir=cap_txt
+        )
+        assert ok_17.text == "done", (stdout_17, ok_17)
