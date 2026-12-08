@@ -9386,57 +9386,189 @@ def test_r12_p1_colab_redaction_wrap_unicode_kv_and_query_regressions(
         "accuracy": 0.81,
     }
 
+    # R12-P1-7 query/path/frag-with-`@` across 2/3/4-line wraps, KV tails, IPv6, and non-corruption guards
+    for raw_qat, leaks_qat in (
+        (
+            "InvalidURL: Failed to parse: \nhttps://user:p@ss12345678901234567890123\nsecret.token12345678901234@proxy.internl\n:65536/connect?u=a@b.com",
+            ("p@ss", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://svc-account.corp.example.org:808\nsecret.token12345678901234@proxy.internl\n:65536/connect?u=a@b.com",
+            ("svc-account", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://alice.longname@corp.example.org:\nsecret.token12345678901234@proxy.internl\n:65536/connect?u=a@b.com",
+            ("alice.longname", "secret.token"),
+        ),
+        (
+            "https://user:p@ss.word123456789012345678\n@proxy.internl:8080/connect?u=a@b.com",
+            ("ss.word",),
+        ),
+        (
+            "http://user:p@ss.word1234567890123456789\nk=v@proxy.example:65536/connect?u=a@b.com",
+            ("ss.word", "k=v"),
+        ),
+        (
+            "http://user:12345\ntok=123\n456@proxy.example:8080/connect?u=a@b.com",
+            ("12345", "tok=123", "456"),
+        ),
+        (
+            "http://user:12345\ntok=123\n456@proxy.example\n:8080/connect?u=a@b.com",
+            ("12345", "tok=123", "456"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://user:p@ss12345678901234567890123\nsecret.token1234567890123456789012@squid\n:65536/connect?u=a@b.com",
+            ("p@ss", "secret.token"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttps://user:p@ss word123456789012345678\n90@proxy.internl:8080/connect?u=a@b.com",
+            ("word1234", "90@proxy"),
+        ),
+        (
+            "http://user:12345\nsecret@[::1]/connect?u=a@b.com",
+            ("12345", "secret"),
+        ),
+        (
+            "http://model.evaluation@research.example\n.org:exampleOnly@proxy.example/connect?u=a@b.com",
+            ("model.evaluation", "exampleOnly"),
+        ),
+    ):
+        red_qat = _redact_colab_secrets(raw_qat)
+        for lk in leaks_qat:
+            assert lk not in red_qat, (raw_qat, lk, red_qat)
+        assert "[REDACTED]@" in red_qat, (raw_qat, red_qat)
+        assert _redact_colab_secrets(red_qat) == red_qat
+
+    for raw_keep, expected_keep in (
+        (
+            "http://user:pass@proxy.example:8080/v1/api\nbuild@abc123",
+            "http://[REDACTED]@proxy.example:8080/v1/api\nbuild@abc123",
+        ),
+        (
+            "http://user:pass@proxy.example:8080\n/home/user/run@step1",
+            "http://[REDACTED]@proxy.example:8080\n/home/user/run@step1",
+        ),
+        (
+            "http://example.com\n123\ncontact@example.com\n/foo?bar=1@baz.com:8080\ncondition=bert@step:10 accuracy: 0.81",
+            "http://example.com\n123\ncontact@example.com\n/foo?bar=1@baz.com:8080\ncondition=bert@step:10 accuracy: 0.81",
+        ),
+        (
+            "http://user:SECRET@proxy.example:8080/v1/api?email=a@b.com\ncondition=bert@step:10 accuracy: 0.81",
+            "http://[REDACTED]@proxy.example:8080/v1/api?email=a@b.com\ncondition=bert@step:10 accuracy: 0.81",
+        ),
+    ):
+        red_keep = _redact_colab_secrets(raw_keep)
+        assert red_keep == expected_keep, (raw_keep, red_keep)
+        assert _redact_colab_secrets(red_keep) == red_keep
+
     # Live `/Users/qinningxu/.local/bin/colab --auth oauth2 sessions` checks for R12-P1-1,3,6,7
     real_colab = resolve_colab_binary("colab")
     if real_colab:
-        live_cases: list[tuple[str, str, tuple[str, ...]]] = [
+        live_cases: list[tuple[str, str, tuple[str, ...], bool]] = [
             (
                 "40",
                 "http://" + "tok.." + ("s" * (38 - 5)) + "/rest@proxy.example:8080",
                 ("tok..", "ssssss"),
+                True,
             ),
             (
                 "60",
                 "http://" + "tok.." + ("s" * (58 - 5)) + "/rest@proxy.example:8080",
                 ("tok..", "ssssss"),
+                False,
             ),
             (
                 "80",
                 "http://" + "tok.." + ("s" * (78 - 5)) + "/rest@proxy.example:8080",
                 ("tok..", "ssssss"),
+                True,
             ),
             (
                 "100",
                 "http://" + "tok.." + ("s" * (98 - 5)) + "/rest@proxy.example:8080",
                 ("tok..", "ssssss"),
+                False,
+            ),
+            (
+                "40",
+                "http://" + "tok'.." + ("s" * (38 - 6)) + "/rest@proxy.example:8080",
+                ("tok'", "ssssss"),
+                True,
             ),
             (
                 "40",
                 "http://alice@corp.com:p@ss.word1234567890@proxy.corp.com:65536",
                 ("alice", "ss.word"),
+                False,
             ),
             (
                 "80",
                 "http://colab-runner@corp.example.org:mySuperLongP@ss.word123456789012345678901234@proxy.example.org:65536",
                 ("colab-runner", "mySuperLongP", "ss.word"),
+                False,
             ),
             (
                 "40",
                 "http://user:p@ss.word1234567890123456789k=v@proxy.example:65536",
                 ("ss.word", "k=v"),
+                False,
             ),
             (
                 "40",
                 "http://user:p@ss.word1234567890123456789moresecret@squid:65536",
                 ("ss.word", "moresecret"),
+                False,
             ),
             (
                 "40",
                 "https://user:p@ss12345678901234567890123secret.token12345678901234@proxy.internl:65536/connect?foo=bar",
                 ("p@ss", "secret.token"),
+                False,
+            ),
+            (
+                "40",
+                "https://user:p@ss12345678901234567890123secret.token12345678901234@proxy.internl:65536/connect?u=a@b.com",
+                ("p@ss", "secret.token"),
+                False,
+            ),
+            (
+                "40",
+                "https://svc-account.corp.example.org:808secret.token12345678901234@proxy.internl:65536/connect?u=a@b.com",
+                ("svc-account", "secret.token"),
+                False,
+            ),
+            (
+                "40",
+                "https://alice.longname@corp.example.org:secret.token12345678901234@proxy.internl:65536/connect?u=a@b.com",
+                ("alice.longname", "secret.token"),
+                False,
+            ),
+            (
+                "40",
+                "http://user:p@ss.word1234567890123456789k=v@proxy.example:65536/connect?u=a@b.com",
+                ("ss.word", "k=v"),
+                False,
+            ),
+            (
+                "40",
+                "https://user:p@ss12345678901234567890123secret.token12345678901234@proxy.internl:65536/connect#u=a@b.com",
+                ("p@ss", "secret.token"),
+                False,
+            ),
+            (
+                "40",
+                "https://user:p@ss12345678901234567890123secret.token12345678901234@proxy.internl:65536/users/a@b.com",
+                ("p@ss", "secret.token"),
+                False,
+            ),
+            (
+                "80",
+                "https://colab-runner@corp.example.org:mySuperLongP@ss.word123456789012345678901234@proxy.example.org:65536/connect?u=a@b.com",
+                ("colab-runner", "mySuperLongP", "ss.word"),
+                False,
             ),
         ]
-        for cols, proxy_val, leak_toks in live_cases:
+        for cols, proxy_val, leak_toks, check_serialized in live_cases:
             with monkeypatch.context() as mp_r12:
                 mp_r12.setenv("COLUMNS", cols)
                 mp_r12.setenv("HTTPS_PROXY", proxy_val)
@@ -9461,3 +9593,13 @@ def test_r12_p1_colab_redaction_wrap_unicode_kv_and_query_regressions(
                     assert lk not in red_r12, (cols, proxy_val, lk, red_r12[-300:])
                 assert "[REDACTED]" in red_r12, (cols, proxy_val, red_r12[-300:])
                 assert _redact_colab_secrets(red_r12) == red_r12
+                if check_serialized:
+                    red_json = _redact_colab_secrets(json.dumps({"stderr": raw_r12}))
+                    red_repr = _redact_colab_secrets(repr(raw_r12))
+                    for ser_lbl, ser_red in (("json", red_json), ("repr", red_repr)):
+                        for lk in leak_toks:
+                            assert lk not in ser_red, (cols, proxy_val, ser_lbl, lk, ser_red[-300:])
+                        assert "[REDACTED]" in ser_red, (cols, proxy_val, ser_lbl)
+                        assert _redact_colab_secrets(ser_red) == ser_red
+                    assert "[REDACTED]" in json.loads(red_json)["stderr"]
+                    compile(red_repr, "<repr>", "eval")

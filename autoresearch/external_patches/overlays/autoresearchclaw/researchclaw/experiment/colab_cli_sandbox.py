@@ -15,7 +15,7 @@ Supports Google AI Ultra / Colab Pro+ accelerators (`H100`, `A100`, `L4`, `G4`,
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 import base64
 import contextlib
@@ -376,15 +376,16 @@ _URLLIB3_INVALID_IDNA_LABEL_RE = re.compile(
     r")\s+is\s+not\s+a\s+valid\s+IDNA\s+label",
     re.IGNORECASE | re.DOTALL,
 )
+_URLLIB3_WS = r"(?:\s|\\{1,2}[rn])"
 _URLLIB3_INVALID_LABEL_RE = re.compile(
-    r"Failed\s+to\s+parse:\s*(?:"
-    r"(?P<q1>')(?!\[REDACTED\]')(?:(?!Failed\s+to\s+parse:).)*?'"
-    r'|(?P<q2>")(?!\[REDACTED\]")(?:(?!Failed\s+to\s+parse:).)*?"'
-    r"|(?P<q3>\\\\')(?!\[REDACTED\]\\\\')(?:(?!Failed\s+to\s+parse:).)*?\\\\'"
-    r"|(?P<q4>\\')(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
-    r'|(?P<q5>\\\\")(?!\[REDACTED\]\\\\")(?:(?!Failed\s+to\s+parse:).)*?\\\\"'
-    r'|(?P<q6>\\")(?!\[REDACTED\]\\")(?:(?!Failed\s+to\s+parse:).)*?\\"'
-    r")\s*,\s*label\s+empty\s+or\s+too\s+long",
+    rf"Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:{_URLLIB3_WS}*(?:"
+    rf"(?P<q1>')(?!\[REDACTED\]')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?'"
+    rf'|(?P<q2>")(?!\[REDACTED\]")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?"'
+    rf"|(?P<q3>\\\\')(?!\[REDACTED\]\\\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\'"
+    rf"|(?P<q4>\\')(?!\[REDACTED\]\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\'"
+    rf'|(?P<q5>\\\\")(?!\[REDACTED\]\\\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\"'
+    rf'|(?P<q6>\\")(?!\[REDACTED\]\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\"'
+    rf"){_URLLIB3_WS}*,{_URLLIB3_WS}*label{_URLLIB3_WS}+empty{_URLLIB3_WS}+or{_URLLIB3_WS}+too{_URLLIB3_WS}+long",
     re.IGNORECASE | re.DOTALL,
 )
 _PORT_CAST_ERR_PREFIX_RE = re.compile(
@@ -1166,17 +1167,87 @@ def _is_explicit_proxy_hostport(cand_host: str) -> bool:
     )
 
 
-def _joined_ends_with_explicit_proxy_hostport(joined_core: str) -> bool:
+def _is_portless_dotted_host(cand_host: str) -> bool:
+    """Return True iff *cand_host* is a portless dotted/localhost/IPv6 host."""
+    is_portless = (
+        cand_host.endswith("]") if cand_host.startswith("[") else (":" not in cand_host)
+    )
+    return bool(cand_host and is_portless and _HOST_LIKE_RE.match(cand_host))
+
+
+def _find_proxy_host_after_at(
+    rest: str,
+    *,
+    host_match: Callable[[str], bool],
+    min_at_pos: int = 0,
+    skip_query_frag_email: bool = False,
+) -> tuple[int, str]:
+    """Return `(at_pos, cand_host)` for the effective proxy `@host[:port]` in *rest*, ignoring query/frag `@`."""
+    if "@" not in rest:
+        return -1, ""
+    auth_end = len(rest)
+    for delim in ("/", "?", "#"):
+        idx = rest.find(delim)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+    auth_str = rest[:auth_end]
+    auth_host = auth_str.rpartition("@")[2] if "@" in auth_str else auth_str
+    auth_host_start = auth_str.rfind("@") + 1 if "@" in auth_str else 0
+    if auth_end < len(rest):
+        for at_pos in range(len(rest) - 1, max(auth_end, min_at_pos) - 1, -1):
+            if rest[at_pos] != "@":
+                continue
+            cand_host = _cand_host_after_at(rest, at_pos)
+            if skip_query_frag_email and _is_query_or_frag_email_userinfo(
+                rest[auth_host_start:at_pos], auth_host
+            ):
+                continue
+            if host_match(cand_host):
+                return at_pos, cand_host
+    if min_at_pos < auth_end:
+        auth_at = rest.rfind("@", min_at_pos, auth_end)
+        if auth_at != -1:
+            cand_host = _cand_host_after_at(rest, auth_at)
+            if host_match(cand_host):
+                return auth_at, cand_host
+    return -1, ""
+
+
+def _extract_proxy_at_host(core: str) -> tuple[str, str]:
+    """Return `(before_at, cand_host)` for the proxy authority `@` in *core*, ignoring query/frag `@`."""
+    auth_part = re.split(r"[/?#]", core, maxsplit=1)[0]
+    if len(auth_part) < len(core):
+        for at_pos in range(len(core) - 1, len(auth_part) - 1, -1):
+            if core[at_pos] != "@":
+                continue
+            cand_host = _cand_host_after_at(core, at_pos)
+            port_s = _extract_host_port_suffix(cand_host)
+            if (
+                port_s
+                and port_s.isascii()
+                and port_s.isdigit()
+                and _is_explicit_proxy_hostport(cand_host)
+            ):
+                return core[:at_pos], cand_host
+    if "@" in auth_part:
+        before_at, _sep, after_at = auth_part.rpartition("@")
+        return before_at, after_at
+    before_at, _sep, after_at = core.rpartition("@")
+    return before_at, re.split(r"[/?#]", after_at, maxsplit=1)[0]
+
+
+def _joined_ends_with_explicit_proxy_hostport(
+    joined_core: str, *, min_at_pos: int = 0
+) -> bool:
     """Return True iff *joined_core* ends in an explicit proxy `@host:port` (never portless host/email/metric)."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
     if m_pfx is None:
         return False
     rest = joined_core[m_pfx.end() :]
-    at_pos = rest.rfind("@")
+    at_pos, cand_host = _find_proxy_host_after_at(
+        rest, host_match=_is_explicit_proxy_hostport, min_at_pos=min_at_pos
+    )
     if at_pos == -1:
-        return False
-    cand_host = _cand_host_after_at(rest, at_pos)
-    if not _is_explicit_proxy_hostport(cand_host):
         return False
     auth_end = len(rest)
     for delim in ("/", "?", "#"):
@@ -1205,33 +1276,35 @@ def _is_dotted_proxy_hostport(cand_host: str) -> bool:
     return not host_part.rsplit(".", 1)[1].isdigit()
 
 
-def _joined_ends_with_dotted_proxy_hostport(joined_core: str) -> bool:
+def _joined_ends_with_dotted_proxy_hostport(
+    joined_core: str, *, min_at_pos: int = 0
+) -> bool:
     """Return True iff *joined_core* ends in an explicit dotted/localhost/IPv6 `@host:port`."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
     if m_pfx is None:
         return False
     rest = joined_core[m_pfx.end() :]
-    at_pos = rest.rfind("@")
-    if at_pos == -1:
-        return False
-    cand_host = _cand_host_after_at(rest, at_pos)
-    return _is_dotted_proxy_hostport(cand_host)
+    at_pos, _cand_host = _find_proxy_host_after_at(
+        rest, host_match=_is_dotted_proxy_hostport, min_at_pos=min_at_pos
+    )
+    return at_pos != -1
 
 
-def _joined_ends_with_portless_dotted_proxy(joined_core: str) -> bool:
+def _joined_ends_with_portless_dotted_proxy(
+    joined_core: str, *, min_at_pos: int = 0
+) -> bool:
     """Return True iff *joined_core* ends in a portless dotted/localhost/IPv6 `@host`."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
     if m_pfx is None:
         return False
     rest = joined_core[m_pfx.end() :]
-    at_pos = rest.rfind("@")
-    if at_pos == -1:
-        return False
-    cand_host = _cand_host_after_at(rest, at_pos)
-    is_portless = (
-        cand_host.endswith("]") if cand_host.startswith("[") else (":" not in cand_host)
+    at_pos, _cand_host = _find_proxy_host_after_at(
+        rest,
+        host_match=_is_portless_dotted_host,
+        min_at_pos=min_at_pos,
+        skip_query_frag_email=True,
     )
-    return bool(cand_host and is_portless and _HOST_LIKE_RE.match(cand_host))
+    return at_pos != -1
 
 
 def _iter_continuation_word_groups(
@@ -1265,8 +1338,7 @@ def _is_forbidden_kv_token(word: str) -> bool:
         return False
     _ql, core, _tr, _qr = _strip_url_candidate_affixes(word)
     if "@" in core:
-        before_at, _sep, after_at = core.rpartition("@")
-        cand_host = re.split(r"[/?#]", after_at, maxsplit=1)[0]
+        before_at, cand_host = _extract_proxy_at_host(core)
         port_s = _extract_host_port_suffix(cand_host)
         if (
             port_s
@@ -1303,9 +1375,7 @@ def _has_forbidden_kv_continuation(
                     "".join(group[idx:])
                 )
                 sub_cand_host = (
-                    re.split(r"[/?#]", sub_core.rpartition("@")[2], maxsplit=1)[0]
-                    if "@" in sub_core
-                    else ""
+                    _extract_proxy_at_host(sub_core)[1] if "@" in sub_core else ""
                 )
                 if not (
                     _is_dotted_proxy_hostport(sub_cand_host)
@@ -1345,9 +1415,8 @@ def _has_forbidden_email_continuation(
             _sub_ql, sub_core, _sub_tr, _sub_qr = _strip_url_candidate_affixes(
                 "".join(group[idx:])
             )
-            cand_host = re.split(
-                r"[/?#]", sub_core.rpartition("@")[2], maxsplit=1
-            )[0]
+            sub_auth = re.split(r"[/?#]", sub_core, maxsplit=1)[0]
+            cand_host = sub_auth.rpartition("@")[2]
             if not _is_explicit_proxy_hostport(cand_host):
                 return True
     return False
@@ -1451,13 +1520,27 @@ def _is_complete_url_refusing_join(
         s0_core = first_seg.rstrip(".,:;!?")
         s0_trail = first_seg[len(s0_core) :]
     has_kv_next = _has_forbidden_kv_continuation(next_segs, next_seps)
-    ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(joined_core)
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(s0_core)
     if m_pfx is None:
+        ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(joined_core)
         return bool(has_kv_next and not ends_explicit_proxy)
     first_rest = s0_core[m_pfx.end() :]
     first_auth = re.split(r"[/?#]", first_rest, maxsplit=1)[0]
-    ends_portless_dotted = _joined_ends_with_portless_dotted_proxy(joined_core)
+    has_at_in_next = any("@" in seg for seg in next_segs)
+    min_at_pos = (
+        len(first_rest)
+        if (
+            "@" in s0_core
+            and (has_at_in_next or any(ch in first_rest for ch in ("/", "?", "#")))
+        )
+        else 0
+    )
+    ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(
+        joined_core, min_at_pos=min_at_pos
+    )
+    ends_portless_dotted = _joined_ends_with_portless_dotted_proxy(
+        joined_core, min_at_pos=min_at_pos
+    )
     s0_is_incomplete_cred_prefix = (
         "@" not in s0_core
         and ":" in first_auth
@@ -1476,7 +1559,9 @@ def _is_complete_url_refusing_join(
         _KV_TOKEN_RE.match(tok)
         for tok in (*next_segs, *_split_continuation_words(next_segs, next_seps))
     )
-    ends_dotted_proxy = _joined_ends_with_dotted_proxy_hostport(joined_core)
+    ends_dotted_proxy = _joined_ends_with_dotted_proxy_hostport(
+        joined_core, min_at_pos=min_at_pos
+    )
     if "@" in s0_core:
         if first_auth.startswith("[REDACTED]@"):
             return True
@@ -1515,14 +1600,13 @@ def _is_complete_url_refusing_join(
             has_blocking_kv = has_kv_next or (
                 has_standalone_kv_seg and not s0_is_incomplete_host
             )
-            has_at_in_next = any("@" in seg for seg in next_segs)
             lead_is_space_free = " " not in lead_sep and "\t" not in lead_sep
             cont_is_space_free = lead_is_space_free and (
                 next_seps is None
                 or not any(" " in sep or "\t" in sep for sep in next_seps)
             )
             cont_before_last_at = (
-                "".join(next_segs).rpartition("@")[0] if has_at_in_next else ""
+                _extract_proxy_at_host("".join(next_segs))[0] if has_at_in_next else ""
             )
             first_space_idx = (
                 next(
@@ -1650,11 +1734,16 @@ def _is_complete_url_refusing_join(
         if has_forbidden_next:
             return True
         joined_rest = joined_core[m_pfx.end() :]
-        joined_at = joined_rest.rfind("@")
+        joined_at, joined_cand_host = _find_proxy_host_after_at(
+            joined_rest,
+            host_match=_is_portless_dotted_host,
+            min_at_pos=min_at_pos,
+            skip_query_frag_email=True,
+        )
         ends_ipv6_proxy = bool(
             ends_portless_dotted
             and joined_at != -1
-            and _cand_host_after_at(joined_rest, joined_at).startswith("[")
+            and joined_cand_host.startswith("[")
         )
         if not ends_explicit_proxy and not (
             ends_ipv6_proxy
