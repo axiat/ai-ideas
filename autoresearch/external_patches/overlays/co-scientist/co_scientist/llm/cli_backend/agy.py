@@ -274,7 +274,19 @@ _AGY_KNOWN_RESULT_STATUSES: frozenset[str] = frozenset(
     {"SUCCESS", "ERROR", "FAILED", "FAILURE", "TIMEOUT"}
 )
 _ERROR_RESULT_STATUSES: frozenset[str] = frozenset(
-    {"ERROR", "FAILED", "FAILURE", "TIMEOUT"}
+    {
+        "ERROR",
+        "FAILED",
+        "FAILURE",
+        "TIMEOUT",
+        "INTERNAL",
+        "ABORTED",
+        "UNKNOWN",
+        "DATA_LOSS",
+        "CANCELLED",
+        "OUT_OF_RANGE",
+        "ALREADY_EXISTS",
+    }
     | {s.upper() for s in (_TRANSIENT_ERR_STATUSES | _TERMINAL_CLIENT_ERR_STATUSES)}
 )
 
@@ -682,6 +694,7 @@ def _extract_agy_result_parts(
             trailing = tokens[idx + 1 :]
             if _same_line_tail_is_clean(stdout, end, trailing):
                 return obj["result"], stdout[:start], stdout[end:]
+            break
     if require_stream_result:
         return None, stdout, ""
     # 2. JSON mode: pick the last top-level valid `agy` result payload whose trailing
@@ -1354,10 +1367,33 @@ def _diag_obj_has_detail(diag_obj: dict[str, Any]) -> bool:
     return False
 
 
+def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
+    """Return True iff *target* carries a non-OK structured `code` or `reason`."""
+    code = target.get("code")
+    if (
+        isinstance(code, (int, float))
+        and not isinstance(code, bool)
+        and math.isfinite(code)
+    ):
+        if code != 0 and not (200 <= code < 300):
+            return True
+    elif isinstance(code, str):
+        cs = code.strip().lower()
+        if cs and cs not in ("0", "200", "201", "204", "ok", "success"):
+            return True
+    reason = target.get("reason")
+    if isinstance(reason, str):
+        rs = reason.strip().lower()
+        if rs and rs not in ("ok", "done", "success", "stop", "end_turn"):
+            return True
+    return False
+
+
 def _extract_error_result_diag(
     target: dict[str, Any],
     *,
     require_error_trigger: bool = True,
+    from_result_event: bool = False,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Extract `(err_meta, sanitized_diag_json, diag_obj)` from an error/timeout result dict."""
     status_up = str(target.get("status") or "").strip().upper()
@@ -1373,7 +1409,18 @@ def _extract_error_result_diag(
     ).strip().lower()
     is_err_status = status_up in _ERROR_RESULT_STATUSES
     is_timeout_fin = fin_reason in ("print_timeout", "deadline_exceeded", "timeout")
-    if require_error_trigger and not (is_err_status or has_err or is_timeout_fin):
+    has_structured_trigger = (
+        status_up != "SUCCESS"
+        and not _is_warning_only_err_meta(target)
+        and (from_result_event or _is_agy_result_payload(target))
+        and (
+            isinstance(target.get("retryable"), bool)
+            or _has_structured_err_code_or_reason(target)
+        )
+    )
+    if require_error_trigger and not (
+        is_err_status or has_err or is_timeout_fin or has_structured_trigger
+    ):
         return None, "", {}
     diag_obj: dict[str, Any] = {}
     for k in _ERROR_RESULT_DIAG_KEYS:
@@ -1394,8 +1441,8 @@ def _extract_error_result_diag(
         return None, "", {}
     meta = _normalize_err_meta(diag_obj)
     if fin_reason == "print_timeout":
-        meta = _merge_err_meta(meta, {"reason": "print_timeout"})
-    elif fin_reason == "deadline_exceeded" and (
+        meta = _merge_err_meta(meta, {"reason": "print_timeout"}, same_object=True)
+    elif fin_reason in ("deadline_exceeded", "timeout") and (
         meta is None
         or (
             not _is_terminal_client_err_identity(meta)
@@ -1403,7 +1450,7 @@ def _extract_error_result_diag(
             and not _is_print_timeout_meta(meta)
         )
     ):
-        meta = _merge_err_meta(meta, {"status": "DEADLINE_EXCEEDED"})
+        meta = _merge_err_meta(meta, {"status": "DEADLINE_EXCEEDED"}, same_object=True)
     return meta, json.dumps(diag_obj, sort_keys=True), diag_obj
 
 
@@ -1421,8 +1468,10 @@ def _extract_error_result_payload_diag(
     ):
         return None, "", {}
     target = obj
+    from_result_event = False
     if "event" in obj:
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            from_result_event = True
             target = obj["result"]
             if (
                 "level" in target
@@ -1434,7 +1483,9 @@ def _extract_error_result_payload_diag(
                 return None, "", {}
         else:
             return None, "", {}
-    return _extract_error_result_diag(target, require_error_trigger=True)
+    return _extract_error_result_diag(
+        target, require_error_trigger=True, from_result_event=from_result_event
+    )
 
 
 def _extract_error_result_payload(

@@ -3675,3 +3675,177 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 capture_dir=cap_stream,
             )
         assert not isinstance(exc_r10_stream_term.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # Round 12 regressions (R11-P1-7, R11-P1-8, R11-P1-9, R11-P1-11):
+    #   - `same_object=True` preserves `retryable:false` on `deadline_exceeded`/`timeout`/
+    #     `print_timeout`, and `finished_reason="timeout"` stays retryable (1.0s) under
+    #     clean and trailing cleanup prose across JSON & stream-json.
+    #   - Canonical Google RPC statuses (`INTERNAL`, `CANCELLED`, `UNKNOWN`, `DATA_LOSS`,
+    #     `ABORTED`, `OUT_OF_RANGE`) and guarded structured triggers preserve retryability
+    #     without letting bare non-result JSON hijack extraction.
+    #   - A trailing dirty `event == "result"` envelope breaks lookup so earlier clean
+    #     `event == "result"` envelopes never invert retryability or return stale SUCCESS.
+    # ------------------------------------------------------------------
+    def _parse_4paths(
+        obj: dict[str, object],
+        *,
+        returncode: int = 1,
+        expect_retryable: bool,
+        expect_backoff: float | None = None,
+    ) -> None:
+        raw_j = json.dumps(obj)
+        raw_s = json.dumps({"event": "result", "result": obj})
+        for mode_label, out_str, cap_dir in (
+            ("json-clean", raw_j, cap_txt),
+            ("json-dirty", raw_j + "\ncleanup", cap_txt),
+            ("stream-clean", raw_s + "\n", cap_stream),
+            ("stream-dirty", raw_s + " cleanup", cap_stream),
+        ):
+            if expect_retryable:
+                with pytest.raises(CliRetryableError) as exc_ret:
+                    provider.parse_outcome(
+                        stdout=out_str,
+                        stderr="",
+                        returncode=returncode,
+                        capture_dir=cap_dir,
+                    )
+                if expect_backoff is not None:
+                    assert (
+                        backoff_seconds(
+                            1, str(exc_ret.value), CliRetryPolicy(), jitter=1
+                        )
+                        == expect_backoff
+                    ), (mode_label, obj, str(exc_ret.value))
+            else:
+                with pytest.raises(CliBackendError) as exc_term:
+                    provider.parse_outcome(
+                        stdout=out_str,
+                        stderr="",
+                        returncode=returncode,
+                        capture_dir=cap_dir,
+                    )
+                assert not isinstance(exc_term.value, CliRetryableError), (
+                    mode_label,
+                    obj,
+                    str(exc_term.value),
+                )
+
+    # R11-P1-11 + R11-P1-7: same_object=True + finished_reason="timeout" 4-path parity
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "deadline_exceeded", "retryable": False},
+        expect_retryable=False,
+    )
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "timeout", "retryable": False},
+        expect_retryable=False,
+    )
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "timeout"},
+        expect_retryable=True,
+        expect_backoff=1.0,
+    )
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "deadline_exceeded"},
+        expect_retryable=True,
+        expect_backoff=1.0,
+    )
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "print_timeout", "retryable": False},
+        expect_retryable=False,
+    )
+    _parse_4paths(
+        {"status": "ERROR", "finished_reason": "print_timeout", "retryable": True},
+        expect_retryable=True,
+    )
+
+    # R11-P1-8: Canonical Google RPC error statuses + guarded structured trigger parity
+    for rpc_obj, want_retry in (
+        ({"status": "INTERNAL", "code": 500, "retryable": True}, True),
+        (
+            {"status": "INTERNAL", "code": 500, "message": "internal server error"},
+            True,
+        ),
+        ({"status": "INTERNAL", "code": 500, "retryable": False}, False),
+        ({"status": "CANCELLED", "retryable": True}, True),
+        ({"status": "UNKNOWN", "retryable": True}, True),
+        ({"status": "DATA_LOSS", "retryable": True}, True),
+        ({"status": "ABORTED", "retryable": True}, True),
+        ({"status": "OUT_OF_RANGE", "retryable": True}, True),
+        ({"status": "CUSTOM_RPC_ERR", "retryable": True}, True),
+    ):
+        _parse_4paths(rpc_obj, expect_retryable=want_retry)
+
+    # Guardrail: bare non-result JSON objects MUST NOT hijack dirty error extraction.
+    for non_result_tail in (
+        '{"code":0,"ok":true}',
+        '{"reason":"done"}',
+        '{"code":500,"ok":false}',
+        '{"status":"OK","code":0}',
+    ):
+        with pytest.raises(CliRetryableError) as exc_hijack:
+            provider.parse_outcome(
+                stdout=f'{{"status":"ERROR","code":429}}\n{non_result_tail}\ncleanup',
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert (
+            backoff_seconds(1, str(exc_hijack.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), (non_result_tail, str(exc_hijack.value))
+
+    # R11-P1-9: Last clean-prefixed genuine `event == "result"` with dirty same-line tail
+    # MUST break lookup across both `stream_json=True` and `stream_json=False`.
+    for cap_r9 in (cap_stream, cap_txt):
+        with pytest.raises(CliBackendError) as exc_r11_9_term:
+            provider.parse_outcome(
+                stdout=(
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":429}}}\n'
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":400}}} cleanup'
+                ),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_r9,
+            )
+        assert not isinstance(exc_r11_9_term.value, CliRetryableError), str(
+            exc_r11_9_term.value
+        )
+
+        with pytest.raises(CliRetryableError) as exc_r11_9_ret:
+            provider.parse_outcome(
+                stdout=(
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":400}}}\n'
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":429}}} cleanup'
+                ),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_r9,
+            )
+        assert (
+            backoff_seconds(1, str(exc_r11_9_ret.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), str(exc_r11_9_ret.value)
+
+        with pytest.raises(CliBackendError) as exc_r11_9_stale:
+            provider.parse_outcome(
+                stdout=(
+                    '{"event":"result","result":{"status":"SUCCESS","response":"stale"}}\n'
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":400}}} cleanup'
+                ),
+                stderr="",
+                returncode=0,
+                capture_dir=cap_r9,
+            )
+        assert not isinstance(exc_r11_9_stale.value, CliRetryableError)
+
+        ok_r11_9_warn = provider.parse_outcome(
+            stdout=(
+                '{"event":"result","result":{"status":"SUCCESS","response":"fresh"}}\n'
+                '{"event":"result","result":{"error":"WARNING: slow"}} cleanup'
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_r9,
+        )
+        assert ok_r11_9_warn.text == "fresh"

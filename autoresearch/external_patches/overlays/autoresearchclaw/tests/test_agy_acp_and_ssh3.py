@@ -8742,3 +8742,338 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
                     for tok in leak_toks:
                         assert tok not in red_live, (color_key, proxy_val, tok, red_live[-300:])
                     assert _redact_colab_secrets(red_live) == red_live
+
+
+def test_r11_p1_colab_proxy_query_metrics_ipv6_wrap_port_cast_and_label_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 12 regressions for `R11-P1-1`..`R11-P1-6` and `R11-P1-10`."""
+    import io
+    import subprocess
+    from urllib.parse import urlsplit
+
+    import urllib3
+    from rich.console import Console
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _redact_colab_secrets,
+        _redact_proxy_url,
+        build_colab_cli_env,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    for k in (
+        "COLAB_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+        "PY_COLORS",
+        "TTY_COMPATIBLE",
+        "GITHUB_ACTIONS",
+        "NO_COLOR",
+        "_TYPER_FORCE_DISABLE_TERMINAL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # R11-P1-1: Query-email exemption MUST NOT leak proxy credentials in `build_colab_cli_env`,
+    # `check_colab_available`, `_redact_proxy_url`, or general-text `Failed to parse:` logs,
+    # while still preserving benign web query emails (`?target=alice@host:8080`).
+    for bad_proxy, leaks in (
+        (
+            "http://first.last:65536/demo?note@proxy.example:8080",
+            ("first.last", "65536", "demo", "note"),
+        ),
+        (
+            "https://first.last:8080/demo?note@proxy.example:8080",
+            ("first.last", "demo", "note"),
+        ),
+        (
+            "http://alice@corp.com:65536/demo?note@proxy.example:8080",
+            ("alice", "corp.com", "65536", "demo", "note"),
+        ),
+        (
+            "https://first.last:8080/demo?k=v@proxy.example:8080",
+            ("first.last", "demo", "k=v"),
+        ),
+    ):
+        with pytest.raises(ValueError) as exc_env:
+            build_colab_cli_env(ColabCliConfig(proxy_url=bad_proxy, auto_proxy=False))
+        for lk in leaks:
+            assert lk not in str(exc_env.value), (bad_proxy, lk, str(exc_env.value))
+        assert "[REDACTED]@proxy.example:8080" in str(exc_env.value)
+
+        ok_chk, msg_chk = ColabCliSandbox.check_colab_available(
+            ColabCliConfig(proxy_url=bad_proxy, auto_proxy=False)
+        )
+        assert ok_chk is False
+        for lk in leaks:
+            assert lk not in msg_chk, (bad_proxy, lk, msg_chk)
+
+        red_p = _redact_proxy_url(bad_proxy)
+        for lk in leaks:
+            assert lk not in red_p, (bad_proxy, lk, red_p)
+        assert _redact_proxy_url(red_p) == red_p
+
+    for bare_q_proxy, leaks in (
+        (
+            "http://first.last:65536/demo?note@proxy.example:8080",
+            ("first.last", "65536", "demo", "note"),
+        ),
+        (
+            "https://first.last:8080/demo?note@proxy.example:8080",
+            ("first.last", "demo", "note"),
+        ),
+        (
+            "http://alice@corp.com:65536/demo?note@proxy.example:8080",
+            ("alice", "corp.com", "65536", "demo", "note"),
+        ),
+    ):
+        red_txt = _redact_colab_secrets(f"Failed to parse: {bare_q_proxy}")
+        for lk in leaks:
+            assert lk not in red_txt, (bare_q_proxy, lk, red_txt)
+        assert "[REDACTED]@proxy.example:8080" in red_txt
+        assert _redact_colab_secrets(red_txt) == red_txt
+
+    benign_web = "https://api.example.com:8443/v1/users?target=alice@host:8080"
+    assert _redact_colab_secrets(benign_web) == benign_web
+
+    # R11-P1-2: Complete single-label `:port`, `@host:port`, portless `@host`, and path-bearing
+    # URLs MUST NOT swallow next-line ML metrics (both plain and `Failed to parse:` prefixed,
+    # and across repeated idempotent `_redact_colab_secrets` calls).
+    for raw_m, secret_tok, expected_metrics in (
+        (
+            "TensorBoard: http://tensorboard:6006\ncondition=bert@step:10 accuracy: 0.81",
+            None,
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://token@proxy.example:8080\ncondition=bert@step:10 accuracy: 0.81",
+            "token",
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://user:SECRET@proxy.example:8080\ncondition=bert@step:10 accuracy: 0.81",
+            "SECRET",
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://user:SECRET@proxy.example:8080/v1/api\ncondition=bert@step:10 accuracy: 0.81",
+            "SECRET",
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://user:SECRET@proxy.example\nval_loss:0.42\ncondition=bert@step:10 accuracy: 0.81",
+            "SECRET",
+            {"val_loss": 0.42, "bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://user:SECRET@proxy.example/v1/api\ncondition=bert@step:10 accuracy: 0.81",
+            "SECRET",
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+        (
+            "http://user:SECRET@proxy:8080\ncondition=bert@step:10 accuracy: 0.81",
+            "SECRET",
+            {"bert@step:10/accuracy": 0.81, "accuracy": 0.81},
+        ),
+    ):
+        for pfx in ("", "Failed to parse: "):
+            sample = pfx + raw_m if not raw_m.startswith("TensorBoard:") else raw_m
+            red_m = _redact_colab_secrets(sample)
+            if secret_tok is not None:
+                assert secret_tok not in red_m, (sample, red_m)
+            assert parse_metrics(red_m) == expected_metrics, (
+                sample,
+                red_m,
+                parse_metrics(red_m),
+            )
+            assert _redact_colab_secrets(red_m) == red_m
+
+    # R11-P1-3: Bracketed portless IPv6 hosts MUST NOT be misclassified as invalid port tails.
+    red_ipv6_metric = _redact_colab_secrets(
+        "Failed to parse: http://user:SECRET@[::1]\nloss=0.1234\ncondition=bert@step:10 accuracy: 0.81"
+    )
+    assert "SECRET" not in red_ipv6_metric and "loss=0.1234" in red_ipv6_metric
+    assert parse_metrics(red_ipv6_metric) == {
+        "bert@step:10/accuracy": 0.81,
+        "accuracy": 0.81,
+    }
+    assert _redact_colab_secrets(red_ipv6_metric) == red_ipv6_metric
+
+    red_ipv6_email = _redact_colab_secrets(
+        "http://user:SECRET@[2001:db8::1]\ncontact@example.com"
+    )
+    assert red_ipv6_email == "http://[REDACTED]@[2001:db8::1]\ncontact@example.com"
+    assert _redact_colab_secrets(red_ipv6_email) == red_ipv6_email
+
+    # R11-P1-4: Intermediate `loss=...` metrics and emails behind non-letter lines MUST NOT
+    # be masked by pure-newline word collapsing.
+    for raw_inter in (
+        "http://example.com\n123\nloss=0.1234\ncondition=bert@step:10 accuracy: 0.81",
+        "Failed to parse: http://example.com\n123\nloss=0.1234\ncondition=bert@step:10 accuracy: 0.81",
+        "http://example.com\n123\ncontact@example.com\ncondition=bert@step:10 accuracy: 0.81",
+        "Failed to parse: http://example.com\n123\ncontact@example.com\ncondition=bert@step:10 accuracy: 0.81",
+    ):
+        red_inter = _redact_colab_secrets(raw_inter)
+        assert red_inter == raw_inter, (raw_inter, red_inter)
+        assert parse_metrics(red_inter) == {
+            "bert@step:10/accuracy": 0.81,
+            "accuracy": 0.81,
+        }
+
+    # R11-P1-5: Plain wrapped email usernames (40-col, 80-col, 3-line, and colon-boundary).
+    for wrapped_email, leaks, want_host in (
+        (
+            "http://model.evaluation@research.example\n.org:exampleOnly@proxy.example:65536",
+            ("model.evaluation", "research.example", "exampleOnly"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://colab-automation-runner@my-very-long-gcp-project-id.iam.gserviceaccount.c\n"
+            "om:s3cr3tPassWord@proxy.corp.example.org:65536",
+            ("colab-automation-runner", "gserviceaccount", "s3cr3tPassWord"),
+            "[REDACTED]@proxy.corp.example.org:65536",
+        ),
+        (
+            "http://model.evaluation@research.example\n.org:exampleOnly@proxy.example\n:65536",
+            ("model.evaluation", "research.example", "exampleOnly"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://model.evaluation@research.example.org:\nexampleOnly@proxy.example:65536",
+            ("model.evaluation", "research.example", "exampleOnly"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+    ):
+        red_em = _redact_colab_secrets(wrapped_email)
+        for lk in leaks:
+            assert lk not in red_em, (wrapped_email, lk, red_em)
+        assert want_host in red_em, (wrapped_email, red_em)
+        assert _redact_colab_secrets(red_em) == red_em
+
+    # R11-P1-6: Escape-parity matching for `Port could not be cast to integer value as ...`
+    # across `str`, `repr`, `json.dumps(str)`, and `json.dumps(repr)`.
+    for bad_pw, leaks in (
+        ("demo'color\"blue", ("demo", "color", "blue")),
+        ("demo\\", ("demo",)),
+        ("demo\\'tail", ("demo", "tail")),
+        ("a'b\\c\"d", ("a'b", 'c"d')),
+        ("only'single", ("only", "single")),
+        ('only"double', ("only", "double")),
+    ):
+        with pytest.raises(ValueError) as exc_port:
+            _ = urlsplit(f"http://user:{bad_pw}/part@proxy.example:8080").port
+        err_port = exc_port.value
+        for v_label, raw_v, is_json in (
+            ("str", str(err_port), False),
+            ("repr", repr(err_port), False),
+            ("json_str", json.dumps({"err": str(err_port)}), True),
+            ("json_repr", json.dumps({"err": repr(err_port)}), True),
+        ):
+            red_v = _redact_colab_secrets(raw_v)
+            for lk in leaks:
+                assert lk not in red_v, (bad_pw, v_label, raw_v, red_v)
+            assert "[REDACTED]" in red_v, (bad_pw, v_label, raw_v, red_v)
+            if is_json:
+                parsed_v = json.loads(red_v)
+                assert "[REDACTED]" in parsed_v["err"]
+            assert _redact_colab_secrets(red_v) == red_v
+
+    # R11-P1-10: `urllib3/util/connection.py:58` `'<host>', label empty or too long`
+    # across raw, `repr`, `json.dumps`, and Rich 40/60/80-col wraps.
+    for bad_host, leaks in (
+        ("tok..s3cr3t", ("tok..s3cr3t", "s3cr3t")),
+        ("a" * 65, ("aaaa",)),
+        ("sec'ret..tok", ("sec'ret", "tok")),
+        ('sec"ret..tok', ('sec"ret', "tok")),
+    ):
+        u3_lbl_err = urllib3.exceptions.LocationParseError(
+            f"'{bad_host}', label empty or too long"
+        )
+        lbl_variants = [
+            str(u3_lbl_err),
+            repr(u3_lbl_err),
+            json.dumps({"err": str(u3_lbl_err)}),
+            json.dumps({"err": repr(u3_lbl_err)}),
+        ]
+        for w in (40, 60, 80):
+            buf_lbl = io.StringIO()
+            Console(
+                file=buf_lbl, width=w, force_terminal=False, highlight=False
+            ).print(f"LocationParseError: {u3_lbl_err}")
+            lbl_variants.append(buf_lbl.getvalue())
+        for raw_lbl in lbl_variants:
+            red_lbl = _redact_colab_secrets(raw_lbl)
+            for lk in leaks:
+                assert lk not in red_lbl, (bad_host, raw_lbl, red_lbl)
+            assert "[REDACTED]" in red_lbl, (bad_host, raw_lbl, red_lbl)
+            if raw_lbl.startswith("{"):
+                assert "[REDACTED]" in json.loads(red_lbl)["err"]
+            assert _redact_colab_secrets(red_lbl) == red_lbl
+
+    # Live `/Users/qinningxu/.local/bin/colab --auth oauth2 sessions` end-to-end checks
+    # covering R11-P1-1, R11-P1-5 (40 & 80 col), and R11-P1-10 (`label empty or too long`).
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        for cols, proxy_val, leak_toks in (
+            (
+                "80",
+                "http://first.last:65536/demo?note@proxy.example:8080",
+                ("first.last", "65536", "demo", "note"),
+            ),
+            (
+                "80",
+                "http://alice@corp.com:65536/demo?note@proxy.example:8080",
+                ("alice", "corp.com", "65536", "demo", "note"),
+            ),
+            (
+                "40",
+                "http://model.evaluation@research.example.org:exampleOnly@proxy.example:65536",
+                ("model.evaluation", "research.example", "exampleOnly"),
+            ),
+            (
+                "80",
+                "http://colab-automation-runner@my-very-long-gcp-project-id.iam.gserviceaccount.com:s3cr3tPassWord@proxy.corp.example.org:65536",
+                ("colab-automation-runner", "gserviceaccount", "s3cr3tPassWord"),
+            ),
+            (
+                "80",
+                "http://tok..s3cr3t/rest@proxy.example:8080",
+                ("tok..s3cr3t", "s3cr3t"),
+            ),
+            (
+                "80",
+                "http://" + ("A" * 65) + "/rest@proxy.example:8080",
+                ("aaaa", "AAAA"),
+            ),
+        ):
+            with monkeypatch.context() as mp_r11:
+                mp_r11.setenv("COLUMNS", cols)
+                mp_r11.setenv("HTTPS_PROXY", proxy_val)
+                mp_r11.setenv("HTTP_PROXY", proxy_val)
+                live_env = build_colab_cli_env(
+                    ColabCliConfig(colab_binary=real_colab, auto_proxy=False)
+                )
+                cp_r11 = subprocess.run(
+                    [real_colab, "--auth", "oauth2", "sessions"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=live_env,
+                    timeout=20,
+                    check=False,
+                )
+                raw_r11 = f"{cp_r11.stdout}\n{cp_r11.stderr}".strip()
+                red_r11 = _redact_colab_secrets(raw_r11)
+                for lk in leak_toks:
+                    assert lk not in red_r11, (cols, proxy_val, lk, red_r11[-300:])
+                assert "[REDACTED]" in red_r11, (cols, proxy_val, red_r11[-300:])
+                assert _redact_colab_secrets(red_r11) == red_r11
