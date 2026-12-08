@@ -4642,3 +4642,158 @@ def test_r14_p1_agy_retryable_http_prefix_list_json_cap_depth_and_array_debris(
             stdout=stdout_17, stderr="", returncode=0, capture_dir=cap_txt
         )
         assert ok_17.text == "done", (stdout_17, ok_17)
+
+    # Hardening regressions:
+    # (a) Outer HTTP 401 overrides unqualified embedded `retryable: true`; outer HTTP 503 yields to embedded `invalid_api_key`.
+    for payload_2x, stderr_2x in (
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 401 Unauthorized: {"retryable": true, "message": "oops"}',
+            },
+            "",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": 'HTTP 503 Service Unavailable: {"error": "invalid_api_key"}',
+            },
+            "",
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_2x:
+            provider.parse_outcome(
+                stdout=json.dumps(payload_2x),
+                stderr=stderr_2x,
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_2x.value, CliRetryableError), (
+            payload_2x,
+            str(exc_2x.value),
+        )
+
+    # (b) Trailing log-only dict with nested list / empty-str list in `detail`/`error` preserves SUCCESS `'done'`.
+    for stdout_3x in (
+        '{"status":"SUCCESS","response":"done"}\n{"error":{"detail":["", {"level":"info","message":"telemetry"}]}}',
+        '{"status":"SUCCESS","response":"done"}\n{"error":{"detail":[[{"level":"info","message":"telemetry"}]]}}',
+        '{"status":"SUCCESS","response":"done"}\n{"error":{"detail":[""]}}',
+    ):
+        ok_3x = provider.parse_outcome(
+            stdout=stdout_3x, stderr="", returncode=0, capture_dir=cap_txt
+        )
+        assert ok_3x.text == "done", (stdout_3x, ok_3x)
+
+    # (c) `AGY_ERROR:` blocks (stderr/stdout) and `event == "error"` JSON dicts strip nested JSON-encoded non-error logs.
+    agy_err_429_pt = "AGY_ERROR: " + json.dumps(
+        {
+            "status": "ERROR",
+            "detail": json.dumps(
+                {"code": 429, "detail": {"level": "debug", "message": "print_timeout"}}
+            ),
+        }
+    )
+    for stdout_4x, stderr_4x in (
+        ("", agy_err_429_pt),
+        (agy_err_429_pt, ""),
+        (
+            json.dumps(
+                {
+                    "event": "error",
+                    "detail": json.dumps(
+                        {
+                            "code": 429,
+                            "detail": {"level": "debug", "message": "print_timeout"},
+                        }
+                    ),
+                }
+            ),
+            "",
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_4x:
+            provider.parse_outcome(
+                stdout=stdout_4x, stderr=stderr_4x, returncode=1, capture_dir=cap_txt
+            )
+        assert (
+            backoff_seconds(1, str(exc_4x.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (stdout_4x, stderr_4x, str(exc_4x.value))
+
+    agy_err_failed_info429 = "AGY_ERROR: " + json.dumps({"status": "FAILED", "detail": json.dumps(inner4)})
+    with pytest.raises(CliBackendError) as exc_4xf:
+        provider.parse_outcome(
+            stdout="",
+            stderr=agy_err_failed_info429,
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_4xf.value, CliRetryableError), str(exc_4xf.value)
+
+    # (d) >32 malformed `{broken` / `[tag]` tokens before embedded JSON do not truncate scanning.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"status": "ERROR", "error": "{broken " * 40 + '{"retryable":true}'}
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError) as exc_5x:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "detail": "{broken " * 40
+                    + '{"code":429} {"level":"debug","message":"print_timeout"}',
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_5x.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_5x.value)
+
+    # (e) Deep nesting (depth 20 and depth > `_MAX_DIAG_DEPTH`) fails closed for `detail` and preserves `retryable`.
+    deep20_r_true: dict[str, Any] = {"retryable": True}
+    deep20_r_false: dict[str, Any] = {"retryable": False, "message": "fatal"}
+    deep70_msg: dict[str, Any] = {"message": "fatal"}
+    for _ in range(20):
+        deep20_r_true = {"detail": deep20_r_true}
+        deep20_r_false = {"detail": deep20_r_false}
+    for _ in range(70):
+        deep70_msg = {"detail": deep70_msg}
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "detail": deep20}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"status": "SUCCESS", "response": "done", "error": deep20_r_true}
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as exc_16f:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "error": deep20_r_false}),
+            stderr='AGY_ERROR: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_16f.value, CliRetryableError), str(exc_16f.value)
+    with pytest.raises(CliBackendError) as exc_70:
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "detail": deep70_msg}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_70.value, CliRetryableError), str(exc_70.value)

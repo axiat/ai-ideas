@@ -366,12 +366,25 @@ _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$"
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
 )
-_URLLIB3_WS = r"(?:\s|\\{1,2}[rn])"
+_RICH_VBAR_PAT = r"(?:│|\\{1,2}[uU]2502)"
+_RICH_VBAR_RE = re.compile(_RICH_VBAR_PAT)
+_RICH_BOX_NEW_LINE_BODY = (
+    rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*(?:(?:❱|\\{{1,2}}[uU]2771)[ \t]*)?\d+[ \t]*{_RICH_VBAR_PAT}"
+)
+_ESC_NL_PAT = r"(?:(?<!\\)\\r\\n|(?<!\\)\\\\r\\\\n|(?<!\\)\\n|(?<!\\)\\\\n)"
+_URLLIB3_RICH_SEP = (
+    rf"{_RICH_VBAR_PAT}(?:[ \t]*+{_RICH_VBAR_PAT})*+[ \t]*+(?:\r?\n|{_ESC_NL_PAT})"
+    rf"(?!{_RICH_BOX_NEW_LINE_BODY})"
+    rf"(?:[ \t]*+{_RICH_VBAR_PAT})++"
+)
+_URLLIB3_WS = rf"(?:\s|\\{{1,2}}[rn]|{_URLLIB3_RICH_SEP})"
 _URLLIB3_QUOTED_ARG_PAT = (
     rf"(?P<q1>')(?!\[REDACTED\]')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?'"
     rf'|(?P<q2>")(?!\[REDACTED\]")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?"'
+    rf"|(?P<q7>\\\\\\')(?!\[REDACTED\]\\\\\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\\\'"
     rf"|(?P<q3>\\\\')(?!\[REDACTED\]\\\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\'"
     rf"|(?P<q4>\\')(?!\[REDACTED\]\\')(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\'"
+    rf'|(?P<q8>\\\\\\")(?!\[REDACTED\]\\\\\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\\\"'
     rf'|(?P<q5>\\\\")(?!\[REDACTED\]\\\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\\\"'
     rf'|(?P<q6>\\")(?!\[REDACTED\]\\")(?:(?!Failed{_URLLIB3_WS}+to{_URLLIB3_WS}+parse:).)*?\\"'
 )
@@ -439,29 +452,26 @@ _UNASSIGN_EP_MASK_RE = re.compile(
 )
 _UNASSIGN_CONT_LINE_RE = re.compile(r"(\r?\n)([a-z0-9_.-]+)")
 _MIDWORD_WRAP_RE = re.compile(r"(?<=[a-z0-9_/-])\r?\n(?=[a-z0-9_/-])")
-_RICH_VBAR_PAT = r"(?:│|\\{1,2}[uU]2502)"
-_RICH_VBAR_RE = re.compile(_RICH_VBAR_PAT)
-_RICH_BOX_NEW_LINE_BODY = (
-    rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*(?:(?:❱|\\{{1,2}}[uU]2771)[ \t]*)?\d+[ \t]*{_RICH_VBAR_PAT}"
-)
-_ESC_NL_PAT = r"(?:(?<!\\)\\r\\n|(?<!\\)\\\\r\\\\n|(?<!\\)\\n|(?<!\\)\\\\n)"
 _RAW_RICH_BORDER_SEP = (
-    rf"(?:[ \t]*+{_RICH_VBAR_PAT})++[ \t]*+\r?\n"
+    rf"(?:(?:[ \t]*+{_RICH_VBAR_PAT})++|[ \t]*+{_RICH_VBAR_PAT}[^\r\n]{{1,200}}?{_RICH_VBAR_PAT})[ \t]*+\r?\n"
     rf"(?!{_RICH_BOX_NEW_LINE_BODY})"
     rf"(?:[ \t]*+{_RICH_VBAR_PAT}[ \t]*+)++"
 )
+_ESC_RICH_CELL_CHAR = rf"(?:\\[\"']|(?!{_ESC_NL_PAT})[^\"'\r\n])"
 _ESC_RICH_BORDER_SEP = (
-    rf"(?:[ \t]*+{_RICH_VBAR_PAT})++[ \t]*+{_ESC_NL_PAT}"
+    rf"(?:(?:[ \t]*+{_RICH_VBAR_PAT})++|[ \t]*+{_RICH_VBAR_PAT}{_ESC_RICH_CELL_CHAR}{{1,200}}?{_RICH_VBAR_PAT})[ \t]*+{_ESC_NL_PAT}"
     rf"(?!{_RICH_BOX_NEW_LINE_BODY})"
     rf"(?:[ \t]*+{_RICH_VBAR_PAT}[ \t]*+)++"
+)
+_RICH_SEP_PURE_BORDER_RE = re.compile(
+    rf"^(?:[ \t\r\n]|{_ESC_NL_PAT}|{_RICH_VBAR_PAT})*$"
 )
 _RAW_WRAP_SEP_PAT = rf"(?:{_RAW_RICH_BORDER_SEP}|\r?\n)"
 _ESC_WRAP_SEP_PAT = rf"(?:{_ESC_RICH_BORDER_SEP}|{_ESC_NL_PAT})"
 _RAW_WRAP_SEP_SPLIT_RE = re.compile(rf"({_RAW_WRAP_SEP_PAT})")
 _ESC_WRAP_SEP_SPLIT_RE = re.compile(rf"({_ESC_WRAP_SEP_PAT})")
 _URL_CONT_CHAR = (
-    r"(?:(?:(?<=\n)|(?<=│ ))[0-9A-Fa-f:.]*+\]"
-    r"|\[[0-9A-Fa-f:.]++\]"
+    r"(?:\[[0-9A-Fa-f:.]++\]"
     r"|\[[0-9A-Fa-f:.]*+(?=\r?\n|[ \t]*│)"
     r"|(?:(?!"
     + f",{_ANY_URI_SCHEME}://"
@@ -471,29 +481,29 @@ _WRAPPED_PROXY_URL_RE = re.compile(
     r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_URL_CONT_CHAR}*+"
-    rf"(?:{_RAW_WRAP_SEP_PAT}{_URL_CONT_CHAR}++)++",
+    rf"(?:{_RAW_WRAP_SEP_PAT}(?:[0-9A-Fa-f:.]*+\]{_URL_CONT_CHAR}*+|{_URL_CONT_CHAR}++))++",
     re.IGNORECASE,
 )
 _ESCAPED_URL_CONT_CHAR = (
-    r"(?:(?<=\\n)[0-9A-Fa-f:.]*+\]"
-    r"|\[[0-9A-Fa-f:.]++\]"
+    r"(?:\[[0-9A-Fa-f:.]++\]"
     rf"|\[[0-9A-Fa-f:.]*+(?={_ESC_NL_PAT}|[ \t]*{_RICH_VBAR_PAT})"
     r"|(?:(?!"
     + f",{_ANY_URI_SCHEME}://"
     + r")[^\s'\"\\<>{}\[\];()│╭╰─])++)"
 )
 _ESCAPED_WRAPPED_PROXY_URL_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))"
+    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'\"-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_ESCAPED_URL_CONT_CHAR}*+"
-    rf"(?:{_ESC_WRAP_SEP_PAT}{_ESCAPED_URL_CONT_CHAR}++)++",
+    rf"(?:{_ESC_WRAP_SEP_PAT}(?:[0-9A-Fa-f:.]*+\]{_ESCAPED_URL_CONT_CHAR}*+|{_ESCAPED_URL_CONT_CHAR}++))++",
     re.IGNORECASE,
 )
 _PROXY_SCHEME_URL_IN_TEXT_RE = re.compile(
-    r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
+    r"(?:(?<=')|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
-    r"[^\s'\"\\<>{}\[\],;()/?#│╭╰─]*+[/?#][^\s'\"\\<>{}\[\],;()@│╭╰─]*+@"
-    r"(?:[^\s'\"\\<>{}\[\],;()│╭╰─]|\[[0-9A-Fa-f:.]+\])++",
+    rf"(?:(?!,{_ANY_URI_SCHEME}://)[^\s'\"\\<>{{}}\[\];()/?#│╭╰─])*+"
+    rf"[/?#](?:(?!,{_ANY_URI_SCHEME}://)[^\s'\"\\<>{{}}\[\];()@│╭╰─])*+@"
+    rf"(?:(?!,{_ANY_URI_SCHEME}://)[^\s'\"\\<>{{}}\[\];()│╭╰─]|\[[0-9A-Fa-f:.]+\])++",
     re.IGNORECASE,
 )
 _DICT_CONT_PRIMITIVE_RE = re.compile(
@@ -509,7 +519,7 @@ _PROXY_CRED_RE = re.compile(
     + _NEXT_URI_COMMA_LA
     + r"(?:[^/\s?#'\"\\<>{}\[\]]|\[[0-9A-Fa-f:.]+\]))*)"
     + r"))"
-    + r"|(?:(?<![A-Za-z0-9+.'-])("
+    + r"|(?:(?:(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))("
     + _ANY_URI_SCHEME
     + r")(://)("
     + r"[^/\s?#\"\\<>{}\[\]]+@(?:(?:"
@@ -627,10 +637,11 @@ _WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
         "client_secret",
     }
 )
+_REL_PATH_CHAR = r"[A-Za-z0-9_./%+~:@-]"
 _WRAPPED_QUERY_URL_START_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://"
-    r"|(?:^|(?<=[\s'\"(:])|(?<=\\n)|(?<=\\r)|(?<=\\t))/[A-Za-z0-9_./%-]*+"
-    r"(?:(?:\r?\n|\\{1,2}r\\{1,2}n|\\{1,2}n)[A-Za-z0-9_./%-]++){0,4}\?",
+    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://"
+    rf"|(?:^|(?<=[\s'\"(:=,\[│])|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502))/(?!/){_REL_PATH_CHAR}*+"
+    rf"(?:(?:{_RAW_WRAP_SEP_PAT}|{_ESC_WRAP_SEP_PAT}){_REL_PATH_CHAR}++){{0,4}}\?",
     re.IGNORECASE,
 )
 _URL_QUERY_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'<>()[]{}\\,;`")
@@ -650,6 +661,7 @@ _NEXT_LINE_METRIC_TAIL_RE = re.compile(
     rf"|{_METRIC_IDENT_PAT}(?:[ \t]*=[ \t]*[^=\s&]|[ \t]*:(?:[ \t]|\\{{1,2}}t|[+-]?[0-9]))"
     r")"
 )
+_RICH_BOX_SINGLE_PIPE_RE = re.compile(rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*")
 _RICH_BOX_CONT_PREFIX_RE = re.compile(rf"^(?:[ \t]*{_RICH_VBAR_PAT}[ \t]*)+")
 _RICH_BOX_NEW_LINE_RE = re.compile(rf"^{_RICH_BOX_NEW_LINE_BODY}")
 _RICH_BOX_RIGHT_BORDER_RE = re.compile(rf"(?:[ \t]*{_RICH_VBAR_PAT})+[ \t]*$")
@@ -658,6 +670,13 @@ _WRAPPED_QUERY_NON_CONT_PREFIXES: tuple[str, ...] = (
     "│",
     "╰",
     "─",
+    "├",
+    "┠",
+    "┡",
+    "└",
+    "┏",
+    "┗",
+    "━",
     "Traceback",
     "During handling",
     "The above exception",
@@ -864,6 +883,24 @@ def _escaped_nl_len(
     return 0, 0
 
 
+def _extract_rich_col_content(
+    raw_line: str, col_idx: int
+) -> tuple[int, str] | None:
+    """Return `(content_offset, cell_text)` for column *col_idx* (1-based) of a Rich boxed continuation line."""
+    if col_idx <= 0 or _RICH_BOX_NEW_LINE_RE.match(raw_line):
+        return None
+    pos_c = 0
+    for _ in range(col_idx):
+        m_p = _RICH_BOX_SINGLE_PIPE_RE.match(raw_line, pos_c)
+        if m_p is None:
+            return None
+        pos_c = m_p.end()
+    m_right = _RICH_VBAR_RE.search(raw_line, pos_c)
+    if m_right is None or _RICH_BOX_RIGHT_BORDER_RE.search(raw_line) is None:
+        return None
+    return pos_c, raw_line[pos_c : m_right.start()].rstrip(" \t")
+
+
 def _next_lines_have_query_amp(
     text: str,
     start_pos: int,
@@ -872,6 +909,7 @@ def _next_lines_have_query_amp(
     expected_bs: int,
     allow_double: bool,
     in_rich_box: bool,
+    rich_col_idx: int = 0,
     max_lines: int = 3,
 ) -> bool:
     """Return True iff one of the next few wrapped continuation lines contains `&` inside its URL token."""
@@ -899,14 +937,10 @@ def _next_lines_have_query_amp(
             j += 1
         line = text[cur:j].rstrip("\r")
         if in_rich_box:
-            if _RICH_BOX_NEW_LINE_RE.match(line):
+            extracted = _extract_rich_col_content(line, max(rich_col_idx, 1))
+            if extracted is None:
                 return False
-            m_rb = _RICH_BOX_CONT_PREFIX_RE.match(line)
-            if m_rb is None:
-                return False
-            line = _RICH_BOX_RIGHT_BORDER_RE.sub("", line[m_rb.end() :])
-            if _RICH_VBAR_RE.search(line):
-                return False
+            line = extracted[1]
         if (
             not line
             or line[0] in (" ", "\t")
@@ -964,11 +998,36 @@ def _scan_wrapped_query_url_secret_spans(
     win_low = win.lower()
     prev_raw_nl = text.rfind("\n", 0, start)
     raw_line_start = prev_raw_nl + 1
-    odd_single_esc_dq = (
-        _count_single_escaped_dquotes(text, raw_line_start, start) % 2
-    ) == 1
+    raw_line_end = text.find("\n", start)
+    if raw_line_end == -1:
+        raw_line_end = n
+    # Locate enclosing unescaped double-quoted outer JSON string on this raw line (if any).
+    outer_str_start = raw_line_start
+    found_outer_open_dq = False
+    j_q = start - 1
+    scan_lo = max(raw_line_start, start - 262144)
+    while j_q >= scan_lo:
+        if text[j_q] == '"':
+            bs_q = 0
+            k_q = j_q - 1
+            while k_q >= raw_line_start and text[k_q] == "\\":
+                bs_q += 1
+                k_q -= 1
+            if bs_q % 2 == 0:
+                outer_str_start = j_q + 1
+                found_outer_open_dq = True
+                break
+        j_q -= 1
+    scan_hi = min(raw_line_end, start + 262144)
+    outer_close_dq = _find_next_unescaped_dquote(text, start, scan_hi)
+    outer_str_end = outer_close_dq if outer_close_dq != -1 else raw_line_end
+    in_outer_json_str = found_outer_open_dq and outer_close_dq != -1
+    in_balanced_inner_json_str = (
+        (_count_single_escaped_dquotes(text, outer_str_start, start) % 2) == 1
+        and (_count_single_escaped_dquotes(text, start, outer_str_end) % 2) == 1
+    )
     allow_double = (
-        odd_single_esc_dq
+        in_balanced_inner_json_str
         or (start >= 3 and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t"))
         or (start >= 2 and text[start - 2 : start] == '\\"')
         or any(
@@ -991,9 +1050,8 @@ def _scan_wrapped_query_url_secret_spans(
         line_prefix = text[prev_esc_nl + 2 : start]
     else:
         line_prefix = text[raw_line_start:start]
-    in_rich_box = bool(
-        _RICH_BOX_CONT_PREFIX_RE.match(line_prefix) or _RICH_VBAR_RE.search(line_prefix)
-    )
+    rich_col_idx = len(_RICH_VBAR_RE.findall(line_prefix))
+    in_rich_box = rich_col_idx > 0
 
     partial_key: list[str] = []
     cur_secret_start: int | None = None
@@ -1076,6 +1134,29 @@ def _scan_wrapped_query_url_secret_spans(
                             esc_nl, esc_bs = e_len_b, e_bs_b
                             crossed_rich_border = True
                             break
+                    # Multi-column Rich Table row: trailing column cell(s) ending with a closing `│` on this line.
+                    eol_limit = outer_str_end if in_outer_json_str else n
+                    eol = k
+                    eol_esc_nl = 0
+                    eol_esc_bs = 0
+                    while eol < eol_limit:
+                        ce = text[eol]
+                        if ce in ("\r", "\n"):
+                            break
+                        if ce == "\\":
+                            e_len_e, e_bs_e = _escaped_nl_len(
+                                text, eol, expected_bs, allow_double=allow_double
+                            )
+                            if e_len_e:
+                                eol_esc_nl, eol_esc_bs = e_len_e, e_bs_e
+                                break
+                        eol += 1
+                    if eol > k and _RICH_BOX_RIGHT_BORDER_RE.search(text[k:eol]):
+                        i = eol
+                        if eol_esc_nl:
+                            esc_nl, esc_bs = eol_esc_nl, eol_esc_bs
+                        crossed_rich_border = True
+                        break
             if (
                 state == "query_val_secret"
                 and ch == "["
@@ -1194,18 +1275,12 @@ def _scan_wrapped_query_url_secret_spans(
         raw_next_line = text[nl_end:next_line_end].rstrip("\r")
         next_content_start = nl_end
         if in_rich_box and crossed_rich_border:
-            if _RICH_BOX_NEW_LINE_RE.match(raw_next_line):
+            extracted_next = _extract_rich_col_content(raw_next_line, rich_col_idx)
+            if extracted_next is None:
                 _flush_secret()
                 return secret_spans, i
-            m_rb = _RICH_BOX_CONT_PREFIX_RE.match(raw_next_line)
-            if m_rb is None:
-                _flush_secret()
-                return secret_spans, i
-            next_content_start = nl_end + m_rb.end()
-            next_line = _RICH_BOX_RIGHT_BORDER_RE.sub("", raw_next_line[m_rb.end() :])
-            if _RICH_VBAR_RE.search(next_line):
-                _flush_secret()
-                return secret_spans, i
+            next_content_start = nl_end + extracted_next[0]
+            next_line = extracted_next[1]
         else:
             next_line = raw_next_line
 
@@ -1274,6 +1349,7 @@ def _scan_wrapped_query_url_secret_spans(
                 expected_bs=expected_bs,
                 allow_double=allow_double,
                 in_rich_box=in_rich_box and crossed_rich_border,
+                rich_col_idx=rich_col_idx,
             )
             if state == "query_key":
                 cand_key = ("".join(partial_key) + next_tok.partition("=")[0]).lower()
@@ -1732,6 +1808,18 @@ def _redact_proxy_url_core(raw: str, *, strict_proxy: bool = False) -> str:
                 continue
             cand_host = _cand_host_after_at(rest, at_pos)
             if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(cand_host):
+                if (
+                    not strict_proxy
+                    and "," in userinfo
+                    and _DOTTED_HOSTPORT_RE.match(authority)
+                ):
+                    _pre_c, _comma, right_local = userinfo.rpartition(",")
+                    if (
+                        ":" not in right_local
+                        and _EMAIL_LIKE_RE.match(f"{right_local}@{cand_host}")
+                        and not rest[at_pos + 1 + len(cand_host) :].startswith("/")
+                    ):
+                        continue
                 return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
     return raw
 
@@ -2880,8 +2968,13 @@ def _replace_wrapped_proxy_url(
             best = (cand_end, joined, redacted_core, trail)
     if best is not None:
         cand_end, _joined, redacted_core, trail = best
+        preserved_cells = "".join(
+            _redact_tail(sep)
+            for sep in parts[1 : 2 * cand_end : 2]
+            if not _RICH_SEP_PURE_BORDER_RE.match(sep)
+        )
         tail_after = _redact_tail("".join(parts[2 * cand_end + 1 :]))
-        return redacted_core + trail + tail_after
+        return redacted_core + trail + preserved_cells + tail_after
     if len(parts) > 2:
         tail_after = "".join(parts[1:])
         redacted_tail = _redact_tail(tail_after)
@@ -2959,7 +3052,9 @@ def _find_next_unescaped_dquote(text: str, start: int, end: int) -> int:
 
 def _pick_urllib3_quote(match: re.Match[str]) -> str:
     esc_q = (
-        match.group("q3")
+        match.group("q7")
+        or match.group("q8")
+        or match.group("q3")
         or match.group("q4")
         or match.group("q5")
         or match.group("q6")
@@ -4767,10 +4862,14 @@ class ColabCliSandbox:
             self._state_file = self.workdir / f"_colab_cli_sessions_{uuid.uuid4().hex[:6]}.json"
             self._ephemeral_state_file = True
 
-    def _invalidate_dead_session(self) -> None:
+    def _invalidate_dead_session(
+        self, expected_session: str | None = None
+    ) -> None:
         """Clear cached warm-session state when the remote Colab VM has expired or disconnected."""
         with _defer_sigterm_exit(), self._session_lock:
             stale = self._active_session
+            if expected_session is not None and stale != expected_session:
+                return
             was_owned = self._owns_session
             self._active_session = None
             self._owns_session = False
@@ -5213,16 +5312,17 @@ class ColabCliSandbox:
 
     def _ensure_session_locked(self) -> str:
         if self._active_session:
+            active_now = self._active_session
             try:
-                self._run_session_bootstrap_once(self._active_session)
-                return self._active_session
+                self._run_session_bootstrap_once(active_now)
+                return active_now
             except _SessionLostDuringBootstrapError as exc:
                 logger.warning(
                     "Colab session %s lost during bootstrap (%s); invalidating...",
-                    self._active_session,
+                    active_now,
                     _redact_colab_secrets(str(exc)),
                 )
-                self._invalidate_dead_session()
+                self._invalidate_dead_session(expected_session=active_now)
 
         # Attach to an existing user-managed or round-shared session if present.
         # Fail closed if `colab sessions` cannot confirm whether `session_name` exists.
@@ -5257,7 +5357,9 @@ class ColabCliSandbox:
                             self.config.session_name,
                             _redact_colab_secrets(str(exc)),
                         )
-                        self._invalidate_dead_session()
+                        self._invalidate_dead_session(
+                            expected_session=self.config.session_name
+                        )
             else:
                 clean_def = self._probe_existing_sessions_stdout(
                     state_file_override=None
@@ -5305,7 +5407,9 @@ class ColabCliSandbox:
                             self.config.session_name,
                             _redact_colab_secrets(str(exc)),
                         )
-                        self._invalidate_dead_session()
+                        self._invalidate_dead_session(
+                            expected_session=self.config.session_name
+                        )
 
         attached_invalidated = bool(
             self.config.session_name
@@ -5537,7 +5641,7 @@ class ColabCliSandbox:
                             sess_name,
                             _redact_colab_secrets(str(exc)),
                         )
-                        self._invalidate_dead_session()
+                        self._invalidate_dead_session(expected_session=sess_name)
                         raise
                     return sess_name
 
@@ -5870,15 +5974,18 @@ class ColabCliSandbox:
         )
 
     def _recover_kernel_after_bootstrap_timeout(self, sess_name: str) -> None:
-        if self._owns_session and not self.config.keep_alive:
-            self.close()
-            return
+        with _defer_sigterm_exit(), self._session_lock:
+            if self._active_session != sess_name:
+                return
+            if self._owns_session and not self.config.keep_alive:
+                self._close_unlocked()
+                return
         try:
             cp_rk = self._run_colab(["restart-kernel", "-s", sess_name], timeout_sec=30.0)
             if cp_rk.returncode != 0:
-                self._invalidate_dead_session()
+                self._invalidate_dead_session(expected_session=sess_name)
         except Exception:  # noqa: BLE001
-            self._invalidate_dead_session()
+            self._invalidate_dead_session(expected_session=sess_name)
 
     def _run_session_bootstrap_once(self, sess_name: str) -> None:
         if self._session_setup_done:
@@ -6113,7 +6220,7 @@ class ColabCliSandbox:
                             sess_name,
                             up_diag_combined[-160:],
                         )
-                        self._invalidate_dead_session()
+                        self._invalidate_dead_session(expected_session=sess_name)
                         if attempt == 0:
                             continue
                     return SandboxResult(
@@ -6139,17 +6246,22 @@ class ColabCliSandbox:
                     )
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - t0
-                    if self._owns_session and not self.config.keep_alive:
-                        self.close()
-                    else:
+                    should_restart_kernel = False
+                    with _defer_sigterm_exit(), self._session_lock:
+                        if self._active_session == sess_name:
+                            if self._owns_session and not self.config.keep_alive:
+                                self._close_unlocked()
+                            else:
+                                should_restart_kernel = True
+                    if should_restart_kernel:
                         try:
                             cp_rk = self._run_colab(
                                 ["restart-kernel", "-s", sess_name], timeout_sec=30.0
                             )
                             if cp_rk.returncode != 0:
-                                self._invalidate_dead_session()
+                                self._invalidate_dead_session(expected_session=sess_name)
                         except Exception:  # noqa: BLE001
-                            self._invalidate_dead_session()
+                            self._invalidate_dead_session(expected_session=sess_name)
                     return SandboxResult(
                         returncode=-1,
                         stdout="",
@@ -6177,7 +6289,7 @@ class ColabCliSandbox:
                             "Colab session %s lost before/during exec; invalidating...",
                             sess_name,
                         )
-                        self._invalidate_dead_session()
+                        self._invalidate_dead_session(expected_session=sess_name)
                         if attempt == 0:
                             continue
                     elif any(tok in exec_diag for tok in _KERNEL_CRASH_TOKENS):
@@ -6186,9 +6298,9 @@ class ColabCliSandbox:
                                 ["restart-kernel", "-s", sess_name], timeout_sec=30.0
                             )
                             if cp_rk.returncode != 0:
-                                self._invalidate_dead_session()
+                                self._invalidate_dead_session(expected_session=sess_name)
                         except Exception:  # noqa: BLE001
-                            self._invalidate_dead_session()
+                            self._invalidate_dead_session(expected_session=sess_name)
 
                 if meta is not None:
                     rc = int(meta.get("returncode", cp_exec.returncode))
