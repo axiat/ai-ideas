@@ -3475,6 +3475,37 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
                 cap_txt,
             ),
+            (
+                '{"status":"ERROR","error":"{upstream} HTTP 429 Too Many Requests"}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","detail":"{context} HTTP 429 Too Many Requests"}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+            (
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n'
+                '{"status":"ERROR","detail":"see AGY_ERROR logs; HTTP 429 Too Many Requests"}'
+                + suffix,
+                "",
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","error":{"code":[""],"message":"rate limit exceeded"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","error":"AGY_ERROR: {\\"status\\":\\"ERROR\\",\\"message\\":\\"HTTP 429 Too Many Requests\\"}"}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
         ):
             with pytest.raises(CliBackendError) as exc_r9_2:
                 provider.parse_outcome(
@@ -3489,11 +3520,15 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 str(exc_r9_2.value),
             )
 
-    # Structured `code: 429` inside nested `error` still overrides generic stderr `retryable:false`.
-    with pytest.raises(CliRetryableError):
-        provider.parse_outcome(
-            stdout='{"status":"ERROR","error":{"code":429,"message":"HTTP 429 Too Many Requests"}}',
-            stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
-            returncode=1,
-            capture_dir=cap_txt,
-        )
+    # Structured `code: 429` or structured embedded `AGY_ERROR:` JSON still overrides generic stderr `retryable:false`.
+    for struct_override_out in (
+        '{"status":"ERROR","error":{"code":429,"message":"HTTP 429 Too Many Requests"}}',
+        '{"status":"ERROR","error":"AGY_ERROR: {\\"status\\":\\"UNAVAILABLE\\",\\"retryable\\":true}"}',
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=struct_override_out,
+                stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                returncode=1,
+                capture_dir=cap_txt,
+            )

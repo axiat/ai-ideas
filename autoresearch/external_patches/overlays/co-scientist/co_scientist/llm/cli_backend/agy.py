@@ -1284,14 +1284,10 @@ def _diag_obj_has_structured_err(
         return True
     for key in ("code", "reason"):
         v = diag_obj.get(key)
-        if (
-            v is not None
+        if (isinstance(v, str) and bool(v.strip())) or (
+            isinstance(v, (int, float))
             and not isinstance(v, bool)
-            and (
-                (isinstance(v, str) and bool(v.strip()))
-                or isinstance(v, (int, float))
-                or (not isinstance(v, str) and bool(v))
-            )
+            and math.isfinite(v)
         ):
             return True
     status_norm = _norm_err_identity(diag_obj.get("status"))
@@ -1305,12 +1301,18 @@ def _diag_obj_has_structured_err(
         elif isinstance(val, str):
             s = val.strip()
             if "AGY_ERROR" in s:
-                return True
+                for _b_start, _b_end, _b_raw, parsed_dict in _scan_agy_error_blocks(
+                    s, anchored=False
+                ):
+                    if isinstance(parsed_dict, dict) and _diag_obj_has_structured_err(
+                        parsed_dict, depth=depth + 1
+                    ):
+                        return True
             if s.startswith("{"):
                 try:
                     parsed = json.loads(s)
                 except json.JSONDecodeError:
-                    return True
+                    parsed = None
                 if isinstance(parsed, dict) and _diag_obj_has_structured_err(
                     parsed, depth=depth + 1
                 ):

@@ -8024,8 +8024,14 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         "TensorBoard: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
         "TensorBoard: http://localhost:6006/experiments/resnet50_imagenet_seed42/scalars\n"
         "condition=bert@main accuracy: 0.81\n",
+        "TensorBoard: http://tensorboard:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "TensorBoard: http://tensorboard:6006/scalars\ncondition=bert@main accuracy: 0.81\n",
+        "Server: http://proxy-host:8080/dashboard\ncondition=bert@main accuracy: 0.81\n",
         "Server: http://[::1]:8080/dashboard\ncondition=bert@main accuracy: 0.81\n",
         "Failed to parse: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "Failed to parse: http://tensorboard:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "Failed to parse: http://alice:dry\ncondition=bert@main accuracy: 0.81\n",
+        "Failed to parse: http:\n//localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
         "Logs: http://user@example.com/run1\ncondition=bert@main accuracy: 0.81\n",
     ):
         red_m = _redact_colab_secrets(metric_stdout)
@@ -8046,8 +8052,19 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         "Failed to parse: 'invalid_float' in column 3\ncondition=bert@main accuracy: 0.81\n",
         "TensorBoard: http://localhost:6006/\nrecall@10:0.81\n",
         "Failed to parse: http://localhost:6006/ for author@example.com\n",
+        "Failed to parse: http:\n//localhost:6006/\nauthor@example.com\n",
     ):
         assert _redact_colab_secrets(untouched_stdout) == untouched_stdout
+    assert (
+        _redact_colab_secrets("http://alice:secret\npass@proxy.example")
+        == "http://[REDACTED]@proxy.example"
+    )
+    assert (
+        _redact_colab_secrets(
+            "Failed to parse: http://alice:secret\npass@proxy.example"
+        )
+        == "Failed to parse: http://[REDACTED]@proxy.example"
+    )
 
     # R9-P1-3: Multiline `/unassign/<ep>` masking preserves next-line transport exception classes & HTTP statuses.
     for err_tok in (
@@ -8057,6 +8074,11 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         "ConnectionResetError",
         "ReadTimeout",
         "SSLError",
+        "SSLEOFError",
+        "OSError",
+        "URLError",
+        "RemoteDisconnected",
+        "http.client.RemoteDisconnected",
         "socks",
         "gaierror",
         "timeout",
@@ -8073,14 +8095,21 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
                 err_tok,
                 err_tail,
             )
-    assert (
-        _is_session_already_gone(
-            "s1",
-            "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
-            "Proxy\nError: ... 404 Not Found",
+    for split_unassign_err in (
+        "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+        "Proxy\nError: ... 404 Not Found",
+        "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+        "OS\nError: ... 404 Not Found",
+        "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+        "Remote\nDisconnected: ... 404 Not Found",
+        "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+        "50\n3: ... 404 Not Found",
+        "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc\n"
+        "def123\n50\n3: ... 404 Not Found",
+    ):
+        assert _is_session_already_gone("s1", split_unassign_err) is False, (
+            split_unassign_err
         )
-        is False
-    )
     assert (
         _is_session_already_gone(
             "s1",
@@ -8098,6 +8127,26 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         ("https://alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
         ("socks5://alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
         ("//alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
+        (
+            "http://alice:p@s.s word@proxy.example:65536",
+            ("alice:", "p@s", "s.s", "word"),
+        ),
+        (
+            "http://alice:p@ss:1 word@proxy.example:65536",
+            ("alice:", "p@ss", "ss:1", "word"),
+        ),
+        (
+            "http://alice:p@a.b:1 word@proxy.example:65536",
+            ("alice:", "p@a", "a.b:1", "word"),
+        ),
+        (
+            "http://alice:p@ss word1 word2@proxy.example:65536",
+            ("alice:", "p@ss", "word1", "word2"),
+        ),
+        (
+            "//alice:p@s.s word@proxy.example.:65536",
+            ("alice:", "p@s", "s.s", "word"),
+        ),
     ):
         captured: list[str] = []
         for trigger in (
@@ -8110,7 +8159,7 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
                 trigger()
             raw_msg = f"{type(exc_live.value).__name__}: {exc_live.value}"
             captured.append(raw_msg)
-            for width in (60, 80):
+            for width in (50, 60, 80):
                 buf = io.StringIO()
                 Console(
                     file=buf, width=width, force_terminal=False, highlight=False
@@ -8120,12 +8169,45 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
             red_live = _redact_colab_secrets(rendered)
             for part in secret_parts:
                 assert part not in red_live, (live_url, rendered, red_live)
-            assert "[REDACTED]@proxy.example:65536" in red_live, (
+            assert "[REDACTED]@proxy.example" in red_live and ":65536" in red_live, (
                 live_url,
                 rendered,
                 red_live,
             )
             assert _redact_colab_secrets(red_live) == red_live
+
+    # Split-scheme + space password and wrapped `@`-in-password forms leak zero credentials.
+    for extra_secret_raw, extra_leak_parts in (
+        (
+            "InvalidURL: Failed to parse: http:\n//alice:dry \nmeadow@proxy.example:65536",
+            ("alice:", "dry", "meadow"),
+        ),
+        (
+            "InvalidURL: Failed to parse: /\n/alice:dry \nmeadow@proxy.example:65536",
+            ("alice:", "dry", "meadow"),
+        ),
+        (
+            "InvalidURL: Failed to parse: http://alice:p@s.s\n@proxy.example:65536",
+            ("alice:", "s.s"),
+        ),
+        (
+            "InvalidURL: Failed to parse: http://alice:p@ss:123\n@proxy.example:65536",
+            ("alice:", "ss:123"),
+        ),
+        (
+            "ProxyError: http://alice:p@s.s\n@proxy.example:3128",
+            ("alice:", "s.s"),
+        ),
+        (
+            "ProxyError: http://alice:p@ss:123\n@proxy.example:3128",
+            ("alice:", "ss:123"),
+        ),
+    ):
+        red_extra = _redact_colab_secrets(extra_secret_raw)
+        for leak in extra_leak_parts:
+            assert leak not in red_extra, (extra_secret_raw, red_extra)
+        assert "[REDACTED]@proxy.example:" in red_extra, (extra_secret_raw, red_extra)
+        assert _redact_colab_secrets(red_extra) == red_extra
 
     # Consecutive `Failed to parse:` lines and trailing ML metrics stay isolated and redacted.
     stacked_fp = (
@@ -8154,6 +8236,9 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         ("http://alice:demo/pass@proxy.example./path", ("alice:", "demo", "/pass")),
         ("http://alice:demo/pass@localhost.:3128", ("alice:", "demo", "/pass")),
         ("http://alice:demo/pass@localhost./", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@intranet.:3128", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@intranet./", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@intranet.", ("alice:", "demo", "/pass")),
         (
             "http://alice:p@ss/word@proxy.example.:3128",
             ("alice:", "p@ss", "ss/word", "/word"),

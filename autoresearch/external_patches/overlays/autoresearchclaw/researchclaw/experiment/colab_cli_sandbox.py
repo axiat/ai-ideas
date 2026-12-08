@@ -173,6 +173,19 @@ _UNASSIGN_TRANSPORT_ERR_TOKENS: tuple[str, ...] = (
     "connecttimeouterror",
     "readtimeouterror",
     "sslerror",
+    "ssleoferror",
+    "sslcertverificationerror",
+    "sslwantreaderror",
+    "sslwantwriteerror",
+    "oserror",
+    "urlerror",
+    "remotedisconnected",
+    "badstatusline",
+    "incompleteread",
+    "chunkedencodingerror",
+    "proxyschemeunknown",
+    "invalidproxyurl",
+    "locationparseerror",
     "connection refused",
     "connection reset",
     "name resolution",
@@ -330,7 +343,7 @@ _HOST_WITH_ANY_PORT_RE = re.compile(
     r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?|localhost\.?|[A-Za-z0-9-]+\.?|\[[0-9A-Fa-f:.]+\]):[0-9A-Za-z._:%+-]*$"
 )
 _SINGLE_LABEL_HOST_RE = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
 _URLLIB3_INVALID_HOST_PORT_RE = re.compile(
@@ -350,10 +363,22 @@ _PORT_CAST_ERR_RE = re.compile(
 _FAILED_PARSE_LINE_STOP_LA = (
     r"(?![ \t]*(?:\r?$|[╭│╰─]|Traceback\b)|[^\r\n]*Failed\s+to\s+parse:)"
 )
+_SPLIT_PROXY_SCHEME_PREFIX_PAT = "|".join(
+    r"(?:\r?\n)?".join(re.escape(ch) for ch in pfx)
+    for pfx in (
+        "https://",
+        "http://",
+        "socks5h://",
+        "socks5://",
+        "socks4a://",
+        "socks4://",
+        "//",
+    )
+)
 _URLLIB3_FAILED_PARSE_URL_RE = re.compile(
     r"(Failed\s+to\s+parse:[ \t]*(?:\r?\n)?)"
     r"("
-    r"['\"]?(?:(?:http|https|socks4|socks4a|socks5|socks5h)://|//)"
+    rf"['\"]?(?:{_SPLIT_PROXY_SCHEME_PREFIX_PAT})"
     rf"[^\r\n]*+(?:\r?\n{_FAILED_PARSE_LINE_STOP_LA}[^\r\n]++){{0,64}}+"
     rf"|\S++(?:\r?\n{_FAILED_PARSE_LINE_STOP_LA}\S++){{0,64}}+"
     r")",
@@ -878,7 +903,7 @@ def _matches_proxy_host_port(
         port_part.isdigit()
         or "." in host_part
         or host_part.startswith("[")
-        or host_part.lower() == "localhost"
+        or host_part.rstrip(".").lower() == "localhost"
     ):
         return True
     return not _is_query_or_frag_email_userinfo(userinfo, authority)
@@ -1026,48 +1051,73 @@ def _joined_ends_with_explicit_proxy_hostport(joined_core: str) -> bool:
     return _matches_proxy_host_port(cand_host, rest[:at_pos], rest[:auth_end])
 
 
+def _has_forbidden_continuation_token(segs: Sequence[str]) -> bool:
+    return any(
+        _KV_TOKEN_RE.match(seg) or _EMAIL_LIKE_RE.match(seg.rstrip(".,:;!?"))
+        for seg in segs
+    )
+
+
 def _is_complete_url_refusing_join(
     first_seg: str,
     next_segs: Sequence[str],
     joined_core: str,
     *,
     allow_quotes: bool = False,
+    same_line_or_space_wrap: bool = False,
 ) -> bool:
     """Unified complete-URL guard preventing unrelated log/metric lines from merging onto a complete URL."""
     if allow_quotes:
         _ql, s0_core, _tr, _qr = _strip_url_candidate_affixes(first_seg)
     else:
         s0_core = first_seg.rstrip(".,:;!?")
+    has_kv_next = any(_KV_TOKEN_RE.match(seg) for seg in next_segs)
+    ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(joined_core)
+    if has_kv_next and not ends_explicit_proxy:
+        return True
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(s0_core)
     if m_pfx is None:
         return False
+    has_forbidden_next = _has_forbidden_continuation_token(next_segs)
     if "@" in s0_core:
         s0_red = _redact_proxy_url_core(s0_core)
         if s0_red != s0_core:
+            s0_rest = s0_core[m_pfx.end() :]
             s0_red_rest = s0_red[m_pfx.end() :]
             s0_at = s0_red_rest.find("@")
             s0_host = _cand_host_after_at(s0_red_rest, s0_at) if s0_at != -1 else ""
-            if (
+            s0_has_cred_colon = ":" in s0_rest.partition("@")[0]
+            s0_has_path = any(ch in s0_rest for ch in ("/", "?", "#"))
+            can_extend_at_in_password = (
+                not has_forbidden_next
+                and ends_explicit_proxy
+                and s0_has_cred_colon
+                and any("@" in seg for seg in next_segs)
+                and (
+                    (
+                        not s0_has_path
+                        and not _joined_ends_with_explicit_proxy_hostport(s0_core)
+                    )
+                    or bool(next_segs and next_segs[0].startswith("@"))
+                    or same_line_or_space_wrap
+                )
+            )
+            if not can_extend_at_in_password and (
                 _HOST_LIKE_RE.match(s0_host)
                 or _HOST_WITH_PORT_RE.match(s0_host)
                 or _HOST_WITH_ANY_PORT_RE.match(s0_host)
-                or any(
-                    _KV_TOKEN_RE.match(seg)
-                    or _EMAIL_LIKE_RE.match(seg.rstrip(".,:;!?"))
-                    for seg in next_segs
-                )
-                or not _joined_ends_with_explicit_proxy_hostport(joined_core)
+                or has_forbidden_next
+                or not ends_explicit_proxy
             ):
                 return True
     first_rest = s0_core[m_pfx.end() :]
     first_auth = re.split(r"[/?#]", first_rest, maxsplit=1)[0]
-    if "@" not in s0_core and _HOST_LIKE_RE.match(first_auth):
-        if any(
-            _KV_TOKEN_RE.match(seg) or _EMAIL_LIKE_RE.match(seg.rstrip(".,:;!?"))
-            for seg in next_segs
-        ):
+    if "@" not in s0_core and (
+        _HOST_LIKE_RE.match(first_auth) or _HOSTPORT_RE.match(first_auth)
+    ):
+        if has_forbidden_next:
             return True
-        if not _joined_ends_with_explicit_proxy_hostport(joined_core):
+        if not ends_explicit_proxy:
             return True
     return False
 
@@ -1094,6 +1144,7 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
     seps = parts[1::2]
     max_segs = len(segs)
     seen_scheme = bool(_PROXY_SCHEME_PREFIX_RE.match(segs[0].lstrip("'\"")))
+    scheme_end = 0 if seen_scheme else -1
     for i in range(1, max_segs):
         s_i = segs[i]
         if not s_i:
@@ -1111,9 +1162,14 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
             _join_url_parts(segs, seps, i + 1).lstrip("'\"")
         ):
             seen_scheme = True
+            scheme_end = i
     segs = segs[:max_segs]
     if not segs or not any("@" in s for s in segs):
         return match.group(0)
+    first_url_seg = (
+        _join_url_parts(segs, seps, scheme_end + 1) if scheme_end >= 0 else segs[0]
+    )
+    first_guard_start = scheme_end if scheme_end >= 0 else 0
     best: tuple[int, str, str] | None = None
     for end_idx in range(len(segs)):
         if not segs[end_idx]:
@@ -1122,16 +1178,41 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
         _ql, core, _tr, _qr = _strip_url_candidate_affixes(joined)
         if not core or "@" not in core:
             continue
-        if end_idx >= 1 and _is_complete_url_refusing_join(
-            segs[0], segs[1 : end_idx + 1], core, allow_quotes=True
-        ):
-            if best is not None:
-                break
-            continue
-        if best is not None and _is_complete_url_refusing_join(
-            best[1], segs[best[0] + 1 : end_idx + 1], core, allow_quotes=True
-        ):
-            break
+        has_later_at = any("@" in s for s in segs[end_idx + 1 :])
+        if end_idx > first_guard_start:
+            next_from_0 = segs[first_guard_start + 1 : end_idx + 1]
+            same_or_sw_0 = all(
+                (" " in sep or "\t" in sep) for sep in seps[first_guard_start:end_idx]
+            )
+            if _is_complete_url_refusing_join(
+                first_url_seg,
+                next_from_0,
+                core,
+                allow_quotes=True,
+                same_line_or_space_wrap=same_or_sw_0,
+            ):
+                if best is not None and (
+                    not has_later_at or _has_forbidden_continuation_token(next_from_0)
+                ):
+                    break
+                continue
+        if best is not None:
+            next_from_best = segs[best[0] + 1 : end_idx + 1]
+            same_or_sw_best = all(
+                (" " in sep or "\t" in sep) for sep in seps[best[0] : end_idx]
+            )
+            if _is_complete_url_refusing_join(
+                best[1],
+                next_from_best,
+                core,
+                allow_quotes=True,
+                same_line_or_space_wrap=same_or_sw_best,
+            ):
+                if not has_later_at or _has_forbidden_continuation_token(
+                    next_from_best
+                ):
+                    break
+                continue
         redacted = _try_redact_failed_parse_candidate(joined)
         if redacted is not None:
             best = (end_idx, joined, redacted)
@@ -1162,16 +1243,26 @@ def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
         trail = joined[len(core) :]
         if not core or "@" not in core:
             continue
+        has_later_at = any("@" in s for s in segs[cand_end + 1 :])
+        next_from_0 = segs[1 : cand_end + 1]
         if _is_complete_url_refusing_join(
-            segs[0], segs[1 : cand_end + 1], core, allow_quotes=False
+            segs[0], next_from_0, core, allow_quotes=False
         ):
-            if best is not None:
+            if best is not None and (
+                not has_later_at or _has_forbidden_continuation_token(next_from_0)
+            ):
                 break
             continue
-        if best is not None and _is_complete_url_refusing_join(
-            best[1], segs[best[0] + 1 : cand_end + 1], core, allow_quotes=False
-        ):
-            break
+        if best is not None:
+            next_from_best = segs[best[0] + 1 : cand_end + 1]
+            if _is_complete_url_refusing_join(
+                best[1], next_from_best, core, allow_quotes=False
+            ):
+                if not has_later_at or _has_forbidden_continuation_token(
+                    next_from_best
+                ):
+                    break
+                continue
         redacted_core = _redact_proxy_url_core(core)
         if redacted_core != core:
             best = (cand_end, joined, redacted_core, trail)
@@ -1251,7 +1342,7 @@ def _is_unassign_non_ep_cont_token(tok: str) -> bool:
 def _replace_unassign_ep_match(match: re.Match[str]) -> str:
     tail = match.group(2)
     if not tail:
-        return "/unassign/_ep_"
+        return "/unassign/<ep>"
     cont_parts = list(_UNASSIGN_CONT_LINE_RE.finditer(tail))
     for idx, cm in enumerate(cont_parts):
         tok = cm.group(2)
@@ -1259,8 +1350,8 @@ def _replace_unassign_ep_match(match: re.Match[str]) -> str:
         if _is_unassign_non_ep_cont_token(tok) or _is_unassign_non_ep_cont_token(
             joined_rest
         ):
-            return "/unassign/_ep_" + tail[cm.start() :]
-    return "/unassign/_ep_"
+            return "/unassign/<ep>" + tail[cm.start() :]
+    return "/unassign/<ep>"
 
 
 def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
