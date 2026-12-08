@@ -438,10 +438,12 @@ def _is_non_error_json_log(obj: Any) -> bool:
     if not isinstance(obj, dict) or _has_non_benign_finish_reason(obj):
         return False
     lvl = str(obj.get("level") or "").strip().lower()
-    if lvl:
-        return lvl in _NON_ERROR_LOG_LEVELS
     sev = str(obj.get("severity") or "").strip().lower()
-    return bool(sev and sev in _NON_ERROR_LOG_LEVELS)
+    if lvl and lvl not in _NON_ERROR_LOG_LEVELS:
+        return False
+    if sev and sev not in _NON_ERROR_LOG_LEVELS:
+        return False
+    return bool(lvl or sev)
 
 
 def _is_unclosed_brace_fragment(body: str) -> bool:
@@ -579,6 +581,16 @@ def _is_truncated_non_error_json_log(body: str) -> bool:
         return False
     if "code" in fields or "status" in fields or "retryable" in fields:
         return False
+    for ek in ("error", "detail", "details"):
+        if ek in fields:
+            ev = fields[ek]
+            if ev is _TRUNCATED_UNPARSED:
+                return False
+            if ev is not None and (
+                not isinstance(ev, str)
+                or (ev.strip() and not _is_non_error_log_string(ev))
+            ):
+                return False
     for rk in ("reason", "finish_reason", "finished_reason"):
         if rk in fields:
             rv = fields[rk]
@@ -637,21 +649,24 @@ def _find_truncated_json_span_end(
         line = text[line_start:line_end]
         if _LINE_AGY_ERROR_RE.match(line):
             return line_start - 1
-        if line_start >= decode_err_pos and line.startswith("{"):
-            try:
-                cand_obj, _cand_end = decoder.raw_decode(text, line_start)
-            except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(cand_obj, dict):
-                    if stop_on_valid_col0_json:
-                        return line_start - 1
-                    if (
-                        _extract_stream_error_event_meta(cand_obj) is not None
-                        or _is_agy_result_payload(cand_obj)
-                        or _has_structured_err_detail(cand_obj)
-                    ):
-                        return line_start - 1
+        stripped_line = line.lstrip(" \t")
+        if stripped_line.startswith("{"):
+            brace_col = line_start + (len(line) - len(stripped_line))
+            if brace_col >= decode_err_pos:
+                try:
+                    cand_obj, _cand_end = decoder.raw_decode(text, brace_col)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    if isinstance(cand_obj, dict):
+                        if stop_on_valid_col0_json:
+                            return line_start - 1
+                        if (
+                            _extract_stream_error_event_meta(cand_obj) is not None
+                            or _is_agy_result_payload(cand_obj)
+                            or _has_structured_err_detail(cand_obj)
+                        ):
+                            return line_start - 1
         if next_nl == -1:
             break
         line_start = next_nl + 1
@@ -678,12 +693,19 @@ def _container_end_has_clean_line_tail(
         except json.JSONDecodeError:
             return False
         if isinstance(nxt_obj, dict):
+            ev_low = str(nxt_obj.get("event") or "").strip().lower()
+            tp_low = str(nxt_obj.get("type") or "").strip().lower()
+            if ev_low == "error" or tp_low == "error":
+                return False
             status_up = str(nxt_obj.get("status") or "").strip().upper()
             if (
-                "event" in nxt_obj
-                or "response" in nxt_obj
-                or "structured_output" in nxt_obj
+                bool(ev_low)
                 or status_up == "SUCCESS"
+                or (
+                    ("response" in nxt_obj or "structured_output" in nxt_obj)
+                    and not _has_structured_error_result_trigger(nxt_obj)
+                    and not _has_actionable_error_field(nxt_obj.get("error"))
+                )
                 or (
                     status_up in _AGY_KNOWN_RESULT_STATUSES
                     and (
@@ -759,15 +781,13 @@ def _read_agy_error_block(
             except json.JSONDecodeError:
                 cand_obj = None
                 cand_end = -1
-            if (
-                isinstance(cand_obj, dict)
-                and _is_split_line_agy_error_json(
-                    cand_obj, allow_generic_error_status=allow_generic_error_status
-                )
-                and _container_end_has_clean_line_tail(text, cand_end, decoder)
+            if isinstance(cand_obj, dict) and _is_split_line_agy_error_json(
+                cand_obj, allow_generic_error_status=allow_generic_error_status
             ):
-                raw = text[err_pos:cand_end].strip()
-                return err_pos, cand_end, raw, cand_obj, cand_end
+                if _container_end_has_clean_line_tail(text, cand_end, decoder):
+                    raw = text[err_pos:cand_end].strip()
+                    return err_pos, cand_end, raw, cand_obj, cand_end
+                line_scan_from = cand_end
         elif nl_ws < n and text[nl_ws] == "[" and _can_start_json_container(text, nl_ws):
             try:
                 cand_arr, cand_end = decoder.raw_decode(text, nl_ws)
@@ -1348,6 +1368,44 @@ def _strip_non_error_log_text_with_flags(
     return s, saw_benign, modified
 
 
+def _strip_response_keys_recursive(
+    val: Any, *, depth: int = 0
+) -> tuple[Any, bool]:
+    """Recursively remove `response`/`structured_output` keys from arbitrary nested diagnostic containers."""
+    if depth > _MAX_DIAG_DEPTH or val is None or isinstance(val, (bool, int, float)):
+        return val, False
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        mod = False
+        for k, v in val.items():
+            if k in ("response", "structured_output"):
+                mod = True
+                continue
+            sv, sm = _strip_response_keys_recursive(v, depth=depth + 1)
+            if sm:
+                mod = True
+            if sm and sv is None:
+                continue
+            out[k] = sv
+        if mod and not out:
+            return None, True
+        return (out if mod else val), mod
+    if isinstance(val, list):
+        kept: list[Any] = []
+        mod = False
+        for it in val:
+            si, sm = _strip_response_keys_recursive(it, depth=depth + 1)
+            if sm:
+                mod = True
+            if sm and si is None:
+                continue
+            kept.append(si)
+        if mod and not kept:
+            return None, True
+        return (kept if mod else val), mod
+    return val, False
+
+
 def _sanitize_diag_tree(
     val: Any,
     *,
@@ -1422,6 +1480,16 @@ def _sanitize_diag_tree(
                     out[k] = v
                     has_fatal_outer = True
             else:
+                if strip_response_keys and isinstance(v, (dict, list)):
+                    sv_other, sm_other = _strip_response_keys_recursive(
+                        v, depth=depth + 1
+                    )
+                    if sm_other:
+                        modified = True
+                        if sv_other is None:
+                            continue
+                        out[k] = sv_other
+                        continue
                 out[k] = v
         if not has_fatal_outer and not has_remaining_diag and saw_benign:
             return None, True, True
@@ -1648,7 +1716,21 @@ def _val_has_print_timeout(val: Any, *, depth: int = 0) -> bool:
     if val is None or isinstance(val, bool) or depth > _MAX_DIAG_DEPTH:
         return False
     if isinstance(val, str):
-        return "print_timeout" in val.lower()
+        cleaned = _strip_non_error_log_text(
+            val, depth=depth + 1, strip_response_keys=True
+        )
+        if not cleaned:
+            return False
+        if (cleaned.startswith("{") or cleaned.startswith("[")) and _can_start_json_container(
+            cleaned, 0
+        ):
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return _val_has_print_timeout(parsed, depth=depth + 1)
+        return "print_timeout" in cleaned.lower()
     if isinstance(val, list):
         return any(_val_has_print_timeout(it, depth=depth + 1) for it in val)
     if isinstance(val, dict):
@@ -1989,7 +2071,9 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
             if sv is not None and (not isinstance(sv, str) or sv.strip()):
                 outer[k] = sv
         elif k in ("message", "msg") and isinstance(v, str):
-            cleaned_m = _strip_non_error_log_text(v, depth=depth + 1)
+            cleaned_m = _strip_non_error_log_text(
+                v, depth=depth + 1, strip_response_keys=True
+            )
             if cleaned_m:
                 outer[k] = cleaned_m
         else:
@@ -2446,7 +2530,7 @@ def _extract_error_result_diag(
             diag_obj[k] = sv
             continue
         if k in ("message", "msg") and isinstance(v, str):
-            cleaned_m = _strip_non_error_log_text(v)
+            cleaned_m = _strip_non_error_log_text(v, strip_response_keys=True)
             if cleaned_m:
                 diag_obj[k] = cleaned_m
             continue
@@ -2517,7 +2601,11 @@ def _sanitize_agy_error_raw(
     if isinstance(parsed_dict, dict):
         san, saw_benign, modified = _sanitize_diag_tree(parsed_dict)
         if san is None:
-            return "" if (saw_benign or modified) else raw
+            if saw_benign:
+                return ""
+            if modified:
+                return "AGY_ERROR: {}"
+            return raw
         if modified and san != parsed_dict:
             return f"AGY_ERROR: {json.dumps(san, sort_keys=True)}"
         return raw
@@ -2532,8 +2620,14 @@ def _sanitize_agy_error_raw(
         return raw
     cleaned, saw_benign, modified = _strip_non_error_log_text_with_flags(body)
     if not cleaned:
-        return "" if (saw_benign or modified) else raw
+        if saw_benign:
+            return ""
+        if modified:
+            return "AGY_ERROR: {}"
+        return raw
     if modified and cleaned != body:
+        if _AGY_ERROR_PREFIX_RE.match(cleaned):
+            return cleaned
         return f"AGY_ERROR: {cleaned}"
     return raw
 
@@ -2542,7 +2636,11 @@ def _sanitize_error_event_raw(raw: str, obj: dict[str, Any]) -> str:
     """Strip nested non-error logs from a kept `event`/`type == 'error'` JSON dict."""
     san, saw_benign, modified = _sanitize_diag_tree(obj)
     if san is None:
-        return "" if (saw_benign or modified) else raw
+        if saw_benign:
+            return ""
+        if modified:
+            return "{}"
+        return raw
     if modified and san != obj:
         return json.dumps(san, sort_keys=True)
     return raw
@@ -2624,10 +2722,43 @@ def _filter_active_agy_errors(
                     pos = brace_pos + 1
                 continue
             if isinstance(obj, dict):
+                line_start = text.rfind("\n", 0, brace_pos) + 1
+                prefix = text[line_start:brace_pos]
+                clean_prefix = (
+                    not prefix.strip()
+                    or _BRACKET_TAG_PREFIX_RE.fullmatch(prefix) is not None
+                )
                 is_stream_err_ev = (
                     str(obj.get("event") or obj.get("type") or "").strip().lower()
                     == "error"
                 )
+                is_recognized_log = _is_non_error_json_log(
+                    obj
+                ) or _is_warning_err_meta(obj)
+                is_recognized_diag = (
+                    is_stream_err_ev
+                    or is_recognized_log
+                    or (
+                        clean_prefix
+                        and any(
+                            k in obj
+                            for k in (
+                                "status",
+                                "code",
+                                "reason",
+                                "retryable",
+                                "error",
+                                "detail",
+                                "details",
+                                "finished_reason",
+                                "finish_reason",
+                            )
+                        )
+                    )
+                )
+                if not is_recognized_diag:
+                    pos = end_pos
+                    continue
                 san_obj, saw_benign, modified = _sanitize_diag_tree(obj)
                 drop_stream_conflict = False
                 if is_stream_err_ev and active_meta is not None:
@@ -2636,18 +2767,11 @@ def _filter_active_agy_errors(
                         ev_meta, active_meta
                     ):
                         drop_stream_conflict = True
-                if drop_stream_conflict or (san_obj is None and (saw_benign or modified)):
-                    line_start = text.rfind("\n", 0, brace_pos) + 1
-                    prefix = text[line_start:brace_pos]
-                    drop_start = (
-                        line_start
-                        if (
-                            not prefix.strip()
-                            or _BRACKET_TAG_PREFIX_RE.fullmatch(prefix)
-                        )
-                        else brace_pos
-                    )
+                if drop_stream_conflict or (san_obj is None and saw_benign):
+                    drop_start = line_start if clean_prefix else brace_pos
                     edits.append((drop_start, end_pos, ""))
+                elif modified and san_obj is None:
+                    edits.append((brace_pos, end_pos, "{}"))
                 elif modified and san_obj is not None and san_obj != obj:
                     edits.append(
                         (brace_pos, end_pos, json.dumps(san_obj, sort_keys=True))
@@ -3435,9 +3559,12 @@ class AgyCliProvider(AgentCliProvider):
             or actionable_agy_err
         ):
             # On failure paths, also fold `event`/`type == "error"` metadata
-            # and diagnostic lines sequentially in chronological order (both JSON and stream-json modes).
+            # and diagnostic lines sequentially in chronological order (both JSON and stream-json modes),
+            # while ignoring already-recovered `before_text` stream error events when an exit-0
+            # `SUCCESS` payload only failed due to a post-result/stderr error.
+            include_before_stream_errors = bool(returncode != 0 or is_error_payload)
             agy_err_meta = _extract_stdout_error_meta(
-                before_text, include_stream_error_events=True
+                before_text, include_stream_error_events=include_before_stream_errors
             )
             agy_err_meta = _extract_agy_error_meta(
                 raw_stderr,
@@ -3457,7 +3584,7 @@ class AgyCliProvider(AgentCliProvider):
                 for part in (
                     _extract_outside_error_text(
                         before_text,
-                        include_stream_error_events=True,
+                        include_stream_error_events=include_before_stream_errors,
                         active_meta=agy_err_meta,
                     ),
                     _extract_outside_error_text(

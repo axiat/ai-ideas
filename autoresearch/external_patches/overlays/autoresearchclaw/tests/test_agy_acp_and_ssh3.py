@@ -12332,3 +12332,144 @@ def test_r17_colab_unified_rich_boxes_concurrency_and_r16_p1_regressions(
         c_ben.print(t_benign)
     ben_rendered = cap_ben.get()
     assert _redact_colab_secrets(ben_rendered) == ben_rendered
+
+    # ------------------------------------------------------------------
+    # Round 17 adversarial hardening regressions (split schemes, wrapped quote after header,
+    # HEAVY/DOUBLE/ASCII/HEAVY_HEAD boxes, border preservation, internal-pipe tokens,
+    # overlapping edit merge, O(N log N) single-string vbar URLs, and corrupt endpoint guard).
+    # ------------------------------------------------------------------
+    from rich import box as rich_box
+
+    for lbl_s, raw_s, sec_toks in (
+        (
+            "split_bearer_unquoted",
+            "│ Authorization: Bea │\n│ rer SECRET_BEARER9 │",
+            ("SECRET_BEARER9",),
+        ),
+        (
+            "split_basic_unquoted",
+            "│ Proxy-Authorization: Ba │\n│ sic SECRET_BASIC_XYZ123 │",
+            ("SECRET_BASIC", "XYZ123"),
+        ),
+        (
+            "wrapped_quote_after_header",
+            '│ "Authorization │\n│ ": "Bearer SEC │\n│ RET_WQ2_999"   │',
+            ("RET_WQ2", "999"),
+        ),
+        (
+            "overlapping_auth_and_proxy",
+            "│ Authorization: Bearer x_https://u:PW1_ │\n│ PW2@proxy.test                         │",
+            ("PW1_", "PW2"),
+        ),
+    ):
+        for vname, payload in _ser_variants(raw_s):
+            red = _redact_colab_secrets(payload)
+            for s_tok in sec_toks:
+                assert s_tok not in red, f"{lbl_s} [{vname}] leaked {s_tok}: {red!r}"
+            assert _redact_colab_secrets(red) == red
+            if vname != "raw":
+                json.loads(red)
+
+    for bname, bstyle in (
+        ("HEAVY", rich_box.HEAVY),
+        ("DOUBLE", rich_box.DOUBLE),
+        ("ASCII", rich_box.ASCII),
+        ("HEAVY_HEAD", rich_box.HEAVY_HEAD),
+    ):
+        t_bp = Table(box=bstyle, show_header=False)
+        t_bp.add_column(overflow="fold")
+        t_bp.add_column(overflow="fold")
+        t_bp.add_row("k1", "https://u:SECRET_BOX_PW@proxy.example.com")
+        for vname, payload in _ser_variants(_render_rich(t_bp, 28)):
+            red = _redact_colab_secrets(payload)
+            assert "SECRET_BOX_PW" not in red, f"{bname} proxy [{vname}] leaked"
+            assert _redact_colab_secrets(red) == red
+
+        t_bq = Table(box=bstyle, show_header=False)
+        t_bq.add_column(overflow="fold")
+        t_bq.add_column(overflow="fold")
+        t_bq.add_row("k1", "/api/v1/sessions/part101234567890?access_token=SECRET_QBOX_999")
+        for vname, payload in _ser_variants(_render_rich(t_bq, 28)):
+            red = _redact_colab_secrets(payload)
+            assert "SECRET_QBO" not in red and "QBOX" not in red and "999" not in red, (
+                f"{bname} relq [{vname}] leaked: {red!r}"
+            )
+            assert _redact_colab_secrets(red) == red
+
+        t_bpc = Table(box=bstyle, show_header=False)
+        t_bpc.add_column(overflow="fold")
+        t_bpc.add_column(overflow="fold")
+        t_bpc.add_row("k1", "Port could not be cast to integer value as 'SECRET_PORT_BOX'")
+        for vname, payload in _ser_variants(_render_rich(t_bpc, 28)):
+            red = _redact_colab_secrets(payload)
+            assert "SECRET_PORT" not in red and "PORT_BOX" not in red, (
+                f"{bname} port [{vname}] leaked"
+            )
+            assert _redact_colab_secrets(red) == red
+
+        p_ba = _render_rich(
+            Panel("Authorization: Bearer SECRET_BOX_AUTH_999", box=bstyle), 26
+        )
+        red_p_raw = _redact_colab_secrets(p_ba)
+        assert "SECRET_BOX_AUTH" not in red_p_raw and "999" not in red_p_raw
+        for ln in red_p_raw.splitlines()[1:-1]:
+            assert ln.rstrip().endswith(("│", "┃", "║", "|")), (
+                f"{bname} right border corrupted: {ln!r}"
+            )
+        for vname, payload in _ser_variants(p_ba):
+            red = _redact_colab_secrets(payload)
+            assert "SECRET_BOX_AUTH" not in red and "999" not in red
+            assert _redact_colab_secrets(red) == red
+
+        p_b1 = _render_rich(
+            Panel("Authorization: Bearer SECRET_1ROW", box=bstyle), 50
+        )
+        for vname, payload in _ser_variants(p_b1):
+            red = _redact_colab_secrets(payload)
+            assert "SECRET_1ROW" not in red
+            assert _redact_colab_secrets(red) == red
+
+    # Internal-pipe tokens outside Rich boxes still redact completely.
+    red_pipe_auth = _redact_colab_secrets("Authorization: Bearer auth0|SECRET_PIPE_999")
+    assert "auth0" not in red_pipe_auth and "SECRET_PIPE_999" not in red_pipe_auth
+    red_pipe_tok = _redact_colab_secrets("X-Colab-Runtime-Proxy-Token: org|SECRET_PIPE_888")
+    assert "org" not in red_pipe_tok and "SECRET_PIPE_888" not in red_pipe_tok
+
+    # Single-string 1000-vbar-URL O(N log N) latency gate (was ~2.0s O(N^2) before bisect_left EOL lookup).
+    blob_vbar_1k = json.dumps(
+        {"blob": "│ " + "https://example.org/x?v=1 │ " * 1000 + "\nend"}
+    )
+    t0_vb = time.perf_counter()
+    red_vb = _redact_colab_secrets(blob_vbar_1k)
+    elapsed_vb = time.perf_counter() - t0_vb
+    assert elapsed_vb < 0.25, f"Single-string 1000-vbar-URL latency regressed: {elapsed_vb:.4f}s"
+    assert red_vb == blob_vbar_1k
+
+    # R16-B8 hardening: corrupt/missing endpoint entry for owned session in shared store refuses restart.
+    sf_b8_corrupt = tmp_path / "b8_corrupt_sessions.json"
+    sf_b8_corrupt.write_text(json.dumps({"sess-shared": {"endpoint": ""}}), encoding="utf-8")
+    sb_b8_c = ColabCliSandbox(
+        ColabCliConfig(
+            reuse_session=True,
+            keep_alive=True,
+            session_name="sess-shared",
+            state_file=str(sf_b8_corrupt),
+        ),
+        workdir=tmp_path / "b8_corrupt_wd",
+    )
+    sb_b8_c._colab_bin = "colab"
+    sb_b8_c._active_session = "sess-shared"
+    sb_b8_c._owns_session = True
+    sb_b8_c._session_endpoints["sess-shared"] = "m-s-owned-ep"
+    rk_c_calls: list[list[str]] = []
+    sb_b8_c._run_colab = (  # type: ignore[method-assign]
+        lambda sub_args, **_kw: (
+            rk_c_calls.append(list(sub_args)),
+            subprocess.CompletedProcess(sub_args, 0, "", ""),
+        )[1]
+    )
+    sb_b8_c._restart_kernel_guarded(
+        "sess-shared", expected_generation=sb_b8_c._session_generation
+    )
+    assert not any(c and c[0] == "restart-kernel" for c in rk_c_calls)
+    assert sb_b8_c._active_session is None

@@ -5541,6 +5541,8 @@ def test_r17_agy_consolidated_sanitizer_and_r16_p1_regressions(tmp_path: Path) -
         {"message": "WARNING: a\nWARN: b"},
         {"code": 429, "details": [{"level": "debug", "msg": "print_timeout"}]},
         {"id": 7, "message": "", "error": None},
+        {"details": {"response": "PRIVATE_PROSE"}},
+        {"level": "info", "severity": "ERROR", "msg": "boom"},
     ]
     for sample in invariant_samples:
         san, saw_benign, _mod = agy_mod._sanitize_diag_tree(sample)
@@ -5558,6 +5560,7 @@ def test_r17_agy_consolidated_sanitizer_and_r16_p1_regressions(tmp_path: Path) -
             assert san_raw == "", sample
         else:
             assert san_raw != "", sample
+            assert "PRIVATE_PROSE" not in san_raw, sample
 
     # Unclosed error JSON fragment containing nested `{"level":"info"}` keeps nested JSON intact
     with pytest.raises(CliBackendError) as exc_unclosed_nested:
@@ -5569,3 +5572,126 @@ def test_r17_agy_consolidated_sanitizer_and_r16_p1_regressions(tmp_path: Path) -
         )
     assert not isinstance(exc_unclosed_nested.value, CliRetryableError)
     assert '{"context":{"level":"info"}' in str(exc_unclosed_nested.value)
+
+    # Round 17 adversarial hardening regressions (A1..A12 edge cases):
+    # (1) Split-line warning dict followed by same-line trailing prose MUST NOT drop prose.
+    for split_case in (
+        'AGY_ERROR:\n{"status":"WARNING","message":"stale"} HTTP 401 Unauthorized\n' + ok_payload,
+        'AGY_ERROR:\n{"level":"warn","msg":"stale"} HTTP 401 Unauthorized\n' + ok_payload,
+    ):
+        with pytest.raises(CliBackendError) as exc_sp:
+            provider.parse_outcome(
+                stdout=split_case, stderr="", returncode=0, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_sp.value, CliRetryableError)
+        assert "401" in str(exc_sp.value)
+
+    # (2) Same-line `AGY_ERROR: {"level":"info"}` followed by error event / error response dict stays actionable.
+    with pytest.raises(CliBackendError) as exc_sl_ev:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info"} {"event":"error","code":401,"retryable":false}\n' + ok_payload,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_sl_ev.value, CliRetryableError)
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info"} {"response":"","code":429}\n' + ok_payload,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    # Concatenated benign AGY_ERROR + clean stream-json result event still succeeds.
+    assert (
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info"}' + ev_ok,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        ).text
+        == "done"
+    )
+
+    # (3) Prose-prefixed non-diagnostic JSON dicts on stderr are preserved verbatim (even with `details.response` or `msg: WARNING`).
+    for raw_stderr_keep in (
+        'Request body: {"details": {"response": "user payload"}}',
+        'Payload: {"id": 7, "details": {"response": "user payload"}}',
+        'Payload: {"id": 7, "details": [], "msg": "WARNING: user text"}',
+    ):
+        with pytest.raises(CliBackendError) as exc_keep:
+            provider.parse_outcome(
+                stdout="", stderr=raw_stderr_keep, returncode=1, capture_dir=cap_txt
+            )
+        assert raw_stderr_keep in str(exc_keep.value), str(exc_keep.value)
+
+    # (4) Deeply nested `response`/`structured_output` under arbitrary keys in `details`, and JSON-encoded `message`,
+    #     never leak private prose or flip HTTP 429 to terminal `print_timeout`.
+    for payload_no_leak in (
+        '{"status":"ERROR","code":429,"details":{"nested":{"response":"PRIVATE_PROSE about print_timeout"}}}',
+        '{"status":"ERROR","code":429,"details":[{"ctx":{"structured_output":{"s":"PRIVATE_PROSE"},"response":"print_timeout"}}]}',
+        '{"status":"ERROR","code":429,"message":"{\\"response\\":\\"PRIVATE_PROSE about print_timeout\\"}"}',
+    ):
+        with pytest.raises(CliRetryableError) as exc_nl:
+            provider.parse_outcome(
+                stdout=payload_no_leak, stderr="", returncode=1, capture_dir=cap_txt
+            )
+        assert "PRIVATE_PROSE" not in str(exc_nl.value)
+        assert "print_timeout" not in str(exc_nl.value).lower()
+
+    # (5) Complete `{"level":"info","severity":"ERROR"}` and truncated `{"level":"info","error":...}` are NOT benign.
+    with pytest.raises(CliBackendError):
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info","severity":"ERROR","msg":"boom"}\n' + ok_payload,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError):
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info","error":"HTTP 401\n{"status":"SUCCESS","response":""}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert (
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"level":"info","error":null,"msg":"boot\n' + ok_payload,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "done"
+    )
+
+    # (6) Indented `{"event":"error","code":429}` after truncated info `AGY_ERROR` on stderr is not swallowed.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"level":"info","msg":"boot",\n  {"event":"error","code":429}',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # (7) Same-line `WARNING:` followed by `AGY_ERROR:` does not duplicate `AGY_ERROR: AGY_ERROR:`.
+    with pytest.raises(CliBackendError) as exc_dup:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: WARNING: stale AGY_ERROR: HTTP 401 Unauthorized\n' + ok_payload,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert "AGY_ERROR: AGY_ERROR:" not in str(exc_dup.value)
+
+    # (8) Recovered pre-SUCCESS `event:"error"` (`print_timeout`) does NOT override post-SUCCESS retryable 429.
+    with pytest.raises(CliRetryableError) as exc_rec_after:
+        provider.parse_outcome(
+            stdout='{"event":"error","reason":"print_timeout"}\n'
+            + ev_ok
+            + '\n{"event":"error","code":429,"retryable":true}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+    assert "429" in str(exc_rec_after.value)
+    assert "print_timeout" not in str(exc_rec_after.value).lower()
