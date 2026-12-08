@@ -11768,3 +11768,567 @@ def test_r15_p1_colab_generation_cas_recursion_perf_metrics_maxretry_table_port_
     t_b.join(timeout=5.0)
     assert not t_b.is_alive()
     assert sess_b_thr in stops_thr and sb_thr._active_session is None
+
+
+def test_r17_colab_unified_rich_boxes_concurrency_and_r16_p1_regressions(
+    tmp_path: Path,
+) -> None:
+    """Round 17 regressions (`R16-B1`..`R16-B13`), Rich Table/Panel fuzz matrix, and latency gates."""
+    import io
+    import subprocess
+    import threading
+    import time
+
+    import requests
+    import urllib3
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    def _render_rich(obj: object, width: int) -> str:
+        buf = io.StringIO()
+        Console(
+            file=buf, width=width, force_terminal=False, color_system=None
+        ).print(obj)
+        return buf.getvalue()
+
+    def _ser_variants(txt: str) -> list[tuple[str, str]]:
+        return [
+            ("raw", txt),
+            ("1x_uni", json.dumps({"a": "│ banner │", "b": txt}, ensure_ascii=False)),
+            ("1x_asc", json.dumps({"a": "│ banner │", "b": txt}, ensure_ascii=True)),
+            (
+                "2x_uni",
+                json.dumps(
+                    json.dumps({"a": "│ banner │", "b": txt}, ensure_ascii=False),
+                    ensure_ascii=False,
+                ),
+            ),
+            (
+                "2x_mix",
+                json.dumps(
+                    json.dumps({"a": "│ banner │", "b": txt}, ensure_ascii=False),
+                    ensure_ascii=True,
+                ),
+            ),
+            (
+                "2x_asc",
+                json.dumps(
+                    json.dumps({"a": "│ banner │", "b": txt}, ensure_ascii=True),
+                    ensure_ascii=True,
+                ),
+            ),
+        ]
+
+    # ------------------------------------------------------------------
+    # R16-B2: O(N log N) latency gate (< 0.5s) + cross-JSON-field Rich `│` isolation.
+    # ------------------------------------------------------------------
+    blob_b2_perf = json.dumps(
+        {
+            "table": "│ https://u:SECRETPW │\n│ @proxy.example.com │",
+            "items": [
+                f"https://example.org/item/{i:04d}/shard.tar?v=1" for i in range(2000)
+            ],
+        }
+    )
+    t0_b2 = time.perf_counter()
+    red_b2_perf = _redact_colab_secrets(blob_b2_perf)
+    elapsed_b2 = time.perf_counter() - t0_b2
+    assert elapsed_b2 < 0.5, f"R16-B2 N=2000 latency regressed: {elapsed_b2:.4f}s"
+    assert "SECRETPW" not in red_b2_perf and "[REDACTED]@proxy.example.com" in red_b2_perf
+    assert _redact_colab_secrets(red_b2_perf) == red_b2_perf
+    json.loads(red_b2_perf)
+
+    b2_cross_q = json.dumps(
+        {
+            "a": "│ banner │",
+            "b": "│ https://api.example.com/v1?token=PART1_ │\n│ PART2_QSECRET_1 │",
+        },
+        ensure_ascii=False,
+    )
+    red_b2_q = _redact_colab_secrets(b2_cross_q)
+    assert "PART1_" not in red_b2_q and "PART2_QSECRET_1" not in red_b2_q
+    assert _redact_colab_secrets(red_b2_q) == red_b2_q
+    json.loads(red_b2_q)
+
+    for ascii_flag in (False, True):
+        b2_cross_p = json.dumps(
+            {
+                "a": "│ banner │",
+                "b": "│ col1 │ https://u:PW1_ │ col3 │\n│ k1   │ PW2@proxy.test │ k3   │",
+            },
+            ensure_ascii=ascii_flag,
+        )
+        red_b2_p = _redact_colab_secrets(b2_cross_p)
+        assert "PW1_" not in red_b2_p and "PW2" not in red_b2_p
+        assert "@proxy.test" in red_b2_p and "col1" in red_b2_p and "col3" in red_b2_p
+        assert _redact_colab_secrets(red_b2_p) == red_b2_p
+        json.loads(red_b2_p)
+
+    # ------------------------------------------------------------------
+    # R16-B3: O(N) latency gate (< 0.2s) on N=1000 slash-path lines (with & without trailing `?v=1`).
+    # ------------------------------------------------------------------
+    paths_1000 = "\n".join(f"/data/train/{i:05d}.png" for i in range(1000)) + "\n"
+    for lbl_b3, txt_b3 in (
+        ("zero_q", paths_1000),
+        ("trailing_q", paths_1000 + "/api/check?v=1\n"),
+    ):
+        t0_b3 = time.perf_counter()
+        red_b3 = _redact_colab_secrets(txt_b3)
+        elapsed_b3 = time.perf_counter() - t0_b3
+        assert elapsed_b3 < 0.2, f"R16-B3 {lbl_b3} too slow: {elapsed_b3:.4f}s"
+        assert red_b3 == txt_b3
+
+    # ------------------------------------------------------------------
+    # R16-B13: O(N) latency gate (< 0.5s) on N=16000 scalar lines + email.
+    # ------------------------------------------------------------------
+    b13_txt = (
+        "https://datasets.example/file.tar\n"
+        + "".join(f"step={i}\n" for i in range(16000))
+        + "contact=team@example.org\n"
+    )
+    t0_b13 = time.perf_counter()
+    red_b13 = _redact_colab_secrets(b13_txt)
+    elapsed_b13 = time.perf_counter() - t0_b13
+    assert elapsed_b13 < 0.5, f"R16-B13 N=16000 too slow: {elapsed_b13:.4f}s"
+    assert red_b13 == b13_txt
+
+    # ------------------------------------------------------------------
+    # R16-B4, B5, B9, B10, B12: Unified column-aware Rich Table & Panel fuzz matrix.
+    # ------------------------------------------------------------------
+    fuzz_cases = [
+        (
+            "1col_proxy",
+            1,
+            ["https://u:FUZZ_PSEC_9911@proxy.test:8080/x"],
+            ("FUZZ_PSEC", "9911"),
+            (16, 18, 20, 24),
+        ),
+        (
+            "2col_proxy_pop",
+            2,
+            ["stage_alpha_1\nstage_beta_2", "https://u:FUZZ_PSEC_8822@proxy.test/p"],
+            ("FUZZ_PSEC", "8822"),
+            (22, 26, 32),
+        ),
+        (
+            "3col_quoted_proxy_r16_b5",
+            3,
+            ['"step"', "https://u:FUZZ_QPW_7733@proxy.test", '"stage"'],
+            ("FUZZ_QPW", "7733"),
+            (20, 22, 26, 32),
+        ),
+        (
+            "3col_split_scheme_r16_b9",
+            3,
+            ["c1", "https://u:SECRETPW@proxy.test", "c3"],
+            ("SECRETPW", "CRETPW", "u:SE"),
+            (20, 22),
+        ),
+        (
+            "3col_right_rel_r16_b4",
+            3,
+            [
+                "k1",
+                "v1",
+                "/api/v1/sessions/part1012345678901234567?access_token=SECRET_C3D",
+            ],
+            ("SECRET_C3D", "CRET_C3D"),
+            (22, 26, 32),
+        ),
+        (
+            "3col_mid_rel_pop_r16_b10",
+            3,
+            [
+                "col1_a\ncol1_b\ncol1_c",
+                "/api/v1/sessions/part123456789?access_token=FUZZ_MID_5555",
+                "col3_a\ncol3_b\ncol3_c",
+            ],
+            ("FUZZ_MID", "5555"),
+            (26, 30, 36),
+        ),
+        (
+            "2col_port_cast_r16_b12",
+            2,
+            [
+                "step1\nstep2\nstep3",
+                "Port could not be cast to integer value as 'user:FUZZ_PORT_4466@proxy.test'",
+            ],
+            ("FUZZ_PORT", "4466"),
+            (30, 38, 45),
+        ),
+        (
+            "2col_invalid_hdr_r16_b11",
+            2,
+            [
+                "step1\nstep2\nstep3",
+                "Invalid leading whitespace, reserved character(s), or return character(s) in header value: ' FUZZ_IHDR_3377'",
+            ],
+            ("FUZZ_IHDR", "3377"),
+            (34, 42, 52),
+        ),
+    ]
+    for cname, ncols, row_vals, secrets, widths in fuzz_cases:
+        for w in widths:
+            tbl = Table(width=w)
+            for ci in range(ncols):
+                tbl.add_column(f"c{ci}", overflow="fold")
+            tbl.add_row(*row_vals)
+            rendered = _render_rich(tbl, w)
+            if cname == "3col_split_scheme_r16_b9" and w == 20:
+                assert "://" not in rendered, f"Expected split scheme at w=20: {rendered!r}"
+            for slbl, blob in _ser_variants(rendered):
+                red = _redact_colab_secrets(blob)
+                for sec in secrets:
+                    assert sec not in red, (cname, w, slbl, sec, red)
+                assert "[REDACTED]" in red, (cname, w, slbl, red)
+                assert _redact_colab_secrets(red) == red, (cname, w, slbl, red)
+                if slbl.startswith("1x"):
+                    json.loads(red)
+                elif slbl.startswith("2x"):
+                    json.loads(json.loads(red))
+
+    for pw in (20, 24, 30, 36, 44, 60):
+        p_txt = _render_rich(
+            Panel(
+                "Authorization: Bearer FUZZ_AUTH_BEARER_11223344\n"
+                "X-Colab-Runtime-Proxy-Token: FUZZ_COLAB_TOK_55667788\n"
+                "X-Goog-Colab-Token: FUZZ_GOOG_TOK_99001122",
+                width=pw,
+            ),
+            pw,
+        )
+        for slbl, blob in _ser_variants(p_txt):
+            red_p = _redact_colab_secrets(blob)
+            for sec in (
+                "FUZZ_AUTH",
+                "11223344",
+                "FUZZ_COLAB",
+                "55667788",
+                "FUZZ_GOOG",
+                "99001122",
+            ):
+                assert sec not in red_p, (pw, slbl, sec, red_p)
+            assert red_p.count("[REDACTED]") == 3, (pw, slbl, red_p)
+            assert _redact_colab_secrets(red_p) == red_p
+            if slbl.startswith("1x"):
+                json.loads(red_p)
+            elif slbl.startswith("2x"):
+                json.loads(json.loads(red_p))
+
+    # ------------------------------------------------------------------
+    # R16-B6: ML metric preservation for `100:1e-3`, `100:+5`, `100:-5` and Unicode metrics.
+    # ------------------------------------------------------------------
+    for m_line, m_exp in (
+        ("100:1e-3", {"100": 1e-3}),
+        ("100:+5", {"100": 5.0}),
+        ("100:-5", {"100": -5.0}),
+        ("δ1: 0.98", {"δ1": 0.98}),
+        ("α_loss: 0.12", {"α_loss": 0.12}),
+        ("β1_score: 0.85", {"β1_score": 0.85}),
+    ):
+        red_m = _redact_colab_secrets(f"https://r.io/a?token=METRIC_SEC_123\n{m_line}\n")
+        assert "METRIC_SEC_123" not in red_m
+        assert parse_metrics(red_m) == m_exp, (m_line, parse_metrics(red_m), red_m)
+
+    # ------------------------------------------------------------------
+    # R16-B11: Real `urllib3.MaxRetryError` comma-in-path + `requests.InvalidHeader`.
+    # ------------------------------------------------------------------
+    pool = urllib3.HTTPSConnectionPool("127.0.0.1", port=443)
+    mr_err = str(
+        MaxRetryError(
+            pool,
+            "/api/contents/part,0001/model.pt?authuser=0&colab-runtime-proxy-token=COMMA_PATH_SECRET_11223344",
+            reason=NewConnectionError(pool, "Connection refused"),
+        )
+    )
+    mr_wrapped = "\n".join(mr_err[i : i + 50] for i in range(0, len(mr_err), 50))
+    for mr_lbl, mr_txt in (
+        ("wrapped_50", mr_wrapped),
+        (
+            "after_comma",
+            "/api/contents/part,\n0001/model.pt?authuser=0&colab-runtime-proxy-token=COMMA_PATH_SECRET_1122\n3344",
+        ),
+        (
+            "before_comma",
+            "/api/contents/part\n,0001/model.pt?authuser=0&colab-runtime-proxy-token=COMMA_PATH_SECRET_1122\n3344",
+        ),
+    ):
+        for slbl, blob in (
+            ("raw", mr_txt),
+            ("1x_uni", json.dumps({"e": mr_txt}, ensure_ascii=False)),
+            ("1x_asc", json.dumps({"e": mr_txt}, ensure_ascii=True)),
+        ):
+            r_mr = _redact_colab_secrets(blob)
+            assert "COMMA_PATH_SECRET" not in r_mr and "3344" not in r_mr, (
+                mr_lbl,
+                slbl,
+                r_mr,
+            )
+            assert "[REDACTED]" in r_mr and _redact_colab_secrets(r_mr) == r_mr
+
+    ih_msg = ""
+    try:
+        requests.Request(
+            "GET",
+            "https://example.com",
+            headers={"X-Goog-Colab-Token": " GOOG_HDR_SECRET_9988"},
+        ).prepare()
+    except requests.exceptions.InvalidHeader as exc_ih:
+        ih_msg = str(exc_ih)
+    assert "GOOG_HDR_SECRET_9988" in ih_msg
+    for slbl, blob in (
+        ("raw", ih_msg),
+        ("1x_uni", json.dumps({"e": ih_msg}, ensure_ascii=False)),
+        ("1x_asc", json.dumps({"e": ih_msg}, ensure_ascii=True)),
+        ("2x", json.dumps(json.dumps({"e": ih_msg}))),
+    ):
+        r_ih = _redact_colab_secrets(blob)
+        assert "GOOG_HDR_SECRET_9988" not in r_ih and "'[REDACTED]'" in r_ih, (slbl, r_ih)
+        assert _redact_colab_secrets(r_ih) == r_ih
+
+    # ------------------------------------------------------------------
+    # R16-B1: `reuse_session=False` finally retries pending stops & cleans ephemeral state file after 2 bootstrap losses.
+    # ------------------------------------------------------------------
+    fake_bin = tmp_path / "colab_r17"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    proj = tmp_path / "proj_r17"
+    proj.mkdir()
+    (proj / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    sb_b1 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+            packages=("demo-pkg",),
+        ),
+        tmp_path / "w_r17_b1",
+    )
+    sf_b1 = sb_b1._state_file
+    assert sf_b1 is not None
+    sf_b1.write_text("{}", encoding="utf-8")
+    b1_names = ["A", "B"]
+    b1_stop_counts: dict[str, int] = {"A": 0, "B": 0}
+    sb_b1._fresh_session_name = lambda **_kw: b1_names.pop(0)  # type: ignore[method-assign]
+
+    def _run_b1(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        cmd = sub_args[0] if sub_args else ""
+        if cmd == "exec":
+            return subprocess.CompletedProcess(sub_args, 1, "", "session appears to be lost")
+        if cmd == "stop":
+            t_name = sub_args[sub_args.index("-s") + 1]
+            b1_stop_counts[t_name] = b1_stop_counts.get(t_name, 0) + 1
+            if b1_stop_counts[t_name] == 1:
+                return subprocess.CompletedProcess(sub_args, 1, "", "HTTP 503 transient")
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b1._run_colab = _run_b1  # type: ignore[method-assign]
+    res_b1 = sb_b1.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_b1.returncode == -1
+    assert sb_b1._pending_stop_sessions == []
+    assert b1_stop_counts == {"A": 2, "B": 2}
+    assert not sf_b1.exists()
+
+    # ------------------------------------------------------------------
+    # R16-B7: Concurrent `reuse_session=False` runs never share generation or kill peer mid-exec.
+    # ------------------------------------------------------------------
+    sb_b7 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r17_b7",
+    )
+    b7_active: set[str] = set()
+    b7_stop_while_active: list[tuple[str, bool]] = []
+    b7_vms = ["A", "B"]
+    sb_b7._fresh_session_name = lambda **_kw: b7_vms.pop(0)  # type: ignore[method-assign]
+    t1_in_exec = threading.Event()
+
+    def _run_b7(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        cmd = sub_args[0] if sub_args else ""
+        if cmd == "exec":
+            s_name = sub_args[sub_args.index("-s") + 1]
+            b7_active.add(s_name)
+            t1_in_exec.set()
+            time.sleep(0.08)
+            alive = s_name in b7_active
+            b7_active.discard(s_name)
+            if not alive:
+                return subprocess.CompletedProcess(sub_args, 1, "", "session killed mid-exec")
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                '__RC_COLAB_META__:{"returncode":0,"timed_out":false,"elapsed_sec":0.05}\n',
+                "",
+            )
+        if cmd == "stop":
+            s_name = sub_args[sub_args.index("-s") + 1]
+            if s_name in b7_active:
+                b7_stop_while_active.append((s_name, True))
+                b7_active.discard(s_name)
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b7._run_colab = _run_b7  # type: ignore[method-assign]
+    b7_rcs: dict[int, int] = {}
+
+    def _b7_worker(idx: int) -> None:
+        b7_rcs[idx] = sb_b7.run_project(proj, entry_point="main.py", timeout_sec=10).returncode
+
+    th1 = threading.Thread(target=_b7_worker, args=(1,))
+    th2 = threading.Thread(target=_b7_worker, args=(2,))
+    th1.start()
+    assert t1_in_exec.wait(timeout=3.0)
+    th2.start()
+    th1.join(timeout=5.0)
+    th2.join(timeout=5.0)
+    assert b7_rcs == {1: 0, 2: 0}
+    assert b7_stop_while_active == []
+    assert sb_b7._session_generation == 2
+
+    # ------------------------------------------------------------------
+    # R16-B8: External friendly-name rebind in shared state store aborts `restart-kernel` at all 3 sites.
+    # ------------------------------------------------------------------
+    shared_sf = tmp_path / "shared_r17_b8.json"
+    shared_sf.write_text(
+        json.dumps({"train": {"endpoint": "endpoint-B", "url": "https://b.colab"}}),
+        encoding="utf-8",
+    )
+    sb_b8 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            session_name="train",
+            state_file=str(shared_sf),
+            keep_alive=True,
+            reuse_session=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r17_b8",
+    )
+    restarts_b8: list[list[str]] = []
+    sb_b8._run_colab = (  # type: ignore[method-assign]
+        lambda sub_args, **_kw: (
+            restarts_b8.append(sub_args)
+            if sub_args and sub_args[0] == "restart-kernel"
+            else None,
+            subprocess.CompletedProcess(sub_args, 0, "", ""),
+        )[1]
+    )
+    # Site 1: _recover_kernel_after_bootstrap_timeout
+    sb_b8._active_session = "train"
+    sb_b8._owns_session = True
+    sb_b8._session_endpoints["train"] = "endpoint-A"
+    sb_b8._recover_kernel_after_bootstrap_timeout(
+        "train", expected_generation=sb_b8._session_generation
+    )
+    assert restarts_b8 == [] and sb_b8._active_session is None
+
+    # Site 2: outer timeout in _execute_staged_dir
+    sb_b8._active_session = "train"
+    sb_b8._owns_session = True
+    sb_b8._session_endpoints["train"] = "endpoint-A"
+    sb_b8._ensure_session = lambda: "train"  # type: ignore[method-assign]
+    sb_b8._upload_file = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", "")  # type: ignore[method-assign]
+
+    def _run_b8_to(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "exec":
+            raise subprocess.TimeoutExpired(sub_args, 10)
+        if sub_args and sub_args[0] == "restart-kernel":
+            restarts_b8.append(sub_args)
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b8._run_colab = _run_b8_to  # type: ignore[method-assign]
+    res_b8_to = sb_b8.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_b8_to.timed_out is True and restarts_b8 == []
+
+    # Site 3: _KERNEL_CRASH_TOKENS in _execute_staged_dir
+    sb_b8._active_session = "train"
+    sb_b8._owns_session = True
+    sb_b8._session_endpoints["train"] = "endpoint-A"
+
+    def _run_b8_crash(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "exec":
+            return subprocess.CompletedProcess(sub_args, 1, "", "kernel dead")
+        if sub_args and sub_args[0] == "restart-kernel":
+            restarts_b8.append(sub_args)
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b8._run_colab = _run_b8_crash  # type: ignore[method-assign]
+    sb_b8.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert restarts_b8 == [] and sb_b8._active_session is None
+
+    # Narrow-column folded `InvalidHeader` (pre-comma newline wrap) & ellipsized `Failed to parse:`
+    # across raw / 1x / 2x JSON (both Unicode and ensure_ascii=True).
+    for lbl, sec, msg, ovf, width in (
+        (
+            "narrow_inv_hdr_str",
+            "SECRET_NW_HDR_S",
+            "requests.exceptions.InvalidHeader: Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'Bearer SECRET_NW_HDR_S'",
+            "fold",
+            34,
+        ),
+        (
+            "narrow_inv_hdr_bytes",
+            "SECRET_NW_HDR_B",
+            "requests.exceptions.InvalidHeader: Invalid leading whitespace, reserved character(s), or return character(s) in header value: b'Bearer SECRET_NW_HDR_B'",
+            "fold",
+            34,
+        ),
+        (
+            "ellipsis_failed_parse",
+            "SECRET_NW_U3",
+            "urllib3.exceptions.LocationParseError: Failed to parse: http://user:SECRET_NW_U3@proxy.local:3128",
+            "ellipsis",
+            44,
+        ),
+    ):
+        t_nw = Table(show_header=True, width=width)
+        t_nw.add_column("a", overflow=ovf)
+        t_nw.add_column("b", overflow=ovf)
+        t_nw.add_column("c", overflow=ovf)
+        t_nw.add_row('"odd_a', '"odd_b', msg)
+        c_nw = Console(width=width, force_terminal=False, color_system=None, no_color=True)
+        with c_nw.capture() as cap_nw:
+            c_nw.print(t_nw)
+        rendered_nw = cap_nw.get()
+        for enc_nw in (
+            rendered_nw,
+            json.dumps({"m": rendered_nw, "tail": "│ ok │"}, ensure_ascii=False),
+            json.dumps({"m": rendered_nw, "tail": "│ ok │"}, ensure_ascii=True),
+            json.dumps(
+                json.dumps({"m": rendered_nw, "tail": "│ ok │"}, ensure_ascii=False),
+                ensure_ascii=True,
+            ),
+            json.dumps(
+                json.dumps({"m": rendered_nw, "tail": "│ ok │"}, ensure_ascii=True),
+                ensure_ascii=True,
+            ),
+        ):
+            out_nw = _redact_colab_secrets(enc_nw)
+            assert sec not in out_nw, f"{lbl} leaked in {enc_nw[:60]!r}"
+    # Benign numeric port clipped by ellipsis must NOT be redacted.
+    t_benign = Table(show_header=True, width=44)
+    t_benign.add_column("a")
+    t_benign.add_column("b")
+    t_benign.add_column("c")
+    t_benign.add_row("x", "y", "Failed to parse: http://example.com:8080/very/long/path/clipped")
+    c_ben = Console(width=44, force_terminal=False, color_system=None, no_color=True)
+    with c_ben.capture() as cap_ben:
+        c_ben.print(t_benign)
+    ben_rendered = cap_ben.get()
+    assert _redact_colab_secrets(ben_rendered) == ben_rendered
