@@ -442,15 +442,27 @@ _UNASSIGN_EP_MASK_RE = re.compile(
 _UNASSIGN_CONT_LINE_RE = re.compile(r"(\r?\n)([a-z0-9_.-]+)")
 _MIDWORD_WRAP_RE = re.compile(r"(?<=[a-z0-9_/-])\r?\n(?=[a-z0-9_/-])")
 _URL_CONT_CHAR = (
-    r"(?:[^\s'\"\\<>{}\[\],;()]++"
+    r"(?:(?<=\n)[0-9A-Fa-f:.]*+\]"
     r"|\[[0-9A-Fa-f:.]++(?:\]|(?=\r?\n))"
-    r"|(?<=\n)[0-9A-Fa-f:.]*+\])"
+    r"|[^\s'\"\\<>{}\[\],;()]++)"
 )
 _WRAPPED_PROXY_URL_RE = re.compile(
     r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_URL_CONT_CHAR}*+"
     rf"(?:\r?\n{_URL_CONT_CHAR}++)++",
+    re.IGNORECASE,
+)
+_ESCAPED_URL_CONT_CHAR = (
+    r"(?:(?<=\\n)[0-9A-Fa-f:.]*+\]"
+    r"|\[[0-9A-Fa-f:.]++(?:\]|(?=(?<!\\)\\r\\n|(?<!\\)\\n))"
+    r"|[^\s'\"\\<>{}\[\],;()]++)"
+)
+_ESCAPED_WRAPPED_PROXY_URL_RE = re.compile(
+    r"(?:(?<=')|(?<=\")|(?:(?<=\\n)(?<!\\\\n))|(?:(?<=\\r)(?<!\\\\r))|(?:(?<=\\t)(?<!\\\\t))|(?<![A-Za-z0-9+.'\"-]))"
+    r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
+    rf"{_ESCAPED_URL_CONT_CHAR}*+"
+    rf"(?:(?:(?<!\\)\\r\\n|(?<!\\)\\n){_ESCAPED_URL_CONT_CHAR}++)++",
     re.IGNORECASE,
 )
 _PROXY_SCHEME_URL_IN_TEXT_RE = re.compile(
@@ -592,18 +604,32 @@ _WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
     }
 )
 _WRAPPED_QUERY_URL_START_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?:(?<=\\n)(?<!\\\\n))|(?:(?<=\\r)(?<!\\\\r))|(?:(?<=\\t)(?<!\\\\t))|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
+    r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
     re.IGNORECASE,
 )
 _URL_QUERY_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'<>()[]{}\\,;`")
-_LOG_HEADER_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t]|$)")
+_LOG_HEADER_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t]|\\{1,2}t|$)"
+)
 _SPACE_COLON_METRIC_LINE_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+:[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;])"
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+:(?:[ \t]|\\{1,2}t)*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{1,2}[rnt])"
+)
+_SPACE_EQ_METRIC_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+=[ \t]*[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;]|\\{1,2}[rnt])"
 )
 _STRICT_KV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=\s&]")
 _NEXT_LINE_METRIC_TAIL_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=|:(?:[ \t]|[0-9])))"
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+(?:"
+    r"[0-9]+(?:/[0-9]+)?[ \t]*:(?:[ \t]|\\{1,2}t|$)"
+    r"|[A-Za-z_][A-Za-z0-9_.-]*(?:[ \t]*=[ \t]*[^=\s&]|[ \t]*:(?:[ \t]|\\{1,2}t|[+-]?[0-9]))"
+    r")"
 )
+_RICH_VBAR_PAT = r"(?:│|\\{1,2}[uU]2502)"
+_RICH_BOX_CONT_PREFIX_RE = re.compile(rf"^[ \t]*{_RICH_VBAR_PAT}[ \t]+")
+_RICH_BOX_NEW_LINE_RE = re.compile(
+    rf"^[ \t]*{_RICH_VBAR_PAT}[ \t]*(?:(?:❱|\\{{1,2}}[uU]2771)[ \t]*)?\d+[ \t]*{_RICH_VBAR_PAT}"
+)
+_RICH_BOX_RIGHT_BORDER_RE = re.compile(rf"[ \t]*{_RICH_VBAR_PAT}[ \t]*$")
 _WRAPPED_QUERY_NON_CONT_PREFIXES: tuple[str, ...] = (
     "╭",
     "│",
@@ -794,17 +820,103 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _escaped_nl_len(text: str, pos: int) -> int:
-    """Return 4 for single-escaped `\\r\\n`, 2 for `\\n`, else 0."""
+def _escaped_nl_len(
+    text: str, pos: int, expected_bs: int = 0, *, allow_double: bool = False
+) -> tuple[int, int]:
+    """Return `(length, bs_count)` for single- or double-escaped `\\r\\n`/`\\n`, else `(0, 0)`."""
     if pos >= len(text) or text[pos] != "\\":
-        return 0
+        return 0, 0
     if pos > 0 and text[pos - 1] == "\\":
-        return 0
-    if text.startswith("\\r\\n", pos):
-        return 4
-    if text.startswith("\\n", pos):
-        return 2
-    return 0
+        return 0, 0
+    if expected_bs in (0, 1):
+        if text.startswith("\\r\\n", pos):
+            return 4, 1
+        if text.startswith("\\n", pos):
+            return 2, 1
+    if expected_bs == 2 or (expected_bs == 0 and allow_double):
+        if text.startswith("\\\\r\\\\n", pos):
+            return 6, 2
+        if text.startswith("\\\\n", pos):
+            return 3, 2
+    return 0, 0
+
+
+def _next_lines_have_query_amp(
+    text: str,
+    start_pos: int,
+    *,
+    use_escaped: bool,
+    expected_bs: int,
+    allow_double: bool,
+    in_rich_box: bool,
+    max_lines: int = 3,
+) -> bool:
+    """Return True iff one of the next few wrapped continuation lines contains `&` inside its URL token."""
+    n = len(text)
+    cur = start_pos
+    for _ in range(max_lines):
+        if cur >= n:
+            return False
+        j = cur
+        next_cur = n
+        while j < n:
+            c_j = text[j]
+            if c_j in ("\r", "\n"):
+                next_cur = (
+                    j + 2 if (c_j == "\r" and j + 1 < n and text[j + 1] == "\n") else j + 1
+                )
+                break
+            if use_escaped and c_j == "\\":
+                e_len, _e_bs = _escaped_nl_len(
+                    text, j, expected_bs, allow_double=allow_double
+                )
+                if e_len:
+                    next_cur = j + e_len
+                    break
+            j += 1
+        line = text[cur:j].rstrip("\r")
+        if in_rich_box:
+            if _RICH_BOX_NEW_LINE_RE.match(line):
+                return False
+            m_rb = _RICH_BOX_CONT_PREFIX_RE.match(line)
+            if m_rb is None:
+                return False
+            line = _RICH_BOX_RIGHT_BORDER_RE.sub("", line[m_rb.end() :])
+        if (
+            not line
+            or line[0] in (" ", "\t")
+            or line.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
+            or _SCHEME_PREFIX_RE.match(line)
+            or _LOG_HEADER_LINE_RE.match(line)
+            or _SPACE_COLON_METRIC_LINE_RE.match(line)
+            or _SPACE_EQ_METRIC_LINE_RE.match(line)
+            or _NEXT_LINE_METRIC_TAIL_RE.match(line)
+        ):
+            return False
+        tok_end = 0
+        b_depth = 0
+        while tok_end < len(line):
+            c_t = line[tok_end]
+            if c_t == "[":
+                b_depth += 1
+                tok_end += 1
+                continue
+            if c_t == "]" and b_depth > 0:
+                b_depth -= 1
+                tok_end += 1
+                continue
+            if c_t in _URL_QUERY_STOP_CHARS:
+                break
+            tok_end += 1
+        tok = line[:tok_end]
+        if not tok or _COLON_METRIC_RE.match(tok):
+            return False
+        if "&" in tok:
+            return True
+        if tok_end < len(line):
+            return False
+        cur = next_cur
+    return False
 
 
 def _scan_wrapped_query_url_secret_spans(
@@ -815,6 +927,35 @@ def _scan_wrapped_query_url_secret_spans(
     pos = start
     state = "authority"
     bracket_depth = 0
+    expected_bs = 0
+    win = text[max(0, start - 512) : min(n, start + 4096)]
+    win_low = win.lower()
+    allow_double = (
+        (start >= 3 and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t"))
+        or (start >= 2 and text[start - 2 : start] == '\\"')
+        or any(
+            tok in win_low
+            for tok in (
+                '{\\"',
+                '\\":',
+                ':\\"',
+                '\\"}',
+                '\\",',
+                '\\"]',
+                '\\"http',
+                '\\"ws',
+            )
+        )
+    )
+    # Detect whether the URL starts inside a Rich boxed source/locals frame (`│ ... │` or `\u2502 ... \u2502`).
+    prev_raw_nl = text.rfind("\n", 0, start)
+    prev_esc_nl = text.rfind("\\n", 0, start)
+    if prev_esc_nl > prev_raw_nl:
+        line_prefix = text[prev_esc_nl + 2 : start]
+    else:
+        line_prefix = text[prev_raw_nl + 1 : start]
+    in_rich_box = bool(_RICH_BOX_CONT_PREFIX_RE.match(line_prefix))
+
     partial_key: list[str] = []
     cur_secret_start: int | None = None
     cur_secret_end = -1
@@ -826,6 +967,8 @@ def _scan_wrapped_query_url_secret_spans(
             if cur_secret_end > cur_secret_start:
                 unwrapped_val = (
                     text[cur_secret_start:cur_secret_end]
+                    .replace("\\\\r\\\\n", "")
+                    .replace("\\\\n", "")
                     .replace("\\r\\n", "")
                     .replace("\\n", "")
                     .replace("\r", "")
@@ -845,14 +988,46 @@ def _scan_wrapped_query_url_secret_spans(
     while pos < n:
         i = pos
         esc_nl = 0
+        esc_bs = 0
+        crossed_rich_border = False
         while i < n:
             ch = text[i]
             if ch in ("\r", "\n"):
                 break
             if ch == "\\":
-                esc_nl = _escaped_nl_len(text, i)
+                esc_nl, esc_bs = _escaped_nl_len(
+                    text, i, expected_bs, allow_double=allow_double
+                )
                 if esc_nl:
                     break
+            if in_rich_box and ch in (" ", "\t", "│", "\\"):
+                k = i
+                while k < n and text[k] in (" ", "\t"):
+                    k += 1
+                vbar_len = 0
+                if k < n and text[k] == "│":
+                    vbar_len = 1
+                elif k + 6 <= n and text[k : k + 6].lower() == "\\u2502":
+                    vbar_len = 6
+                elif k + 7 <= n and text[k : k + 7].lower() == "\\\\u2502":
+                    vbar_len = 7
+                if vbar_len:
+                    k += vbar_len
+                    while k < n and text[k] in (" ", "\t"):
+                        k += 1
+                    if k >= n or text[k] in ("\r", "\n"):
+                        i = k
+                        crossed_rich_border = True
+                        break
+                    if text[k] == "\\":
+                        e_len_b, e_bs_b = _escaped_nl_len(
+                            text, k, expected_bs, allow_double=allow_double
+                        )
+                        if e_len_b:
+                            i = k
+                            esc_nl, esc_bs = e_len_b, e_bs_b
+                            crossed_rich_border = True
+                            break
             if (
                 state == "query_val_secret"
                 and ch == "["
@@ -934,6 +1109,8 @@ def _scan_wrapped_query_url_secret_spans(
             return secret_spans, i
         use_escaped = esc_nl > 0
         if use_escaped:
+            if expected_bs == 0:
+                expected_bs = esc_bs
             nl_end = i + esc_nl
         else:
             nl_end = (
@@ -958,27 +1135,69 @@ def _scan_wrapped_query_url_secret_spans(
                 )
                 break
             if use_escaped and c_j == "\\":
-                e_j = _escaped_nl_len(text, j)
+                e_j, _e_bs = _escaped_nl_len(
+                    text, j, expected_bs, allow_double=allow_double
+                )
                 if e_j:
                     next_line_end = j
                     after_next_nl = j + e_j
                     break
             j += 1
-        next_line = text[nl_end:next_line_end].rstrip("\r")
+        raw_next_line = text[nl_end:next_line_end].rstrip("\r")
+        next_content_start = nl_end
+        if in_rich_box and crossed_rich_border:
+            if _RICH_BOX_NEW_LINE_RE.match(raw_next_line):
+                _flush_secret()
+                return secret_spans, i
+            m_rb = _RICH_BOX_CONT_PREFIX_RE.match(raw_next_line)
+            if m_rb is None:
+                _flush_secret()
+                return secret_spans, i
+            next_content_start = nl_end + m_rb.end()
+            next_line = _RICH_BOX_RIGHT_BORDER_RE.sub("", raw_next_line[m_rb.end() :])
+        else:
+            next_line = raw_next_line
+
+        allow_lead_bracket = (
+            next_line.startswith("[")
+            and (
+                state != "query_val_secret"
+                or (
+                    cur_secret_start is not None
+                    and cur_secret_end == cur_secret_start
+                    and next_line.startswith("[REDACTED]")
+                )
+            )
+        ) or (
+            next_line.startswith("]")
+            and state != "query_val_secret"
+            and bracket_depth > 0
+        )
         if (
             not next_line
             or next_line[0] in (" ", "\t")
             or next_line.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
-            or (
-                next_line[0] in _URL_QUERY_STOP_CHARS
-                and not (state == "authority" and next_line[0] == "[")
-            )
+            or (next_line[0] in _URL_QUERY_STOP_CHARS and not allow_lead_bracket)
             or _SCHEME_PREFIX_RE.match(next_line)
         ):
             _flush_secret()
             return secret_spans, i
         tok_end = 0
-        while tok_end < len(next_line) and next_line[tok_end] not in _URL_QUERY_STOP_CHARS:
+        if next_line.startswith("[REDACTED]") and state == "query_val_secret":
+            tok_end = len("[REDACTED]")
+        tok_b_depth = bracket_depth
+        while tok_end < len(next_line):
+            c_t = next_line[tok_end]
+            if state != "query_val_secret" and c_t == "[":
+                tok_b_depth += 1
+                tok_end += 1
+                continue
+            if state != "query_val_secret" and tok_b_depth > 0 and c_t == "]":
+                tok_b_depth -= 1
+                tok_end += 1
+                continue
+            if c_t in _URL_QUERY_STOP_CHARS:
+                break
             tok_end += 1
         next_tok = next_line[:tok_end]
         is_colon_metric_next = (
@@ -991,27 +1210,37 @@ def _scan_wrapped_query_url_secret_spans(
             or is_colon_metric_next
             or _LOG_HEADER_LINE_RE.match(next_line)
             or _SPACE_COLON_METRIC_LINE_RE.match(next_line)
+            or _SPACE_EQ_METRIC_LINE_RE.match(next_line)
             or _NEXT_LINE_METRIC_TAIL_RE.match(next_line)
         ):
             _flush_secret()
             return secret_spans, i
         if _STRICT_KV_ASSIGN_RE.match(next_tok):
+            has_later_amp = "&" in next_tok or _next_lines_have_query_amp(
+                text,
+                after_next_nl,
+                use_escaped=use_escaped,
+                expected_bs=expected_bs,
+                allow_double=allow_double,
+                in_rich_box=in_rich_box and crossed_rich_border,
+            )
             if state == "query_key":
                 cand_key = ("".join(partial_key) + next_tok.partition("=")[0]).lower()
-                next_after_nl = (
-                    text[after_next_nl : after_next_nl + 1] if after_next_nl < n else ""
-                )
-                if (
-                    cand_key not in _WRAPPED_QUERY_SECRET_KEYS
-                    and "&" not in next_tok
-                    and next_after_nl != "&"
-                ):
+                if cand_key not in _WRAPPED_QUERY_SECRET_KEYS and not has_later_amp:
+                    _flush_secret()
+                    return secret_spans, i
+            elif state in ("query_val_secret", "query_val_normal"):
+                if not has_later_amp:
                     _flush_secret()
                     return secret_spans, i
             else:
                 _flush_secret()
                 return secret_spans, i
-        pos = nl_end
+        if in_rich_box and crossed_rich_border and state == "query_val_secret":
+            _flush_secret()
+            cur_secret_start = next_content_start
+            cur_secret_end = next_content_start
+        pos = next_content_start
 
     _flush_secret()
     return secret_spans, pos
@@ -1031,7 +1260,15 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
         url_spans, end_pos = _scan_wrapped_query_url_secret_spans(text, m.start())
         if url_spans:
             spans.extend(url_spans)
-        pos = max(end_pos, m.end())
+        next_pos = max(end_pos, m.end())
+        # Re-scan nested `http(s)://`/`ws(s)://` URLs embedded inside non-secret query params.
+        nested_m = _WRAPPED_QUERY_URL_START_RE.search(text, m.end(), next_pos)
+        if nested_m is not None and not any(
+            s_start <= nested_m.start() < s_end for s_start, s_end in url_spans
+        ):
+            pos = nested_m.start()
+        else:
+            pos = next_pos
     if not spans:
         return text
     pieces: list[str] = []
@@ -1892,7 +2129,7 @@ def _midword_port_tail(
     j = end_idx
     while j + 1 < len(segs):
         sep = seps[j] if seps is not None else "\n"
-        if "\n" not in sep or " " in sep or "\t" in sep:
+        if ("\n" not in sep and "\\n" not in sep) or " " in sep or "\t" in sep:
             break
         nxt = segs[j + 1]
         if not nxt:
@@ -1904,7 +2141,7 @@ def _midword_port_tail(
             while j + 1 < len(segs):
                 sep2 = seps[j] if seps is not None else "\n"
                 if (
-                    "\n" in sep2
+                    ("\n" in sep2 or "\\n" in sep2)
                     and " " not in sep2
                     and "\t" not in sep2
                     and segs[j + 1][:1].isdigit()
@@ -2182,6 +2419,7 @@ def _is_complete_url_refusing_join(
                     )
                 )
             )
+            first_after_auth = first_rest[len(first_auth) :] + s0_trail
             can_extend_boundary_at = bool(
                 not has_at_in_next
                 and s0_has_path
@@ -2202,6 +2440,9 @@ def _is_complete_url_refusing_join(
                             or (
                                 s0_trail == "."
                                 and "@" in first_rest[len(first_auth) :]
+                            )
+                            or bool(
+                                re.search(r"@\[[0-9A-Fa-f:.]*$", first_after_auth)
                             )
                         )
                     )
@@ -2293,7 +2534,20 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
     raw_body = match.group(2)
     if "@" not in raw_body:
         return match.group(0)
-    parts = re.split(r"([ \t]*\r?\n[ \t]*|[ \t]+)", raw_body)
+    is_escaped_nl = "\n" not in raw_body and "\\n" in raw_body
+    outer_ser_q = ""
+    if is_escaped_nl:
+        full_text = match.string
+        line_start = full_text.rfind("\n", 0, match.start()) + 1
+        odd_dq = (_count_unescaped_quote(full_text, line_start, match.start(), '"') % 2) == 1
+        odd_sq = (_count_unescaped_quote(full_text, line_start, match.start(), "'") % 2) == 1
+        if odd_dq and not odd_sq:
+            outer_ser_q = '"'
+        elif odd_sq and not odd_dq:
+            outer_ser_q = "'"
+        parts = re.split(r"([ \t]*(?:(?<!\\)\\r\\n|(?<!\\)\\n)[ \t]*|[ \t]+)", raw_body)
+    else:
+        parts = re.split(r"([ \t]*\r?\n[ \t]*|[ \t]+)", raw_body)
     segs = parts[0::2]
     seps = parts[1::2]
     max_segs = len(segs)
@@ -2301,8 +2555,14 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
     scheme_end = 0 if seen_scheme else -1
     for i in range(1, max_segs):
         s_i = segs[i]
+        if (
+            outer_ser_q
+            and _count_unescaped_quote(segs[i - 1], 0, len(segs[i - 1]), outer_ser_q) > 0
+        ):
+            max_segs = i
+            break
         if not s_i:
-            if "\n" in seps[i - 1]:
+            if "\n" in seps[i - 1] or "\\n" in seps[i - 1]:
                 max_segs = i
                 break
             continue
@@ -2407,10 +2667,16 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
+def _replace_wrapped_proxy_url(
+    match: re.Match[str], *, escaped: bool = False
+) -> str:
     """Rejoin and redact Rich/terminal-wrapped proxy URLs without merging unrelated log lines."""
     raw_match = match.group(0)
-    parts = re.split(r"(\r?\n)", raw_match)
+    parts = (
+        re.split(r"((?<!\\)\\r\\n|(?<!\\)\\n)", raw_match)
+        if escaped
+        else re.split(r"(\r?\n)", raw_match)
+    )
     segs = parts[0::2]
     max_segs = len(segs)
     for i in range(1, max_segs):
@@ -2700,6 +2966,10 @@ def _redact_colab_secrets(text: str | None) -> str:
     if "://" in redacted and "@" in redacted:
         if "\n" in redacted:
             redacted = _WRAPPED_PROXY_URL_RE.sub(_replace_wrapped_proxy_url, redacted)
+        if "\\n" in redacted:
+            redacted = _ESCAPED_WRAPPED_PROXY_URL_RE.sub(
+                lambda m: _replace_wrapped_proxy_url(m, escaped=True), redacted
+            )
         redacted = _PROXY_SCHEME_URL_IN_TEXT_RE.sub(
             _replace_proxy_scheme_url_in_text, redacted
         )
@@ -2893,11 +3163,14 @@ def _is_new_reconcile_error(diag_lower: str) -> bool:
 
 
 def _effective_state_file_path(state_file: Path | None) -> Path:
-    return (
-        state_file
-        if state_file is not None
-        else (Path.home() / ".config" / "colab-cli" / "sessions.json")
-    )
+    if state_file is not None:
+        return state_file
+    if os.environ.get("HOME") != "":
+        try:
+            return Path.home() / ".config" / "colab-cli" / "sessions.json"
+        except RuntimeError:
+            pass
+    return Path(os.path.expanduser("~/.config/colab-cli/sessions.json"))
 
 
 def _sandbox_lock_path_for_state(state_file: Path | None) -> Path:
@@ -2963,7 +3236,16 @@ def _read_state_file_session_keys(state_file: Path | None) -> set[str]:
         return set()
     if not isinstance(data, dict):
         return set()
-    entries = data.get("sessions") if isinstance(data.get("sessions"), dict) else data
+    nested_sessions = data.get("sessions")
+    if (
+        isinstance(nested_sessions, dict)
+        and "endpoint" not in nested_sessions
+        and "url" not in nested_sessions
+        and "token" not in nested_sessions
+    ):
+        entries = nested_sessions
+    else:
+        entries = data
     keys: set[str] = set()
     for k, v in entries.items():
         if isinstance(k, str) and k:
@@ -3353,11 +3635,7 @@ def _resolve_stop_target(
     if owned_ep and owned_ep != sess:
         if store_ep is not None and store_ep != owned_ep:
             return owned_ep, None, False
-        state_target = (
-            state_file_path
-            if state_file_path is not None
-            else (Path.home() / ".config" / "colab-cli" / "sessions.json")
-        )
+        state_target = _effective_state_file_path(state_file_path)
         if not is_ephemeral_store and state_target.is_file():
             return owned_ep, None, False
         return sess, owned_ep, True

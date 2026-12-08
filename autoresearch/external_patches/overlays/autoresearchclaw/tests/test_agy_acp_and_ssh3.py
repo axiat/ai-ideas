@@ -10267,3 +10267,225 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
                 with _acquire_state_sandbox_lock(tmp_path / "intr_sessions.json"):
                     pass
         assert opened_fds and opened_fds == closed_fds, (opened_fds, closed_fds)
+
+    # 6e. `_read_state_file_session_keys` MUST NOT misparse a session literally named `"sessions"`.
+    sess_named_sf = tmp_path / "sessions_named_sessions.json"
+    sess_named_sf.write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "name": "sessions",
+                    "endpoint": "m-s-sess111",
+                    "url": "https://example.invalid",
+                    "token": "tok",
+                },
+                "other": {
+                    "name": "other",
+                    "endpoint": "m-s-other222",
+                    "url": "https://example.invalid",
+                    "token": "tok2",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _colab_mod._read_state_file_session_keys(sess_named_sf) == {
+        "sessions",
+        "m-s-sess111",
+        "other",
+        "m-s-other222",
+    }
+
+    # Additional R13-P1-1 / R13-P1-5 hardening regressions:
+    # - Portless multi-`@` IPv6 mid-wraps (`[::\n1]`, `[2001:db8\n::1]`, `[2001:db8:\n:1]`)
+    # - Serialized JSON & repr wrapped proxy URLs preserving sibling JSON/dict fields
+    # - Multi-line `?`/`&` wrapped UUID params before `&token=`, wrapped `[a]`/`[REDACTED]`,
+    #   nested URLs in query params, `SIG=TAIL&extra=ok`, `train_acc = 0.91`, `Epoch 1: accuracy: 0.91`,
+    #   JSON `accuracy:\t0.91`, double-encoded JSON, and live Rich `show_locals=True` boxed tracebacks.
+    for raw_ipv6 in (
+        "http://user:p@ss/word@[::\n1]",
+        "http://user:p@ss/word@[2001:db8\n::1]",
+        "http://user:p@ss/word@[2001:db8:\n:1]",
+        "http://user:p@ss?word@[::\n1]",
+        "http://user:p@ss#word@[::\n1]",
+        "Failed to parse: http://user:p@ss/word@[::\n1]",
+    ):
+        red_v6 = _redact_colab_secrets(raw_ipv6)
+        assert "ss" not in red_v6 and "word" not in red_v6, (raw_ipv6, red_v6)
+        assert "[REDACTED]@" in red_v6, (raw_ipv6, red_v6)
+        assert _redact_colab_secrets(red_v6) == red_v6
+
+    ser_proxy_j = _redact_colab_secrets(
+        json.dumps(
+            {
+                "stderr": "Failed to parse: http://user:p@ss/word@\nproxy.example:8080",
+                "email": "ops@alert.internal:8080",
+            }
+        )
+    )
+    parsed_spj = json.loads(ser_proxy_j)
+    assert "ss" not in ser_proxy_j and "word" not in ser_proxy_j, ser_proxy_j
+    assert parsed_spj["email"] == "ops@alert.internal:8080", parsed_spj
+    assert _redact_colab_secrets(ser_proxy_j) == ser_proxy_j
+
+    ser_proxy_r = _redact_colab_secrets(
+        repr(
+            {
+                "stderr": 'Failed to parse: "http://user:p@ss/word@\nproxy.example:8080"',
+                "email": "ops@alert.internal:8080",
+            }
+        )
+    )
+    assert "ss" not in ser_proxy_r and "word" not in ser_proxy_r, ser_proxy_r
+    assert "ops@alert.internal:8080" in ser_proxy_r, ser_proxy_r
+    compile(ser_proxy_r, "<repr>", "eval")
+    assert _redact_colab_secrets(ser_proxy_r) == ser_proxy_r
+
+    raw_proxy_j = _redact_colab_secrets(
+        json.dumps({"stderr": "http://user:p@ss/word@[::\n1]"})
+    )
+    assert "ss" not in raw_proxy_j and "word" not in raw_proxy_j, raw_proxy_j
+    assert json.loads(raw_proxy_j)["stderr"] == "http://[REDACTED]@[::1]"
+
+    for raw_q, leaks_q, keep_q, exp_mq in (
+        (
+            "wss://8080-m-s-abc123.prod.colab.dev/api/kernels/1234-5678/channels?\n"
+            "session_id=12345678-1234-1234-1234-12345\n"
+            "6789012&token=DUMMYWS1234567890\n"
+            "TAILWS987654321\n"
+            "accuracy: 0.91",
+            ("DUMMYWS", "TAILWS"),
+            "accuracy: 0.91",
+            {"accuracy": 0.91},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/contents/workspace/main.py?authuser=0&\n"
+            "session_id=12345678-1234-1234-1234-12345\n"
+            "6789012&colab-runtime-proxy-token=DUMMY1234567890\n"
+            "TAIL987654321\n"
+            "loss: 0.42",
+            ("DUMMY123", "TAIL987"),
+            "loss: 0.42",
+            {"loss": 0.42},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api?filter\n[a]=1&token=AAA111\nBBB222",
+            ("AAA111", "BBB222"),
+            "[REDACTED]",
+            {},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api?token=\n[REDACTED]&refresh_token=AAA111\nBBB222",
+            ("AAA111", "BBB222"),
+            "refresh_token=[REDACTED]",
+            {},
+        ),
+        (
+            "https://proxy.example/redirect?next=https://8080-m-s-abc.prod.colab.dev/api?token=AAA111\nBBB222\naccuracy: 0.85",
+            ("AAA111", "BBB222"),
+            "accuracy: 0.85",
+            {"accuracy": 0.85},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api?token=DUMMY123\nSIG=TAIL456&extra=ok\naccuracy: 0.91",
+            ("DUMMY123", "TAIL456"),
+            "&extra=ok",
+            {"accuracy": 0.91},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels?token=DUMMY123\ntrain_acc = 0.91\naccuracy: 0.91",
+            ("DUMMY123",),
+            "train_acc = 0.91",
+            {"accuracy": 0.91},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels?token=DUMMY123\nEpoch 1: accuracy: 0.91",
+            ("DUMMY123",),
+            "Epoch 1: accuracy: 0.91",
+            {},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels?token=DUMMY123\naccuracy:\t0.91",
+            ("DUMMY123",),
+            "accuracy:\t0.91",
+            {"accuracy": 0.91},
+        ),
+    ):
+        red_q = _redact_colab_secrets(raw_q)
+        for lk in leaks_q:
+            assert lk not in red_q, (raw_q, lk, red_q)
+        assert keep_q in red_q, (raw_q, red_q)
+        assert parse_metrics(red_q) == exp_mq, (raw_q, red_q, parse_metrics(red_q))
+        assert _redact_colab_secrets(red_q) == red_q
+        for ser_lbl, ser_in in (
+            ("json", json.dumps({"stderr": raw_q})),
+            ("json2", json.dumps(json.dumps({"stderr": raw_q}))),
+            ("repr", repr(raw_q)),
+        ):
+            ser_out = _redact_colab_secrets(ser_in)
+            for lk in leaks_q:
+                assert lk not in ser_out, (raw_q, ser_lbl, lk, ser_out)
+            assert _redact_colab_secrets(ser_out) == ser_out
+            if ser_lbl == "json":
+                dec = json.loads(ser_out)["stderr"]
+                assert keep_q in dec and parse_metrics(dec) == exp_mq
+            elif ser_lbl == "json2":
+                dec2 = json.loads(json.loads(ser_out))["stderr"]
+                assert keep_q in dec2 and parse_metrics(dec2) == exp_mq
+            else:
+                compile(ser_out, "<repr>", "eval")
+
+    # Literal `\\n` inside single-encoded JSON after quoted text MUST NOT swallow trailing text.
+    lit_j = _redact_colab_secrets(
+        json.dumps({"stderr": r'say "hi" https://host/api?token=AAA\nkeep_me'})
+    )
+    assert "AAA" not in lit_j and "keep_me" in lit_j, lit_j
+    assert json.loads(lit_j)["stderr"].endswith(r"\nkeep_me")
+
+    # Live Rich `Traceback(show_locals=True)` at 80-col & 40-col across raw, JSON, double-JSON, repr.
+    if real_colab and colab_shebang and Path(colab_shebang).is_file():
+        cp_rich_loc = subprocess.run(
+            [
+                colab_shebang,
+                "-c",
+                (
+                    "import io, json\n"
+                    "from rich.console import Console\n"
+                    "from rich.traceback import Traceback\n"
+                    "outs = []\n"
+                    "for cols in (80, 40):\n"
+                    "    buf = io.StringIO()\n"
+                    "    c = Console(file=buf, width=cols, force_terminal=False, color_system=None)\n"
+                    "    url = 'https://8080-m-s-abc123.prod.colab.dev/api/contents/workspace/main.py?authuser=0&colab-runtime-proxy-token=DUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIMEDUMMYRUNTIME'\n"
+                    "    try:\n"
+                    "        raise RuntimeError(f'401 Client Error: Unauthorized for url: {url}')\n"
+                    "    except Exception:\n"
+                    "        c.print(Traceback(show_locals=True))\n"
+                    "    outs.append(buf.getvalue())\n"
+                    "print(json.dumps(outs))\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        for tb_loc in json.loads(cp_rich_loc.stdout):
+            for ser_lbl, payload_loc in (
+                ("raw", tb_loc),
+                ("json", json.dumps({"stderr": tb_loc})),
+                ("json2", json.dumps(json.dumps({"stderr": tb_loc}))),
+                ("repr", repr(tb_loc)),
+            ):
+                red_loc = _redact_colab_secrets(payload_loc)
+                assert "DUMMYRUNTIME" not in red_loc and "RUNTIMEDUMMY" not in red_loc, (
+                    ser_lbl,
+                    red_loc[-400:],
+                )
+                assert _redact_colab_secrets(red_loc) == red_loc
+                if ser_lbl == "json":
+                    json.loads(red_loc)
+                elif ser_lbl == "json2":
+                    json.loads(json.loads(red_loc))
+                elif ser_lbl == "repr":
+                    compile(red_loc, "<repr>", "eval")

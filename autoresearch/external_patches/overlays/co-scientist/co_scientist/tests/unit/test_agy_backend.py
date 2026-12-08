@@ -4164,20 +4164,128 @@ def test_r13_p1_4_and_7_ascii_2xx_codes_and_nested_detail_six_path_parity(
             )
             assert res_b.text == "", (label, benign_detail, res_b)
 
-    # Non-error log `detail` on an actual FAILED payload MUST NOT turn a terminal failure into a 30s retry.
-    for log_detail in (
-        {"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
-        {"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
-        json.dumps({"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}),
+    # Non-error log `detail`/`error` on an actual FAILED payload MUST NOT turn a terminal failure into a 30s retry.
+    for log_payload in (
+        {"status": "FAILED", "detail": {"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}},
+        {"status": "FAILED", "detail": {"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}},
+        {"status": "FAILED", "detail": json.dumps({"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True})},
+        {"status": "FAILED", "detail": 'AGY_ERROR: {"level":"info","status":"RESOURCE_EXHAUSTED","code":429,"retryable":true}'},
+        {"status": "FAILED", "detail": 'AGY_ERROR: {"severity":"WARNING","status":"RESOURCE_EXHAUSTED","code":429}\nsomething failed'},
+        {"status": "FAILED", "detail": 'upstream log: {"level":"info","status":"RESOURCE_EXHAUSTED","code":429,"retryable":true}'},
+        {"status": "FAILED", "detail": [{"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}]},
+        {"status": "FAILED", "error": {"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}},
+        {"status": "FAILED", "error": {"status": "FAILED", "detail": {"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}}},
     ):
         with pytest.raises(CliBackendError) as exc_fail_log:
             provider.parse_outcome(
-                stdout=json.dumps({"status": "FAILED", "detail": log_detail}),
+                stdout=json.dumps(log_payload),
                 stderr="",
                 returncode=1,
                 capture_dir=cap_txt,
             )
         assert not isinstance(exc_fail_log.value, CliRetryableError), (
-            log_detail,
+            log_payload,
             str(exc_fail_log.value),
         )
+
+    # Nested non-error log inside FAILED detail dict, prefixed JSON with retryable=false,
+    # non-integer float code (200.5), zero-padded 429 ("0429"), and list-valued `detail`.
+    with pytest.raises(CliBackendError) as exc_nested_info:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "response": "",
+                    "detail": {
+                        "status": "FAILED",
+                        "detail": {
+                            "level": "info",
+                            "status": "RESOURCE_EXHAUSTED",
+                            "code": 429,
+                            "retryable": True,
+                        },
+                    },
+                }
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_nested_info.value, CliRetryableError), str(
+        exc_nested_info.value
+    )
+
+    with pytest.raises(CliBackendError) as exc_float_200_5:
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "code": 200.5}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_float_200_5.value, CliRetryableError), str(
+        exc_float_200_5.value
+    )
+
+    with pytest.raises(CliRetryableError) as exc_0429:
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "code": "0429"}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_0429.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_0429.value)
+
+    for obj_list_ret in (
+        {"response": "", "detail": [{"status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}]},
+        {"response": "", "detail": 'upstream error: {"status":"RESOURCE_EXHAUSTED","code":429,"retryable":true}'},
+    ):
+        raw_lr = json.dumps(obj_list_ret)
+        ev_lr = json.dumps({"event": "result", "result": obj_list_ret})
+        for label, cap, out in (
+            ("json-clean", cap_txt, raw_lr),
+            ("json-dirty", cap_txt, raw_lr + " cleanup"),
+            ("stream-clean", cap_stream, ev_lr),
+            ("stream-dirty", cap_stream, ev_lr + " cleanup"),
+            ("jmode-ev-clean", cap_txt, ev_lr),
+            ("jmode-ev-dirty", cap_txt, ev_lr + " cleanup"),
+        ):
+            with pytest.raises(CliRetryableError) as exc_lr:
+                provider.parse_outcome(
+                    stdout=out, stderr="", returncode=0, capture_dir=cap
+                )
+            assert (
+                backoff_seconds(1, str(exc_lr.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            ), (label, obj_list_ret, str(exc_lr.value))
+
+    for obj_list_term in (
+        {"response": "", "detail": [{"status": "INVALID_ARGUMENT", "code": 400, "retryable": False}]},
+        {"response": "", "detail": 'upstream error: {"status":"RESOURCE_EXHAUSTED","code":429,"retryable":false}'},
+    ):
+        raw_lt = json.dumps(obj_list_term)
+        for suffix in ("", " cleanup"):
+            with pytest.raises(CliBackendError) as exc_lt:
+                provider.parse_outcome(
+                    stdout=raw_lt + suffix,
+                    stderr="",
+                    returncode=0,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_lt.value, CliRetryableError), (
+                obj_list_term,
+                suffix,
+                str(exc_lt.value),
+            )
+
+    for benign_extra in (
+        [{"model": "gemini", "latency_ms": 10}],
+        'upstream log: {"level":"info","status":"RESOURCE_EXHAUSTED","code":429,"retryable":true}',
+    ):
+        res_be = provider.parse_outcome(
+            stdout=json.dumps({"response": "", "detail": benign_extra}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+        assert res_be.text == "", (benign_extra, res_be)
