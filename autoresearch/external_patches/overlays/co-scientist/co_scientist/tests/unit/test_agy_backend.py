@@ -3776,12 +3776,18 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
     ):
         _parse_4paths(rpc_obj, expect_retryable=want_retry)
 
-    # Guardrail: bare non-result JSON objects MUST NOT hijack dirty error extraction.
+    # Guardrail: bare non-result, non-error status (`OK`/`READY`), and response-only JSON
+    # objects MUST NOT hijack dirty error extraction.
     for non_result_tail in (
         '{"code":0,"ok":true}',
         '{"reason":"done"}',
         '{"code":500,"ok":false}',
         '{"status":"OK","code":0}',
+        '{"status":"OK","retryable":false}',
+        '{"status":"OK","reason":"healthcheck"}',
+        '{"status":"READY","code":1}',
+        '{"response":"hi","retryable":false}',
+        '{"response":"hi","reason":"max_tokens"}',
     ):
         with pytest.raises(CliRetryableError) as exc_hijack:
             provider.parse_outcome(
@@ -3849,3 +3855,37 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
             capture_dir=cap_r9,
         )
         assert ok_r11_9_warn.text == "fresh"
+
+        # Structured-error `event == "result"` without `status`/`error` keys (clean or dirty)
+        # MUST NOT be skipped in favor of earlier clean `429` or stale `SUCCESS`.
+        with pytest.raises(CliBackendError) as exc_r11_9_code_only:
+            provider.parse_outcome(
+                stdout=(
+                    '{"event":"result","result":{"status":"ERROR","error":{"code":429}}}\n'
+                    '{"event":"result","result":{"code":400,"retryable":false}} cleanup'
+                ),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_r9,
+            )
+        assert not isinstance(exc_r11_9_code_only.value, CliRetryableError)
+
+        for stale_prefix in (
+            '{"event":"result","result":{"status":"SUCCESS","response":"stale"}}\n',
+            '{"status":"SUCCESS","response":"stale"}\n',
+        ):
+            for tail_suffix in ("\n", " cleanup"):
+                with pytest.raises(CliBackendError) as exc_r11_9_stale_code:
+                    provider.parse_outcome(
+                        stdout=(
+                            stale_prefix
+                            + '{"event":"result","result":{"code":400,"message":"bad request"}}'
+                            + tail_suffix
+                        ),
+                        stderr="",
+                        returncode=0,
+                        capture_dir=cap_r9,
+                    )
+                assert not isinstance(
+                    exc_r11_9_stale_code.value, CliRetryableError
+                )

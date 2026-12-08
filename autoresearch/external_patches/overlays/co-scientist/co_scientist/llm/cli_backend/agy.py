@@ -273,6 +273,18 @@ def _append_active_meta_summary(detail: str, meta: dict[str, Any] | None) -> str
 _AGY_KNOWN_RESULT_STATUSES: frozenset[str] = frozenset(
     {"SUCCESS", "ERROR", "FAILED", "FAILURE", "TIMEOUT"}
 )
+_NON_ERROR_RESULT_STATUSES: frozenset[str] = frozenset(
+    {
+        "SUCCESS",
+        "SUCCEEDED",
+        "OK",
+        "READY",
+        "HEALTHY",
+        "DONE",
+        "COMPLETE",
+        "COMPLETED",
+    }
+)
 _ERROR_RESULT_STATUSES: frozenset[str] = frozenset(
     {
         "ERROR",
@@ -688,13 +700,16 @@ def _extract_agy_result_parts(
             and isinstance(obj.get("result"), dict)
             and "level" not in obj
             and "severity" not in obj
-            and _is_agy_result_payload(obj["result"])
             and _same_line_prefix_is_clean(stdout, start, tokens[:idx])
         ):
-            trailing = tokens[idx + 1 :]
-            if _same_line_tail_is_clean(stdout, end, trailing):
-                return obj["result"], stdout[:start], stdout[end:]
-            break
+            if _is_agy_result_payload(obj["result"]):
+                trailing = tokens[idx + 1 :]
+                if _same_line_tail_is_clean(stdout, end, trailing):
+                    return obj["result"], stdout[:start], stdout[end:]
+                return None, stdout, ""
+            err_meta, _diag, _diag_obj = _extract_error_result_payload_diag(obj)
+            if isinstance(err_meta, dict) and not _is_warning_only_err_meta(err_meta):
+                return None, stdout, ""
     if require_stream_result:
         return None, stdout, ""
     # 2. JSON mode: pick the last top-level valid `agy` result payload whose trailing
@@ -1409,9 +1424,14 @@ def _extract_error_result_diag(
     ).strip().lower()
     is_err_status = status_up in _ERROR_RESULT_STATUSES
     is_timeout_fin = fin_reason in ("print_timeout", "deadline_exceeded", "timeout")
+    has_non_empty_content = (
+        isinstance(target.get("response"), str)
+        and bool(target["response"].strip())
+    ) or target.get("structured_output") is not None
     has_structured_trigger = (
-        status_up != "SUCCESS"
+        status_up not in _NON_ERROR_RESULT_STATUSES
         and not _is_warning_only_err_meta(target)
+        and (bool(status_up) or not has_non_empty_content)
         and (from_result_event or _is_agy_result_payload(target))
         and (
             isinstance(target.get("retryable"), bool)
