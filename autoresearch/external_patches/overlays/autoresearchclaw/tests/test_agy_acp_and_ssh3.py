@@ -7987,3 +7987,203 @@ def test_r8_p1_colab_urllib3_rich80_port_cast_malformed_port_and_wrapped_unassig
         )
         is True
     )
+
+
+def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fqdn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 10 regressions for `R9-P1-1`, `R9-P1-3`, `R9-P1-4`, and `R9-P1-5`."""
+    import io
+
+    import requests
+    import urllib3
+    from rich.console import Console
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _AUTH_PROMPT_TOKENS,
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        _redact_proxy_url,
+        build_colab_cli_env,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    for k in (
+        "COLAB_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # R9-P1-1: Wrapped-URL and `Failed to parse:` redactors preserve separate training lines & ML metrics.
+    for metric_stdout in (
+        "TensorBoard: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "TensorBoard: http://localhost:6006/experiments/resnet50_imagenet_seed42/scalars\n"
+        "condition=bert@main accuracy: 0.81\n",
+        "Server: http://[::1]:8080/dashboard\ncondition=bert@main accuracy: 0.81\n",
+        "Failed to parse: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "Logs: http://user@example.com/run1\ncondition=bert@main accuracy: 0.81\n",
+    ):
+        red_m = _redact_colab_secrets(metric_stdout)
+        assert "\ncondition=bert@main accuracy: 0.81\n" in red_m, (metric_stdout, red_m)
+        assert parse_metrics(red_m) == {"bert@main/accuracy": 0.81, "accuracy": 0.81}, (
+            metric_stdout,
+            red_m,
+        )
+        assert _redact_colab_secrets(red_m) == red_m
+        if "user@" in metric_stdout:
+            assert "user@" not in red_m and "http://[REDACTED]@example.com/run1\n" in red_m
+        else:
+            assert red_m == metric_stdout
+
+    for untouched_stdout in (
+        "Dashboard: http://127.0.0.1:8080/experiments/resnet50_imagenet_seed42/scalars\n"
+        "author@example.com accuracy: 0.91\n",
+        "Failed to parse: 'invalid_float' in column 3\ncondition=bert@main accuracy: 0.81\n",
+        "TensorBoard: http://localhost:6006/\nrecall@10:0.81\n",
+        "Failed to parse: http://localhost:6006/ for author@example.com\n",
+    ):
+        assert _redact_colab_secrets(untouched_stdout) == untouched_stdout
+
+    # R9-P1-3: Multiline `/unassign/<ep>` masking preserves next-line transport exception classes & HTTP statuses.
+    for err_tok in (
+        "ProxyError",
+        "requests.exceptions.ProxyError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "ReadTimeout",
+        "SSLError",
+        "socks",
+        "gaierror",
+        "timeout",
+        "503",
+        "403",
+    ):
+        for err_tail in ("... 404 Not Found", "... : not found"):
+            diag = (
+                "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+                f"{err_tok}: {err_tail}"
+            )
+            assert _is_session_already_gone("s1", diag) is False, (err_tok, err_tail)
+            assert _is_session_already_gone("s1", diag.lower()) is False, (
+                err_tok,
+                err_tail,
+            )
+    assert (
+        _is_session_already_gone(
+            "s1",
+            "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc123\n"
+            "Proxy\nError: ... 404 Not Found",
+        )
+        is False
+    )
+    assert (
+        _is_session_already_gone(
+            "s1",
+            "Request: GET https://colab.research.google.com/tun/m/unassign/m-s-abc\n"
+            "def123: Not Found",
+        )
+        is True
+    )
+
+    # R9-P1-4: Real `requests`/`urllib3`/`rich` (widths 60 & 80) `Failed to parse:` errors with
+    # protocol-relative `//` and inline/space-wrapped passwords leak ZERO characters.
+    for live_url, secret_parts in (
+        ("//alice:demo@proxy.example:65536", ("alice:", "demo")),
+        ("http://alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
+        ("https://alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
+        ("socks5://alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
+        ("//alice:dry meadow@proxy.example:65536", ("alice:", "dry", "meadow")),
+    ):
+        captured: list[str] = []
+        for trigger in (
+            lambda u=live_url: urllib3.util.parse_url(u),
+            lambda u=live_url: requests.get(
+                "https://example.com", proxies={"https": u}, timeout=0.01
+            ),
+        ):
+            with pytest.raises(Exception) as exc_live:
+                trigger()
+            raw_msg = f"{type(exc_live.value).__name__}: {exc_live.value}"
+            captured.append(raw_msg)
+            for width in (60, 80):
+                buf = io.StringIO()
+                Console(
+                    file=buf, width=width, force_terminal=False, highlight=False
+                ).print(raw_msg)
+                captured.append(buf.getvalue())
+        for rendered in captured:
+            red_live = _redact_colab_secrets(rendered)
+            for part in secret_parts:
+                assert part not in red_live, (live_url, rendered, red_live)
+            assert "[REDACTED]@proxy.example:65536" in red_live, (
+                live_url,
+                rendered,
+                red_live,
+            )
+            assert _redact_colab_secrets(red_live) == red_live
+
+    # Consecutive `Failed to parse:` lines and trailing ML metrics stay isolated and redacted.
+    stacked_fp = (
+        "InvalidURL: Failed to parse: http://localhost:6006/\n"
+        "InvalidURL: Failed to parse: http://alice:dry \nmeadow@proxy.example:65536\n"
+        "condition=bert@main accuracy: 0.81\n"
+    )
+    red_stacked = _redact_colab_secrets(stacked_fp)
+    assert "alice:" not in red_stacked and "dry" not in red_stacked and "meadow" not in red_stacked
+    assert "http://localhost:6006/\n" in red_stacked
+    assert parse_metrics(red_stacked) == {"bert@main/accuracy": 0.81, "accuracy": 0.81}
+
+    # R9-P1-5: Trailing-dot DNS FQDNs (`proxy.example.` / `localhost.`) redact completely across
+    # `_redact_proxy_url`, `_redact_colab_secrets`, `build_colab_cli_env`, and `check_colab_available`.
+    auth_bin = tmp_path / "fake_colab_r9_fqdn"
+    auth_bin.write_text(
+        f"#!/bin/sh\necho '{_AUTH_PROMPT_TOKENS[0]}' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    auth_bin.chmod(0o755)
+    for fqdn_proxy, leak_parts in (
+        ("http://alice:demo/pass@proxy.example.:3128", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@proxy.example.:badport", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@proxy.example.:65536", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@proxy.example./", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@proxy.example./path", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@localhost.:3128", ("alice:", "demo", "/pass")),
+        ("http://alice:demo/pass@localhost./", ("alice:", "demo", "/pass")),
+        (
+            "http://alice:p@ss/word@proxy.example.:3128",
+            ("alice:", "p@ss", "ss/word", "/word"),
+        ),
+        (
+            "http://alice:p@ss/word@proxy.example./",
+            ("alice:", "p@ss", "ss/word", "/word"),
+        ),
+    ):
+        red_u = _redact_proxy_url(fqdn_proxy)
+        red_s = _redact_colab_secrets(f"ProxyError: {fqdn_proxy}")
+        for out in (red_u, red_s):
+            for leak in leak_parts:
+                assert leak not in out, (fqdn_proxy, out)
+            assert "[REDACTED]@" in out, (fqdn_proxy, out)
+            assert _redact_colab_secrets(out) == out
+
+        cfg_fqdn = ColabCliConfig(
+            colab_binary=str(auth_bin), proxy_url=fqdn_proxy, auto_proxy=False
+        )
+        try:
+            env_fqdn = build_colab_cli_env(cfg_fqdn)
+            red_env_p = _redact_proxy_url(env_fqdn["HTTPS_PROXY"])
+            for leak in leak_parts:
+                assert leak not in red_env_p, (fqdn_proxy, red_env_p)
+        except ValueError as exc_fqdn:
+            for leak in leak_parts:
+                assert leak not in str(exc_fqdn), (fqdn_proxy, str(exc_fqdn))
+
+        ok_fqdn, msg_fqdn = ColabCliSandbox.check_colab_available(cfg_fqdn)
+        assert ok_fqdn is False, (fqdn_proxy, msg_fqdn)
+        for leak in leak_parts:
+            assert leak not in msg_fqdn, (fqdn_proxy, msg_fqdn)

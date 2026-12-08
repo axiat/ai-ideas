@@ -120,7 +120,9 @@ _WEAK_HTTP_CODE_RE = re.compile(
     re.I,
 )
 _PLAIN_WARNING_PREFIX_RE = re.compile(r"^(?:WARNING|WARN)\s*:", re.I)
-_GENERIC_WRAPPER_STATUSES: frozenset[str] = frozenset({"error", "failed", "failure"})
+_GENERIC_WRAPPER_STATUSES: frozenset[str] = frozenset(
+    {"error", "failed", "failure", "timeout"}
+)
 _NON_ERROR_LOG_LEVELS: frozenset[str] = frozenset(
     {"trace", "debug", "info", "warn", "warning"}
 )
@@ -1278,11 +1280,22 @@ def _diag_obj_has_structured_err(
     """Return True iff *diag_obj* carries structured error fields beyond generic status/plain text."""
     if depth > 4 or not isinstance(diag_obj, dict):
         return False
-    for key in ("code", "reason", "retryable"):
-        if key in diag_obj and diag_obj[key] is not None:
+    if isinstance(diag_obj.get("retryable"), bool):
+        return True
+    for key in ("code", "reason"):
+        v = diag_obj.get(key)
+        if (
+            v is not None
+            and not isinstance(v, bool)
+            and (
+                (isinstance(v, str) and bool(v.strip()))
+                or isinstance(v, (int, float))
+                or (not isinstance(v, str) and bool(v))
+            )
+        ):
             return True
     status_norm = _norm_err_identity(diag_obj.get("status"))
-    if status_norm and status_norm not in ("success", *_GENERIC_WRAPPER_STATUSES, "timeout"):
+    if status_norm and status_norm not in ("success", *_GENERIC_WRAPPER_STATUSES):
         return True
     for nested_key in ("error", "detail"):
         val = diag_obj.get(nested_key)
@@ -1305,6 +1318,23 @@ def _diag_obj_has_structured_err(
     return False
 
 
+def _select_payload_err_meta(
+    base_err_meta: dict[str, Any] | None,
+    payload_err_meta: dict[str, Any] | None,
+    payload_diag_obj: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Suppress generic plain-text payload diagnostics when prior metadata sets `retryable:false`."""
+    if (
+        payload_err_meta is not None
+        and not _diag_obj_has_structured_err(payload_diag_obj)
+        and isinstance(base_err_meta, dict)
+        and base_err_meta.get("retryable") is False
+        and not _is_terminal_client_err_identity(payload_err_meta)
+    ):
+        return None
+    return payload_err_meta
+
+
 def _diag_obj_has_detail(diag_obj: dict[str, Any]) -> bool:
     """Return True iff *diag_obj* adds diagnostic detail beyond generic `status` / `finished_reason`."""
     for k, v in diag_obj.items():
@@ -1315,7 +1345,6 @@ def _diag_obj_has_detail(diag_obj: dict[str, Any]) -> bool:
                 "",
                 "success",
                 *_GENERIC_WRAPPER_STATUSES,
-                "timeout",
             ):
                 return True
             continue
@@ -1376,10 +1405,10 @@ def _extract_error_result_diag(
     return meta, json.dumps(diag_obj, sort_keys=True), diag_obj
 
 
-def _extract_error_result_payload(
+def _extract_error_result_payload_diag(
     obj: dict[str, Any],
-) -> tuple[dict[str, Any] | None, str]:
-    """Extract `(err_meta, sanitized_diag_json)` from a non-log error result JSON dict (never leaking `response`)."""
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """Extract `(err_meta, sanitized_diag_json, diag_obj)` from a non-log error result JSON dict."""
     if (
         not isinstance(obj, dict)
         or "level" in obj
@@ -1388,7 +1417,7 @@ def _extract_error_result_payload(
         or _is_non_error_json_log(obj)
         or _is_warning_only_err_meta(obj)
     ):
-        return None, ""
+        return None, "", {}
     target = obj
     if "event" in obj:
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
@@ -1400,12 +1429,17 @@ def _extract_error_result_payload(
                 or _is_non_error_json_log(target)
                 or _is_warning_only_err_meta(target)
             ):
-                return None, ""
+                return None, "", {}
         else:
-            return None, ""
-    meta, diag_json, _diag_obj = _extract_error_result_diag(
-        target, require_error_trigger=True
-    )
+            return None, "", {}
+    return _extract_error_result_diag(target, require_error_trigger=True)
+
+
+def _extract_error_result_payload(
+    obj: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """Extract `(err_meta, sanitized_diag_json)` from a non-log error result JSON dict (never leaking `response`)."""
+    meta, diag_json, _diag_obj = _extract_error_result_payload_diag(obj)
     return meta, diag_json
 
 
@@ -1571,7 +1605,8 @@ def _extract_stdout_error_meta(
             if include_stream_error_events and prefix_clean and is_error_event:
                 meta_cand = _extract_stream_error_event_meta(obj)
             elif not is_error_event and include_error_payloads and prefix_clean:
-                meta_cand, _diag = _extract_error_result_payload(obj)
+                meta_cand, _diag, diag_obj = _extract_error_result_payload_diag(obj)
+                meta_cand = _select_payload_err_meta(merged, meta_cand, diag_obj)
         if isinstance(meta_cand, dict) and not _is_warning_only_err_meta(meta_cand):
             merged = _merge_err_meta(merged, meta_cand)
     return merged
@@ -1978,7 +2013,6 @@ class AgyCliProvider(AgentCliProvider):
         payload, before_text, after_text = _extract_agy_result_parts(
             raw_stdout, require_stream_result=stream_json
         )
-        stderr_err_meta = _extract_agy_error_meta(raw_stderr, anchored=False)
         if payload is None:
             stdout_err_meta = _extract_stdout_error_meta(
                 raw_stdout,
@@ -2070,14 +2104,6 @@ class AgyCliProvider(AgentCliProvider):
             )
         else:
             payload_err_meta, payload_diag_str, payload_diag_obj = None, "", {}
-        if (
-            not _diag_obj_has_structured_err(payload_diag_obj)
-            and payload_err_meta is not None
-            and isinstance(stderr_err_meta, dict)
-            and stderr_err_meta.get("retryable") is False
-            and not _is_terminal_client_err_identity(payload_err_meta)
-        ):
-            payload_err_meta = None
 
         # Pre-check exit-0 failure triggers using ONLY `AGY_ERROR:` diagnostics
         # (never treating a recovered `stream-json` `event == "error"` as an exit-0 failure).
@@ -2088,7 +2114,10 @@ class AgyCliProvider(AgentCliProvider):
         agy_err_meta = _extract_agy_error_meta(
             raw_stderr, anchored=False, base=agy_err_meta
         )
-        agy_err_meta = _merge_err_meta(agy_err_meta, payload_err_meta)
+        effective_payload_err_meta = _select_payload_err_meta(
+            agy_err_meta, payload_err_meta, payload_diag_obj
+        )
+        agy_err_meta = _merge_err_meta(agy_err_meta, effective_payload_err_meta)
         agy_err_meta = _extract_stdout_error_meta(
             after_text, include_stream_error_events=False, base=agy_err_meta
         )
@@ -2152,7 +2181,10 @@ class AgyCliProvider(AgentCliProvider):
             agy_err_meta = _extract_agy_error_meta(
                 raw_stderr, anchored=False, base=agy_err_meta
             )
-            agy_err_meta = _merge_err_meta(agy_err_meta, payload_err_meta)
+            effective_payload_err_meta = _select_payload_err_meta(
+                agy_err_meta, payload_err_meta, payload_diag_obj
+            )
+            agy_err_meta = _merge_err_meta(agy_err_meta, effective_payload_err_meta)
             agy_err_meta = _extract_stdout_error_meta(
                 after_text, include_stream_error_events=True, base=agy_err_meta
             )
@@ -2203,9 +2235,11 @@ class AgyCliProvider(AgentCliProvider):
                 else ""
             )
             payload_superseded = bool(
-                payload_err_meta is not None
+                effective_payload_err_meta is not None
                 and agy_err_meta is not None
-                and _err_meta_identities_conflict(payload_err_meta, agy_err_meta)
+                and _err_meta_identities_conflict(
+                    effective_payload_err_meta, agy_err_meta
+                )
             )
             active_raw_error_str = (
                 "" if payload_superseded else (raw_error_str or payload_fallback_str)

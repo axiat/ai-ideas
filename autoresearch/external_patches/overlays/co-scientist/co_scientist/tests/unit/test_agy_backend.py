@@ -3343,3 +3343,157 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
         capture_dir=cap_stream,
     )
     assert out_stream_warn_status.text == "done"
+
+    # ------------------------------------------------------------------
+    # Round 10 regressions (R9-P1-6 & R9-P1-2):
+    #   - Bare `{"status":"TIMEOUT"}` acts as a generic wrapper status so preceding
+    #     structured transient/terminal error metadata survives intact.
+    #   - Preceding stdout `retryable:false` (JSON `AGY_ERROR:` & `stream-json`
+    #     `event == "error"`) and nested blank `code`/`reason` are never overridden
+    #     by generic plain-text payload diagnostics.
+    # ------------------------------------------------------------------
+    # R9-P1-6: bare `{"status":"TIMEOUT"}` preserves prior transient errors across JSON & stream-json
+    with pytest.raises(CliRetryableError) as exc_to_dl:
+        provider.parse_outcome(
+            stdout='{"status":"TIMEOUT"}',
+            stderr='AGY_ERROR: {"status":"DEADLINE_EXCEEDED"}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "DEADLINE_EXCEEDED" in str(exc_to_dl.value)
+
+    with pytest.raises(CliRetryableError) as exc_to_503:
+        provider.parse_outcome(
+            stdout='{"status":"TIMEOUT"}',
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","code":503}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "UNAVAILABLE" in str(exc_to_503.value)
+
+    with pytest.raises(CliRetryableError) as exc_to_429:
+        provider.parse_outcome(
+            stdout='AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n{"status":"TIMEOUT"}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(exc_to_429.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_to_429.value)
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"TIMEOUT"}',
+            stderr='AGY_ERROR: {"status":"UNAVAILABLE","retryable":true}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    with pytest.raises(CliRetryableError) as exc_stream_to_503:
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"error","status":"UNAVAILABLE","code":503}\n'
+                '{"event":"result","result":{"status":"TIMEOUT"}}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert "UNAVAILABLE" in str(exc_stream_to_503.value)
+
+    # R9-P1-6 terminal guardrails: INVALID_ARGUMENT message inside TIMEOUT, bare TIMEOUT without
+    # prior error, and TIMEOUT+print_timeout after transient stderr all remain terminal CliBackendError.
+    for to_term_out, to_term_err in (
+        (
+            '{"status":"TIMEOUT","message":"INVALID_ARGUMENT: timed out waiting for schema"}',
+            "",
+        ),
+        ('{"status":"TIMEOUT"}', ""),
+        (
+            '{"status":"TIMEOUT","finished_reason":"print_timeout"}',
+            'AGY_ERROR: {"status":"UNAVAILABLE","code":503}\n',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_to_term:
+            provider.parse_outcome(
+                stdout=to_term_out,
+                stderr=to_term_err,
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_to_term.value, CliRetryableError), (
+            to_term_out,
+            to_term_err,
+            str(exc_to_term.value),
+        )
+
+    # R9-P1-2: stdout `before_text` `retryable:false` (JSON & stream-json, clean & trailing-line)
+    # and nested blank/non-structured `code`/`reason`/`retryable` must stay terminal CliBackendError.
+    for suffix in ("", "\nfailed to clean up child process\n"):
+        for r9_2_out, r9_2_err, r9_2_cap in (
+            (
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n'
+                '{"status":"ERROR","message":"HTTP 429 Too Many Requests"}' + suffix,
+                "",
+                cap_txt,
+            ),
+            (
+                '{"event":"error","status":"ERROR","retryable":false}\n'
+                '{"event":"result","result":{"status":"ERROR","message":"HTTP 429 Too Many Requests"}}'
+                + suffix,
+                "",
+                cap_stream,
+            ),
+            (
+                'AGY_ERROR: {"status":"UNAVAILABLE","retryable":false}\n'
+                '{"status":"TIMEOUT","finished_reason":"deadline_exceeded"}' + suffix,
+                "",
+                cap_txt,
+            ),
+            (
+                'AGY_ERROR: {"status":"UNAVAILABLE","retryable":false}\n'
+                '{"status":"ERROR","finished_reason":"deadline_exceeded"}' + suffix,
+                "",
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","error":{"code":"","message":"HTTP 429 Too Many Requests"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","error":{"reason":" ","message":"HTTP 429 Too Many Requests"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+            (
+                '{"status":"ERROR","error":{"code":false,"retryable":"true","message":"HTTP 429 Too Many Requests"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                cap_txt,
+            ),
+        ):
+            with pytest.raises(CliBackendError) as exc_r9_2:
+                provider.parse_outcome(
+                    stdout=r9_2_out,
+                    stderr=r9_2_err,
+                    returncode=1,
+                    capture_dir=r9_2_cap,
+                )
+            assert not isinstance(exc_r9_2.value, CliRetryableError), (
+                r9_2_out,
+                r9_2_err,
+                str(exc_r9_2.value),
+            )
+
+    # Structured `code: 429` inside nested `error` still overrides generic stderr `retryable:false`.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":{"code":429,"message":"HTTP 429 Too Many Requests"}}',
+            stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
