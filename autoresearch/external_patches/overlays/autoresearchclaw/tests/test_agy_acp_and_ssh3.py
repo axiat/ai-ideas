@@ -8272,3 +8272,372 @@ def test_r9_p1_colab_complete_url_guard_unassign_protocol_relative_spaces_and_fq
         assert ok_fqdn is False, (fqdn_proxy, msg_fqdn)
         for leak in leak_parts:
             assert leak not in msg_fqdn, (fqdn_proxy, msg_fqdn)
+
+
+def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 11 regressions for `R10-P1-1`, `R10-P1-2`, `R10-P1-3`, and `R10-P1-4`."""
+    import io
+    import subprocess
+
+    import requests
+    import urllib3
+    from rich.console import Console
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _is_friendly_name_not_found,
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        build_colab_cli_env,
+        resolve_colab_binary,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    for k in (
+        "COLAB_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+        "PY_COLORS",
+        "TTY_COMPATIBLE",
+        "GITHUB_ACTIONS",
+        "NO_COLOR",
+        "_TYPER_FORCE_DISABLE_TERMINAL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # R10-P1-1: Email usernames, single-label `:port`, 3-line `:port`, `=`-containing wrapped passwords,
+    # and `@` + dotted/slash/port-like password substrings MUST redact completely without leaking.
+    r10_p1_1_cases = (
+        (
+            "InvalidURL: Failed to parse: \nhttp://user@example.org:"
+            + ("0123456789abcdef" * 3)
+            + "\n0123456789abcdef@proxy.example:65536",
+            ("user@example.org", "0123456789abcdef"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user@example.org:my secret@proxy.example:65536",
+            ("user@example.org", "my secret"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://user@example.org:secret\npass@proxy.example",
+            ("user@example.org", "secret", "pass"),
+            "[REDACTED]@proxy.example",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user@example.org:secret\npass@proxy.example",
+            ("user@example.org", "secret", "pass"),
+            "[REDACTED]@proxy.example",
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttp://"
+            + ("a" * 67)
+            + ":12345\n6789secret_pw@proxy:80800",
+            ("aaaa", "12345", "6789secret_pw"),
+            "[REDACTED]@proxy:80800",
+        ),
+        (
+            "http://user:1234\n5678@proxy:8080",
+            ("user:", "1234", "5678"),
+            "[REDACTED]@proxy:8080",
+        ),
+        (
+            "http://user:p@ss\nword@proxy:8080",
+            ("user:", "p@ss", "word"),
+            "[REDACTED]@proxy:8080",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:1234 pass@proxy:80800",
+            ("user:", "1234", "pass"),
+            "[REDACTED]@proxy:80800",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss word@proxy:80800",
+            ("user:", "p@ss", "word"),
+            "[REDACTED]@proxy:80800",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://alice:mellow delta=fox@proxy:65536",
+            ("alice:", "mellow", "delta=fox"),
+            "[REDACTED]@proxy:65536",
+        ),
+        (
+            "http://user:1234\ntail@proxy.corp.local\n:8080",
+            ("user:", "1234", "tail"),
+            "[REDACTED]@proxy.corp.local:8080",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:1234\ntail@proxy.corp.local\n:8080",
+            ("user:", "1234", "tail"),
+            "[REDACTED]@proxy.corp.local:8080",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss\ntail@proxy.corp.local\n:8080",
+            ("user:", "p@ss", "tail"),
+            "[REDACTED]@proxy.corp.local:8080",
+        ),
+        (
+            "http://user:p@ss\ntok=123@proxy.corp.local:8080",
+            ("user:", "p@ss", "tok=123"),
+            "[REDACTED]@proxy.corp.local:8080",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss\ntok=123@proxy.corp.local:8080",
+            ("user:", "p@ss", "tok=123"),
+            "[REDACTED]@proxy.corp.local:8080",
+        ),
+        (
+            "http://user:abc\ndef=@proxy.corp.local",
+            ("user:", "abc", "def="),
+            "[REDACTED]@proxy.corp.local",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:abc\ndef=@proxy.corp.local",
+            ("user:", "abc", "def="),
+            "[REDACTED]@proxy.corp.local",
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttp://user:p@ss.1/foo_long_secret\n1234@proxy.example:65536",
+            ("user:", "p@ss", "foo_long_secret", "1234"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://user:p@ss.1/foo_long_secret\n1234@proxy.example:65536",
+            ("user:", "p@ss", "foo_long_secret", "1234"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttp://user:p@a.b:12\nsecret@proxy.example:65536",
+            ("user:", "p@a", "a.b:12", "secret"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://user:p@a.b:12\nsecret@proxy.example:65536",
+            ("user:", "p@a", "a.b:12", "secret"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+        (
+            "http://user:p@a.b:12/secret\n1234@proxy.example:65536",
+            ("user:", "p@a", "a.b:12", "secret", "1234"),
+            "[REDACTED]@proxy.example:65536",
+        ),
+    )
+    for raw_p1, secret_toks, expected_marker in r10_p1_1_cases:
+        red_p1 = _redact_colab_secrets(raw_p1)
+        for tok in secret_toks:
+            assert tok not in red_p1, (raw_p1, tok, red_p1)
+        assert expected_marker in red_p1, (raw_p1, red_p1)
+        assert _redact_colab_secrets(red_p1) == red_p1
+
+    # ML metrics and benign emails stay untouched alongside single-label and dotted proxy hosts.
+    for untouched_p1 in (
+        "TensorBoard: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
+        "TensorBoard: http://localhost:6006/\nrecall@10:0.81\n",
+        "TensorBoard: http://localhost:6006/\nval_loss=0.42@epoch3\n",
+        "http://proxy.corp.local:8080\nalice@example.com",
+        "Failed to parse: http://proxy.corp.local:8080\nalice@example.com",
+        "http://proxy:8080\nalice@example.com",
+        "http://proxy:8080\nrecall@10:0.81",
+        "Failed to parse: http://localhost:6006/\nauthor=alice@example.com\n",
+    ):
+        assert _redact_colab_secrets(untouched_p1) == untouched_p1
+    mixed_p1 = (
+        "InvalidURL: Failed to parse: http://user:1234 pass@proxy:80800\n"
+        "condition=bert@main accuracy: 0.81\n"
+    )
+    red_mixed_p1 = _redact_colab_secrets(mixed_p1)
+    assert "user:" not in red_mixed_p1 and "1234" not in red_mixed_p1 and "pass" not in red_mixed_p1
+    assert parse_metrics(red_mixed_p1) == {"bert@main/accuracy": 0.81, "accuracy": 0.81}
+
+    # R10-P1-2: Nested `requests`/`urllib3` `repr(...)` and punctuated endings strip all trailing affixes.
+    for raw_p2, secret_toks in (
+        (
+            "InvalidURL(LocationParseError('Failed to parse: http://user:1234 pass@proxy.corp.local:80800'))",
+            ("user:", "1234", "pass"),
+        ),
+        (
+            "InvalidURL(LocationParseError('Failed to parse: http://user:p@ss word@proxy.corp.local:80800'))",
+            ("user:", "p@ss", "word"),
+        ),
+        (
+            "InvalidURL(LocationParseError('Failed to parse: //user:1234 pass@proxy.corp.local:80800'))",
+            ("user:", "1234", "pass"),
+        ),
+        (
+            "(InvalidURL(LocationParseError('Failed to parse: http://user:1234 pass@proxy.corp.local:80800')), 'extra')",
+            ("user:", "1234", "pass"),
+        ),
+        (
+            "LocationParseError('Failed to parse: http://user:1234 pass@proxy.corp.local:80800', extra=1)",
+            ("user:", "1234", "pass"),
+        ),
+        (
+            "Failed to parse: http://user:1234 pass@proxy.corp.local:80800).",
+            ("user:", "1234", "pass"),
+        ),
+    ):
+        red_p2 = _redact_colab_secrets(raw_p2)
+        for tok in secret_toks:
+            assert tok not in red_p2, (raw_p2, tok, red_p2)
+        assert "[REDACTED]@proxy.corp.local:80800" in red_p2, (raw_p2, red_p2)
+        assert _redact_colab_secrets(red_p2) == red_p2
+
+    # R10-P1-3: `urllib3 2.8.0` sibling `LocationParseError` templates (raw, `repr`, and Rich-wrapped).
+    for live_u3_url, secret_toks in (
+        ("http://user:my pass", ("user:", "my pass")),
+        ("http://user:a'b c", ("user:", "a'b c")),
+        ("http://user:a'b\"c d", ("user:", "a'b")),
+        ("http://secret%00tok", ("secret%00tok",)),
+        ("http://sec'ret%00tok", ("sec'ret%00tok",)),
+        ("http://user_é_bad", ("user_é_bad",)),
+        ("http://sec'ret_é_bad", ("sec'ret_é_bad",)),
+        ("http://user:secret%zz", ("user:", "secret%zz")),
+    ):
+        with pytest.raises(Exception) as exc_u3:
+            urllib3.util.parse_url(live_u3_url)
+        ie_u3 = requests.exceptions.InvalidURL(exc_u3.value)
+        variants = [
+            f"{type(exc_u3.value).__name__}: {exc_u3.value}",
+            repr(exc_u3.value),
+            f"InvalidURL: {ie_u3}",
+            repr(ie_u3),
+        ]
+        for width in (40, 60, 80):
+            buf = io.StringIO()
+            Console(file=buf, width=width, force_terminal=False, highlight=False).print(
+                f"InvalidURL: {ie_u3}"
+            )
+            variants.append(buf.getvalue())
+        for raw_u3 in variants:
+            red_u3 = _redact_colab_secrets(raw_u3)
+            for tok in secret_toks:
+                assert tok not in red_u3, (live_u3_url, raw_u3, red_u3)
+            assert "[REDACTED]" in red_u3, (live_u3_url, raw_u3, red_u3)
+            assert _redact_colab_secrets(red_u3) == red_u3
+
+    # R10-P1-4: Forced ANSI env vars suppressed in `build_colab_cli_env`, and CSI/OSC-8 ANSI stripped
+    # before redaction and `_is_session_already_gone`.
+    for ansi_raw, secret_toks in (
+        (
+            "\x1b[1;91mInvalidURL: \x1b[0mFailed to parse: \x1b[4;94mhttp://alice:demopass@proxy.example:65536\x1b[0m",
+            ("alice:", "demopass"),
+        ),
+        (
+            "InvalidURL: Failed to parse: \x1b[32m'secret%:8080'\x1b[0m is not a valid host or port",
+            ("secret%",),
+        ),
+        (
+            "\x1b]8;;http://alice:demopass@proxy.example:65536\x1b\\"
+            "http://alice:demopass@proxy.example:65536\x1b]8;;\x1b\\",
+            ("alice:", "demopass"),
+        ),
+        (
+            "\x1b]8;;http://alice:demopass@proxy.example:65536\x07"
+            "http://alice:demopass@proxy.example:65536\x1b]8;;\x07",
+            ("alice:", "demopass"),
+        ),
+    ):
+        red_ansi = _redact_colab_secrets(ansi_raw)
+        assert "\x1b" not in red_ansi, (ansi_raw, red_ansi)
+        for tok in secret_toks:
+            assert tok not in red_ansi, (ansi_raw, tok, red_ansi)
+        assert "[REDACTED]" in red_ansi
+        assert _redact_colab_secrets(red_ansi) == red_ansi
+
+    assert (
+        _is_session_already_gone(
+            "m-s-abc123def456",
+            "\x1b[4;94mhttps://colab.research.google.com/tun/m/unassign/m-s-abc123def456:\x1b[0m Not Found",
+        )
+        is True
+    )
+    assert (
+        _is_session_already_gone(
+            "m-s-abc123def456",
+            "\x1b[1;91mProxyError\x1b[0m: \x1b[4;94mhttps://colab.research.google.com/tun/m/unassign/m-s-abc123def456:\x1b[0m Not Found",
+        )
+        is False
+    )
+    assert (
+        _is_friendly_name_not_found(
+            "rc-demo", "\x1b[1;31mSession 'rc-demo' not found\x1b[0m"
+        )
+        is True
+    )
+
+    for color_key, color_val in (
+        ("GITHUB_ACTIONS", "true"),
+        ("FORCE_COLOR", "1"),
+        ("CLICOLOR_FORCE", "1"),
+        ("PY_COLORS", "1"),
+        ("TTY_COMPATIBLE", "1"),
+    ):
+        with monkeypatch.context() as mp_c:
+            mp_c.setenv("TERM", "xterm-256color")
+            mp_c.setenv(color_key, color_val)
+            env_c = build_colab_cli_env(ColabCliConfig(auto_proxy=False))
+            assert env_c.get("NO_COLOR") == "1"
+            assert env_c.get("_TYPER_FORCE_DISABLE_TERMINAL") == "1"
+            for popped in ("FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS", "TTY_COMPATIBLE"):
+                assert popped not in env_c
+            env_explicit = build_colab_cli_env(
+                ColabCliConfig(proxy_url="http://127.0.0.1:7897", auto_proxy=False)
+            )
+            assert env_explicit.get("NO_COLOR") == "1"
+            assert env_explicit.get("_TYPER_FORCE_DISABLE_TERMINAL") == "1"
+            for popped in ("FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS", "TTY_COMPATIBLE"):
+                assert popped not in env_explicit
+
+    # Live `colab` CLI end-to-end verification (when installed) under forced ANSI vars and `COLUMNS=80`.
+    real_colab = resolve_colab_binary("colab")
+    if real_colab:
+        for proxy_val, leak_toks in (
+            (
+                "http://user@example.org:" + ("0123456789abcdef" * 4) + "@proxy.example:65536",
+                ("user@example.org", "0123456789abcdef"),
+            ),
+            (
+                "http://" + ("a" * 67) + ":123456789secret_pw@proxy:80800",
+                ("aaaa", "123456789secret_pw"),
+            ),
+        ):
+            for color_key, color_val in (
+                ("GITHUB_ACTIONS", "true"),
+                ("FORCE_COLOR", "1"),
+                ("PY_COLORS", "1"),
+                ("TTY_COMPATIBLE", "1"),
+            ):
+                with monkeypatch.context() as mp_live:
+                    mp_live.setenv("TERM", "xterm-256color")
+                    mp_live.setenv("COLUMNS", "80")
+                    mp_live.setenv("HTTPS_PROXY", proxy_val)
+                    mp_live.setenv("HTTP_PROXY", proxy_val)
+                    mp_live.setenv(color_key, color_val)
+                    live_env = build_colab_cli_env(
+                        ColabCliConfig(colab_binary=real_colab, auto_proxy=False)
+                    )
+                    cp_live = subprocess.run(
+                        [real_colab, "--auth", "oauth2", "sessions"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=live_env,
+                        timeout=20,
+                        check=False,
+                    )
+                    raw_live = f"{cp_live.stdout}\n{cp_live.stderr}".strip()
+                    assert "\x1b" not in raw_live, (color_key, proxy_val, raw_live[-300:])
+                    red_live = _redact_colab_secrets(raw_live)
+                    for tok in leak_toks:
+                        assert tok not in red_live, (color_key, proxy_val, tok, red_live[-300:])
+                    assert _redact_colab_secrets(red_live) == red_live

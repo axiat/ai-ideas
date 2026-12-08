@@ -3520,15 +3520,98 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 str(exc_r9_2.value),
             )
 
-    # Structured `code: 429` or structured embedded `AGY_ERROR:` JSON still overrides generic stderr `retryable:false`.
-    for struct_override_out in (
-        '{"status":"ERROR","error":{"code":429,"message":"HTTP 429 Too Many Requests"}}',
-        '{"status":"ERROR","error":"AGY_ERROR: {\\"status\\":\\"UNAVAILABLE\\",\\"retryable\\":true}"}',
-    ):
+    # R10-P1-5: `payload is None` (trailing cleanup prose) and `payload is not None` (clean stdout)
+    # MUST preserve identical bidirectional precedence for structured overrides and multi-error stdout.
+    for suffix in ("", "\nfailed to clean up child process\n"):
+        # Structured `code: 429` or structured embedded `AGY_ERROR:` JSON overrides generic stderr `retryable:false`.
+        for struct_override_out, expect_rate_limit_30s in (
+            ('{"status":"ERROR","error":{"code":429}}' + suffix, True),
+            (
+                '{"status":"ERROR","error":{"code":429,"message":"HTTP 429 Too Many Requests"}}'
+                + suffix,
+                True,
+            ),
+            (
+                '{"status":"ERROR","error":"AGY_ERROR: {\\"status\\":\\"UNAVAILABLE\\",\\"retryable\\":true}"}'
+                + suffix,
+                False,
+            ),
+            (
+                '{"status":"ERROR","detail":"HTTP 400 Bad Request"}\n'
+                '{"status":"ERROR","error":{"code":429}}' + suffix,
+                True,
+            ),
+        ):
+            with pytest.raises(CliRetryableError) as exc_r10_retry:
+                provider.parse_outcome(
+                    stdout=struct_override_out,
+                    stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            if expect_rate_limit_30s:
+                assert (
+                    backoff_seconds(
+                        1, str(exc_r10_retry.value), CliRetryPolicy(), jitter=1
+                    )
+                    == 30.0
+                ), (struct_override_out, str(exc_r10_retry.value))
+
+        # Terminal structured error payload (400 INVALID_ARGUMENT) overrides transient stderr `UNAVAILABLE`,
+        # including multi-error-payload stdout with an earlier plain-text 429 payload, AND trailing
+        # `AGY_ERROR: retryable:false` in `after_err_payload` overrides an earlier structured 429 payload.
+        for term_parity_out, term_parity_err in (
+            (
+                '{"status":"ERROR","error":{"code":400,"status":"INVALID_ARGUMENT"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"UNAVAILABLE"}\n',
+            ),
+            (
+                '{"status":"ERROR","detail":"HTTP 429 Too Many Requests"}\n'
+                '{"status":"ERROR","error":{"code":400,"status":"INVALID_ARGUMENT"}}'
+                + suffix,
+                'AGY_ERROR: {"status":"UNAVAILABLE"}\n',
+            ),
+            (
+                '{"status":"ERROR","detail":"HTTP 429 Too Many Requests"}\n'
+                '{"status":"ERROR","detail":"HTTP 503 Service Unavailable"}' + suffix,
+                'AGY_ERROR: {"status":"ERROR","retryable":false}\n',
+            ),
+            (
+                '{"status":"ERROR","error":{"code":429}}\n'
+                'AGY_ERROR: {"status":"ERROR","retryable":false}' + suffix,
+                "",
+            ),
+        ):
+            with pytest.raises(CliBackendError) as exc_r10_term:
+                provider.parse_outcome(
+                    stdout=term_parity_out,
+                    stderr=term_parity_err,
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_r10_term.value, CliRetryableError), (
+                term_parity_out,
+                term_parity_err,
+                str(exc_r10_term.value),
+            )
+
+    # Stream-json parity when trailing same-line prose forces `payload is None`.
+    for stream_suffix in ("", " trailing cleanup prose\n"):
         with pytest.raises(CliRetryableError):
             provider.parse_outcome(
-                stdout=struct_override_out,
+                stdout='{"event":"result","result":{"status":"ERROR","error":{"code":429}}}'
+                + stream_suffix,
                 stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
                 returncode=1,
-                capture_dir=cap_txt,
+                capture_dir=cap_stream,
             )
+        with pytest.raises(CliBackendError) as exc_r10_stream_term:
+            provider.parse_outcome(
+                stdout='{"event":"result","result":{"status":"ERROR","error":{"code":400,"status":"INVALID_ARGUMENT"}}}'
+                + stream_suffix,
+                stderr='AGY_ERROR: {"status":"UNAVAILABLE"}\n',
+                returncode=1,
+                capture_dir=cap_stream,
+            )
+        assert not isinstance(exc_r10_stream_term.value, CliRetryableError)

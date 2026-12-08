@@ -346,11 +346,30 @@ _SINGLE_LABEL_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
 _URLLIB3_INVALID_HOST_PORT_RE = re.compile(
     r"Failed\s+to\s+parse:\s*(?:"
     r"'(?!\[REDACTED\]')(?:[^'\\]++|\\.)*+'"
     r'|"(?!\[REDACTED\]")(?:[^"\\]++|\\.)*+"'
-    r")\s+is\s+not\s+a\s+valid\s+host\s+or\s+port",
+    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
+    r")\s+is\s+not\s+a\s+valid\s+host(\s+or\s+port)?",
+    re.IGNORECASE | re.DOTALL,
+)
+_URLLIB3_INVALID_HOST_CHAR_RE = re.compile(
+    r"Failed\s+to\s+parse:\s*Host\s+(?:"
+    r"'(?!\[REDACTED\]')(?:[^'\\]++|\\.)*+'"
+    r'|"(?!\[REDACTED\]")(?:[^"\\]++|\\.)*+"'
+    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
+    r")(\s+contains\s+invalid(?:\s+percent-\s*encoded\s+control)?\s+character)",
+    re.IGNORECASE | re.DOTALL,
+)
+_URLLIB3_INVALID_IDNA_LABEL_RE = re.compile(
+    r"Failed\s+to\s+parse:\s*Name\s+(?:"
+    r"'(?!\[REDACTED\]')(?:(?!Failed\s+to\s+parse:).)*?'"
+    r"|\\'(?!\[REDACTED\]\\')(?:(?!Failed\s+to\s+parse:).)*?\\'"
+    r")\s+is\s+not\s+a\s+valid\s+IDNA\s+label",
     re.IGNORECASE | re.DOTALL,
 )
 _PORT_CAST_ERR_RE = re.compile(
@@ -932,7 +951,7 @@ def _redact_proxy_url_core(raw: str) -> str:
     if "@" in authority:
         userinfo, _sep, hostport = authority.rpartition("@")
         if userinfo and userinfo != "[REDACTED]":
-            if not _HOST_WITH_PORT_RE.match(hostport) and "@" in rest[auth_end:]:
+            if "@" in rest[auth_end:]:
                 tail_ats = [
                     idx for idx in range(auth_end, len(rest)) if rest[idx] == "@"
                 ]
@@ -941,22 +960,27 @@ def _redact_proxy_url_core(raw: str) -> str:
                     if ":" not in cand_userinfo:
                         continue
                     after_first_at = cand_userinfo[len(userinfo) + 1 :]
-                    if _matches_proxy_host_port(
-                        _cand_host_after_at(rest, at_pos), after_first_at, hostport
-                    ):
-                        return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-                for at_pos in reversed(tail_ats):
-                    cand_userinfo = rest[:at_pos]
-                    if ":" not in cand_userinfo:
-                        continue
-                    after_first_at = cand_userinfo[len(userinfo) + 1 :]
-                    if _is_query_or_frag_email_userinfo(after_first_at, hostport):
-                        continue
                     cand_host = _cand_host_after_at(rest, at_pos)
-                    if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(
-                        cand_host
-                    ):
+                    if _HOST_WITH_PORT_RE.match(hostport):
+                        if _is_query_or_frag_email_userinfo(
+                            after_first_at, hostport
+                        ) or not _is_explicit_proxy_hostport(cand_host):
+                            continue
+                    if _matches_proxy_host_port(cand_host, after_first_at, hostport):
                         return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+                if not _HOST_WITH_PORT_RE.match(hostport):
+                    for at_pos in reversed(tail_ats):
+                        cand_userinfo = rest[:at_pos]
+                        if ":" not in cand_userinfo:
+                            continue
+                        after_first_at = cand_userinfo[len(userinfo) + 1 :]
+                        if _is_query_or_frag_email_userinfo(after_first_at, hostport):
+                            continue
+                        cand_host = _cand_host_after_at(rest, at_pos)
+                        if _HOST_LIKE_RE.match(
+                            cand_host
+                        ) or _SINGLE_LABEL_HOST_RE.match(cand_host):
+                            return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
             return f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
     elif "@" in rest:
         # Two-pass fallback for unescaped `/`, `?`, or `#` inside proxy userinfo before `@host[:port]`.
@@ -997,12 +1021,8 @@ def _strip_url_candidate_affixes(token: str) -> tuple[str, str, str, str]:
     elif inner and inner[0] in ("'", '"'):
         quote_l = inner[0]
         inner = inner[1:]
-    core = inner.rstrip(".,:;!?")
+    core = inner.rstrip(".,:;!?)>'\"")
     trail = inner[len(core) :]
-    if not trail and core[-1:] in (")", ">"):
-        core_no_close = core.rstrip(")>")
-        trail = core[len(core_no_close) :]
-        core = core_no_close
     return quote_l, core, trail, quote_r
 
 
@@ -1018,6 +1038,30 @@ def _join_url_parts(segs: Sequence[str], seps: Sequence[str], count: int) -> str
     return "".join(out)
 
 
+def _is_explicit_proxy_hostport(cand_host: str) -> bool:
+    """Return True iff *cand_host* is an explicit proxy `host:port` (never portless host/email/metric)."""
+    if not cand_host or ":" not in cand_host:
+        return False
+    if _DOTTED_HOSTPORT_RE.match(cand_host):
+        return True
+    if cand_host.startswith("[") and _HOST_WITH_PORT_RE.match(cand_host):
+        return True
+    if not _HOST_WITH_ANY_PORT_RE.match(cand_host):
+        return False
+    host_part, port_part = cand_host.rsplit(":", 1)
+    if (
+        "." in host_part
+        or host_part.startswith("[")
+        or host_part.rstrip(".").lower() == "localhost"
+    ):
+        return True
+    return bool(
+        port_part.isdigit()
+        and _SINGLE_LABEL_HOST_RE.match(host_part)
+        and not host_part.rstrip(".").isdigit()
+    )
+
+
 def _joined_ends_with_explicit_proxy_hostport(joined_core: str) -> bool:
     """Return True iff *joined_core* ends in an explicit proxy `@host:port` (never portless host/email/metric)."""
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
@@ -1028,20 +1072,7 @@ def _joined_ends_with_explicit_proxy_hostport(joined_core: str) -> bool:
     if at_pos == -1:
         return False
     cand_host = _cand_host_after_at(rest, at_pos)
-    if not cand_host or ":" not in cand_host:
-        return False
-    if _DOTTED_HOSTPORT_RE.match(cand_host):
-        return True
-    if cand_host.startswith("[") and _HOST_WITH_PORT_RE.match(cand_host):
-        return True
-    if not _HOST_WITH_ANY_PORT_RE.match(cand_host):
-        return False
-    host_part, _port_part = cand_host.rsplit(":", 1)
-    if not (
-        "." in host_part
-        or host_part.startswith("[")
-        or host_part.rstrip(".").lower() == "localhost"
-    ):
+    if not _is_explicit_proxy_hostport(cand_host):
         return False
     auth_end = len(rest)
     for delim in ("/", "?", "#"):
@@ -1051,11 +1082,71 @@ def _joined_ends_with_explicit_proxy_hostport(joined_core: str) -> bool:
     return _matches_proxy_host_port(cand_host, rest[:at_pos], rest[:auth_end])
 
 
-def _has_forbidden_continuation_token(segs: Sequence[str]) -> bool:
+def _joined_ends_with_portless_dotted_proxy(joined_core: str) -> bool:
+    """Return True iff *joined_core* ends in a portless dotted/localhost/IPv6 `@host`."""
+    m_pfx = _PROXY_SCHEME_PREFIX_RE.match(joined_core)
+    if m_pfx is None:
+        return False
+    rest = joined_core[m_pfx.end() :]
+    at_pos = rest.rfind("@")
+    if at_pos == -1:
+        return False
+    cand_host = _cand_host_after_at(rest, at_pos)
+    return bool(cand_host and ":" not in cand_host and _HOST_LIKE_RE.match(cand_host))
+
+
+def _split_continuation_words(
+    segs: Sequence[str], seps: Sequence[str] | None = None
+) -> list[str]:
+    """Collapse newline-wrapped continuation segments into space-separated words."""
+    if not segs:
+        return []
+    if seps is None:
+        return ["".join(segs)]
+    words: list[str] = [segs[0]]
+    for idx in range(len(segs) - 1):
+        sep = seps[idx] if idx < len(seps) else ""
+        if " " in sep or "\t" in sep:
+            words.append(segs[idx + 1])
+        else:
+            words[-1] += segs[idx + 1]
+    return words
+
+
+def _is_forbidden_kv_token(word: str) -> bool:
+    """Return True iff *word* is a KV metric/config token (not a `=`-containing proxy password tail)."""
+    if not _KV_TOKEN_RE.match(word):
+        return False
+    _ql, core, _tr, _qr = _strip_url_candidate_affixes(word)
+    if "@" in core:
+        before_at, _sep, after_at = core.rpartition("@")
+        cand_host = re.split(r"[/?#]", after_at, maxsplit=1)[0]
+        if _is_explicit_proxy_hostport(cand_host):
+            return False
+        if before_at.endswith("=") and _HOST_LIKE_RE.match(cand_host):
+            return False
+    return True
+
+
+def _has_forbidden_kv_continuation(
+    segs: Sequence[str], seps: Sequence[str] | None = None
+) -> bool:
     return any(
-        _KV_TOKEN_RE.match(seg) or _EMAIL_LIKE_RE.match(seg.rstrip(".,:;!?"))
-        for seg in segs
+        _is_forbidden_kv_token(word)
+        for word in _split_continuation_words(segs, seps)
     )
+
+
+def _has_forbidden_continuation_token(
+    segs: Sequence[str], seps: Sequence[str] | None = None
+) -> bool:
+    for word in _split_continuation_words(segs, seps):
+        if _is_forbidden_kv_token(word):
+            return True
+        _ql, core, _tr, _qr = _strip_url_candidate_affixes(word)
+        if _EMAIL_LIKE_RE.match(core):
+            return True
+    return False
 
 
 def _is_complete_url_refusing_join(
@@ -1063,43 +1154,49 @@ def _is_complete_url_refusing_join(
     next_segs: Sequence[str],
     joined_core: str,
     *,
+    next_seps: Sequence[str] | None = None,
     allow_quotes: bool = False,
-    same_line_or_space_wrap: bool = False,
 ) -> bool:
     """Unified complete-URL guard preventing unrelated log/metric lines from merging onto a complete URL."""
     if allow_quotes:
         _ql, s0_core, _tr, _qr = _strip_url_candidate_affixes(first_seg)
     else:
         s0_core = first_seg.rstrip(".,:;!?")
-    has_kv_next = any(_KV_TOKEN_RE.match(seg) for seg in next_segs)
+    has_kv_next = _has_forbidden_kv_continuation(next_segs, next_seps)
     ends_explicit_proxy = _joined_ends_with_explicit_proxy_hostport(joined_core)
     if has_kv_next and not ends_explicit_proxy:
         return True
     m_pfx = _PROXY_SCHEME_PREFIX_RE.match(s0_core)
     if m_pfx is None:
         return False
-    has_forbidden_next = _has_forbidden_continuation_token(next_segs)
+    has_forbidden_next = _has_forbidden_continuation_token(next_segs, next_seps)
     if "@" in s0_core:
         s0_red = _redact_proxy_url_core(s0_core)
         if s0_red != s0_core:
             s0_rest = s0_core[m_pfx.end() :]
+            s0_auth = re.split(r"[/?#]", s0_rest, maxsplit=1)[0]
             s0_red_rest = s0_red[m_pfx.end() :]
             s0_at = s0_red_rest.find("@")
             s0_host = _cand_host_after_at(s0_red_rest, s0_at) if s0_at != -1 else ""
-            s0_has_cred_colon = ":" in s0_rest.partition("@")[0]
+            s0_has_cred_colon = ":" in s0_auth
             s0_has_path = any(ch in s0_rest for ch in ("/", "?", "#"))
+            s0_has_non_numeric_pw_tail = bool(
+                not s0_has_path
+                and ":" in s0_host
+                and s0_host.rsplit(":", 1)[1]
+                and not s0_host.rsplit(":", 1)[1].isdigit()
+            )
+            has_at_in_next = any("@" in seg for seg in next_segs)
             can_extend_at_in_password = (
-                not has_forbidden_next
-                and ends_explicit_proxy
-                and s0_has_cred_colon
-                and any("@" in seg for seg in next_segs)
+                s0_has_cred_colon
+                and has_at_in_next
                 and (
-                    (
-                        not s0_has_path
-                        and not _joined_ends_with_explicit_proxy_hostport(s0_core)
+                    (not has_forbidden_next and ends_explicit_proxy)
+                    or (
+                        not has_kv_next
+                        and s0_has_non_numeric_pw_tail
+                        and _joined_ends_with_portless_dotted_proxy(joined_core)
                     )
-                    or bool(next_segs and next_segs[0].startswith("@"))
-                    or same_line_or_space_wrap
                 )
             )
             if not can_extend_at_in_password and (
@@ -1178,39 +1275,59 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
         _ql, core, _tr, _qr = _strip_url_candidate_affixes(joined)
         if not core or "@" not in core:
             continue
-        has_later_at = any("@" in s for s in segs[end_idx + 1 :])
+        next_starts_port = (
+            end_idx + 1 < len(segs)
+            and "\n" in seps[end_idx]
+            and (
+                segs[end_idx + 1].startswith(":")
+                or (segs[end_idx].endswith(":") and segs[end_idx + 1][:1].isdigit())
+            )
+        )
+        has_later_cont = next_starts_port or any(
+            "@" in s or s.startswith(":") for s in segs[end_idx + 1 :]
+        )
         if end_idx > first_guard_start:
             next_from_0 = segs[first_guard_start + 1 : end_idx + 1]
-            same_or_sw_0 = all(
-                (" " in sep or "\t" in sep) for sep in seps[first_guard_start:end_idx]
-            )
+            next_seps_0 = seps[first_guard_start + 1 : end_idx]
             if _is_complete_url_refusing_join(
                 first_url_seg,
                 next_from_0,
                 core,
+                next_seps=next_seps_0,
                 allow_quotes=True,
-                same_line_or_space_wrap=same_or_sw_0,
             ):
-                if best is not None and (
-                    not has_later_at or _has_forbidden_continuation_token(next_from_0)
-                ):
+                forbidden_break_0 = (
+                    _has_forbidden_continuation_token(
+                        [*next_from_0, segs[end_idx + 1]],
+                        [*next_seps_0, seps[end_idx]],
+                    )
+                    if next_starts_port
+                    else _has_forbidden_continuation_token(next_from_0, next_seps_0)
+                )
+                if best is not None and (not has_later_cont or forbidden_break_0):
                     break
                 continue
         if best is not None:
             next_from_best = segs[best[0] + 1 : end_idx + 1]
-            same_or_sw_best = all(
-                (" " in sep or "\t" in sep) for sep in seps[best[0] : end_idx]
-            )
+            next_seps_best = seps[best[0] + 1 : end_idx]
             if _is_complete_url_refusing_join(
                 best[1],
                 next_from_best,
                 core,
+                next_seps=next_seps_best,
                 allow_quotes=True,
-                same_line_or_space_wrap=same_or_sw_best,
             ):
-                if not has_later_at or _has_forbidden_continuation_token(
-                    next_from_best
-                ):
+                forbidden_break_b = (
+                    _has_forbidden_continuation_token(
+                        [*next_from_best, segs[end_idx + 1]],
+                        [*next_seps_best, seps[end_idx]],
+                    )
+                    if next_starts_port
+                    else _has_forbidden_continuation_token(
+                        next_from_best, next_seps_best
+                    )
+                )
+                if not has_later_cont or forbidden_break_b:
                     break
                 continue
         redacted = _try_redact_failed_parse_candidate(joined)
@@ -1243,14 +1360,23 @@ def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
         trail = joined[len(core) :]
         if not core or "@" not in core:
             continue
-        has_later_at = any("@" in s for s in segs[cand_end + 1 :])
+        next_starts_port = cand_end + 1 < len(segs) and (
+            segs[cand_end + 1].startswith(":")
+            or (segs[cand_end].endswith(":") and segs[cand_end + 1][:1].isdigit())
+        )
+        has_later_cont = next_starts_port or any(
+            "@" in s or s.startswith(":") for s in segs[cand_end + 1 :]
+        )
         next_from_0 = segs[1 : cand_end + 1]
         if _is_complete_url_refusing_join(
             segs[0], next_from_0, core, allow_quotes=False
         ):
-            if best is not None and (
-                not has_later_at or _has_forbidden_continuation_token(next_from_0)
-            ):
+            forbidden_break_0 = (
+                _has_forbidden_continuation_token([*next_from_0, segs[cand_end + 1]])
+                if next_starts_port
+                else _has_forbidden_continuation_token(next_from_0)
+            )
+            if best is not None and (not has_later_cont or forbidden_break_0):
                 break
             continue
         if best is not None:
@@ -1258,9 +1384,14 @@ def _replace_wrapped_proxy_url(match: re.Match[str]) -> str:
             if _is_complete_url_refusing_join(
                 best[1], next_from_best, core, allow_quotes=False
             ):
-                if not has_later_at or _has_forbidden_continuation_token(
-                    next_from_best
-                ):
+                forbidden_break_b = (
+                    _has_forbidden_continuation_token(
+                        [*next_from_best, segs[cand_end + 1]]
+                    )
+                    if next_starts_port
+                    else _has_forbidden_continuation_token(next_from_best)
+                )
+                if not has_later_cont or forbidden_break_b:
                     break
                 continue
         redacted_core = _redact_proxy_url_core(core)
@@ -1294,9 +1425,20 @@ def _redact_colab_secrets(text: str | None) -> str:
     """Redact Colab runtime proxy tokens, OAuth/query tokens, auth headers, and proxy credentials."""
     if not text:
         return ""
-    redacted = str(text)
+    redacted = _ANSI_ESCAPE_RE.sub("", str(text))
     redacted = _URLLIB3_INVALID_HOST_PORT_RE.sub(
-        "Failed to parse: '[REDACTED]' is not a valid host or port", redacted
+        lambda m: (
+            "Failed to parse: '[REDACTED]' is not a valid host or port"
+            if m.group(1)
+            else "Failed to parse: '[REDACTED]' is not a valid host"
+        ),
+        redacted,
+    )
+    redacted = _URLLIB3_INVALID_HOST_CHAR_RE.sub(
+        r"Failed to parse: Host '[REDACTED]'\1", redacted
+    )
+    redacted = _URLLIB3_INVALID_IDNA_LABEL_RE.sub(
+        "Failed to parse: Name '[REDACTED]' is not a valid IDNA label", redacted
     )
     redacted = _PORT_CAST_ERR_RE.sub(
         "Port could not be cast to integer value as '[REDACTED]'", redacted
@@ -1319,7 +1461,7 @@ def _redact_colab_secrets(text: str | None) -> str:
 
 
 def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
-    low = (diag_lower or "").lower()
+    low = _ANSI_ESCAPE_RE.sub("", diag_lower or "").lower()
     low_unwrapped = _MIDWORD_WRAP_RE.sub("", low)
     if "/unassign/" in low or "/unassign/" in low_unwrapped:
         return False
@@ -1381,7 +1523,7 @@ def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
 
 
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
-    low = (diag_lower or "").lower()
+    low = _ANSI_ESCAPE_RE.sub("", diag_lower or "").lower()
     low_unwrapped = _MIDWORD_WRAP_RE.sub("", low)
     low_flat = re.sub(r"\s+", " ", low).strip()
     low_unwrapped_flat = re.sub(r"\s+", " ", low_unwrapped).strip()
@@ -1643,6 +1785,10 @@ def _is_valid_http_proxy_url(raw: str) -> bool:
 def build_colab_cli_env(config: ColabCliConfig) -> dict[str, str]:
     """Construct child environment for `colab` CLI calls with proxy support."""
     env = os.environ.copy()
+    for key in ("FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS", "TTY_COMPATIBLE"):
+        env.pop(key, None)
+    env["NO_COLOR"] = "1"
+    env["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
     for key in _PROXY_ENV_SCRUB_KEYS:
         if key in env:
             cleaned = env[key].strip()

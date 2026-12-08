@@ -1614,6 +1614,28 @@ def _extract_stdout_error_meta(
     return merged
 
 
+def _find_last_error_result_payload(
+    text: str,
+) -> tuple[int, int, dict[str, Any], dict[str, Any]] | None:
+    """Locate the last clean-prefixed non-log error result JSON token in *text*."""
+    if not text:
+        return None
+    tokens = _scan_agy_stdout(text)
+    for idx in range(len(tokens) - 1, -1, -1):
+        kind, start, end, _raw, obj = tokens[idx]
+        if kind != "json" or not isinstance(obj, dict):
+            continue
+        is_error_event = (
+            str(obj.get("event") or obj.get("type") or "").strip().lower() == "error"
+        )
+        if is_error_event or not _same_line_prefix_is_clean(text, start, tokens[:idx]):
+            continue
+        err_meta, _diag, diag_obj = _extract_error_result_payload_diag(obj)
+        if isinstance(err_meta, dict) and not _is_warning_only_err_meta(err_meta):
+            return start, end, err_meta, diag_obj
+    return None
+
+
 def _extract_outside_error_text(
     text: str,
     *,
@@ -2016,14 +2038,39 @@ class AgyCliProvider(AgentCliProvider):
             raw_stdout, require_stream_result=stream_json
         )
         if payload is None:
-            stdout_err_meta = _extract_stdout_error_meta(
-                raw_stdout,
-                include_stream_error_events=True,
-                include_error_payloads=True,
-            )
-            agy_err_meta = _extract_agy_error_meta(
-                raw_stderr, anchored=False, base=stdout_err_meta
-            )
+            last_err_payload = _find_last_error_result_payload(raw_stdout)
+            if last_err_payload is not None:
+                err_start, err_end, err_payload_meta, err_payload_diag_obj = (
+                    last_err_payload
+                )
+                before_err_payload = raw_stdout[:err_start]
+                after_err_payload = raw_stdout[err_end:]
+                agy_err_meta = _extract_stdout_error_meta(
+                    before_err_payload, include_stream_error_events=True
+                )
+                agy_err_meta = _extract_agy_error_meta(
+                    raw_stderr, anchored=False, base=agy_err_meta
+                )
+                effective_err_payload_meta = _select_payload_err_meta(
+                    agy_err_meta, err_payload_meta, err_payload_diag_obj
+                )
+                agy_err_meta = _merge_err_meta(
+                    agy_err_meta, effective_err_payload_meta
+                )
+                agy_err_meta = _extract_stdout_error_meta(
+                    after_err_payload,
+                    include_stream_error_events=True,
+                    base=agy_err_meta,
+                )
+            else:
+                stdout_err_meta = _extract_stdout_error_meta(
+                    raw_stdout,
+                    include_stream_error_events=True,
+                    include_error_payloads=True,
+                )
+                agy_err_meta = _extract_agy_error_meta(
+                    raw_stderr, anchored=False, base=stdout_err_meta
+                )
             agy_err_reason = str((agy_err_meta or {}).get("reason") or "").strip().lower()
             stderr_clean = raw_stderr.strip()
             stdout_clean = raw_stdout.strip()
