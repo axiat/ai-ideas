@@ -5695,3 +5695,453 @@ def test_r17_agy_consolidated_sanitizer_and_r16_p1_regressions(tmp_path: Path) -
         )
     assert "429" in str(exc_rec_after.value)
     assert "print_timeout" not in str(exc_rec_after.value).lower()
+
+
+def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) -> None:
+    """Round 18 regressions for R17-A1..R17-A19 in `agy.py`, including N-vs-4N scaling gates."""
+    import contextlib
+    import time
+
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r18_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "r18_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    ok_s = json.dumps({"status": "SUCCESS", "response": "done"})
+    err_q = json.dumps({"status": "ERROR", "code": 429})
+
+    # R17-A1: boolean `error: True` is actionable; only `error: False` is non-error.
+    with pytest.raises(CliBackendError) as exc_a1:
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "error": True}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a1.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_a1_s:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "SUCCESS", "response": "done", "error": True}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a1_s.value, CliRetryableError)
+    assert (
+        provider.parse_outcome(
+            stdout=json.dumps({"response": "", "error": False}),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == ""
+    )
+
+    # R17-A2: tightened `_BRACKET_TAG_PREFIX_RE` does not drop JSON arrays like `[{"code":401}]`.
+    with pytest.raises(CliBackendError) as exc_a2:
+        provider.parse_outcome(
+            stdout=ok_s,
+            stderr='AGY_ERROR: [{"code":401}] {"level":"info"}',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a2.value, CliRetryableError)
+
+    # R17-A3: multiline truncated info log followed by `AGY_ERROR: HTTP 401` inside `error` stays actionable.
+    with pytest.raises(CliBackendError) as exc_a3:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": "cached",
+                    "error": '{"level":"info","msg":"boot\nAGY_ERROR: HTTP 401 Unauthorized',
+                }
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a3.value, CliRetryableError)
+    assert "401" in str(exc_a3.value)
+
+    # R17-A4: closed empty/benign containers in truncated info log accepted; sticky duplicate keys & RecursionError safe.
+    for benign_a4 in (
+        'AGY_ERROR: {"level":"info","details":[],"msg":"print_timeout disabled',
+        'AGY_ERROR: {"level":"info","details":{},"msg":"print_timeout disabled',
+        'AGY_ERROR: {"level":"info","details":[{"level":"debug","msg":"print_timeout"}],"msg":"print_timeout',
+    ):
+        assert (
+            provider.parse_outcome(
+                stdout=ok_s, stderr=benign_a4, returncode=0, capture_dir=cap_txt
+            ).text
+            == "done"
+        ), benign_a4
+    assert not agy_mod._is_truncated_non_error_json_log(
+        '{"level":"info","details":[{"code":401}],"details":[],"msg":"boot'
+    )
+    assert not agy_mod._is_truncated_non_error_json_log(
+        '{"level":"info","details":' + ("[" * 2000) + ("]" * 2000) + ',"msg":"print_timeout'
+    )
+
+    # R17-A5: glued & spaced `AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}`
+    #         raises CliRetryableError without leaking response prose.
+    for out_a5, err_a5 in (
+        (
+            'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}',
+            "",
+        ),
+        (
+            "",
+            'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"response":"print_timeout example"}',
+        ),
+        (
+            "",
+            'AGY_ERROR: {"level":"info"} {"status":"ERROR","code":429,"response":"print_timeout example"}',
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_a5:
+            provider.parse_outcome(
+                stdout=out_a5, stderr=err_a5, returncode=1, capture_dir=cap_txt
+            )
+        assert "print_timeout example" not in str(exc_a5.value)
+
+    # R17-A6: plain warnings and embedded non-diagnostic/response JSON do not trigger `print_timeout`.
+    for err_a6 in (
+        'Request body: {"msg":"WARNING: print_timeout disabled"}',
+        "WARNING: print_timeout disabled",
+        'Request body: {"response":"print_timeout disabled"}',
+        'Request body: {"prompt":"mention print_timeout"}',
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=err_q, stderr=err_a6, returncode=1, capture_dir=cap_txt
+            )
+
+    # R17-A7: JSON array `[...]` skipped in `_scan_agy_tokens` (nested error object inside request body ignored).
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=err_q,
+            stderr='Request body: [\n  {"event":"error","code":429,"retryable":false}\n]',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # R17-A8: JSON-encoded `response`-only `details` on empty response returns OK ("").
+    assert (
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {"response": "", "details": json.dumps({"response": "print_timeout"})}
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == ""
+    )
+
+    # R17-A10: `_is_truncated_response_json` rejects fragments with root `error`/`detail`/`details`.
+    for err_a10 in (
+        '{"error":"HTTP 429 Too Many Requests","response":"partial',
+        '{"detail":"HTTP 429 Too Many Requests","response":"partial',
+        '{"details":[{"code":429}],"response":"partial',
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout="", stderr=err_a10, returncode=1, capture_dir=cap_txt
+            )
+
+    # R17-A11: non-string dict/list `message`/`msg` sanitized across AGY_ERROR and result payloads; `{}`/`[]` non-fatal.
+    for out_a11, err_a11 in (
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "code": 429,
+                    "msg": {"response": "PRIVATE_PROSE print_timeout"},
+                }
+            ),
+            "",
+        ),
+        (
+            "",
+            "AGY_ERROR: "
+            + json.dumps(
+                {"code": 429, "msg": {"response": "PRIVATE_PROSE print_timeout"}}
+            ),
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "code": 429,
+                    "message": [{"response": "PRIVATE_PROSE print_timeout"}],
+                }
+            ),
+            "",
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_a11:
+            provider.parse_outcome(
+                stdout=out_a11, stderr=err_a11, returncode=1, capture_dir=cap_txt
+            )
+        assert "PRIVATE_PROSE" not in str(exc_a11.value)
+        assert "print_timeout" not in str(exc_a11.value).lower()
+    for empty_msg in (
+        'AGY_ERROR: {"error":"WARNING: stale","msg":{}}',
+        'AGY_ERROR: {"error":"WARNING: stale","message":[]}',
+    ):
+        assert (
+            provider.parse_outcome(
+                stdout=ok_s, stderr=empty_msg, returncode=0, capture_dir=cap_txt
+            ).text
+            == "done"
+        )
+
+    # R17-A12: `_normalize_err_meta` strips `response` keys from nested `error`/`detail` strings before normalization.
+    with pytest.raises(CliRetryableError) as exc_a12:
+        provider.parse_outcome(
+            stdout="",
+            stderr="AGY_ERROR: "
+            + json.dumps(
+                {"code": 429, "error": 'upstream: {"response":"print_timeout"}'}
+            ),
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "print_timeout" not in str(exc_a12.value).lower()
+
+    # R17-A13: terminal `{"event":"error","error":null}` in `after_text` raises CliBackendError.
+    with pytest.raises(CliBackendError) as exc_a13:
+        provider.parse_outcome(
+            stdout=ok_s + '\n{"event":"error","error":null}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a13.value, CliRetryableError)
+    assert (
+        provider.parse_outcome(
+            stdout=ok_s + '\n{"event":"error","error":"WARNING: stale"}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "done"
+    )
+
+    # R17-A14: split-line `AGY_ERROR:\n` preserves `"details"` and trailing 401 prose after `{"level":"info"}`.
+    with pytest.raises(CliBackendError) as exc_a14a:
+        provider.parse_outcome(
+            stdout=ok_s,
+            stderr='AGY_ERROR:\n{"status":"ERROR","details":[{"code":401}]}',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a14a.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_a14b:
+        provider.parse_outcome(
+            stdout='AGY_ERROR:\n{"level":"info"} HTTP 401 Unauthorized\n' + ok_s,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a14b.value, CliRetryableError)
+    assert "401" in str(exc_a14b.value)
+
+    # R17-A15 (a-e): merge precedence, truncated root fields, and clean-prefixed stderr error dicts.
+    with pytest.raises(CliBackendError) as exc_a15a:
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "code": 401, "detail": {"code": 429}}),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a15a.value, CliRetryableError)
+
+    for msg_15b in ('{"retryable":false}', {"retryable": False}):
+        with pytest.raises(CliBackendError) as exc_a15b:
+            provider.parse_outcome(
+                stdout=json.dumps({"status": "ERROR", "code": 429, "msg": msg_15b}),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_a15b.value, CliRetryableError), msg_15b
+
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "UNAVAILABLE",
+                    "code": 503,
+                    "retryable": True,
+                    "details": [
+                        {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "retryable": False,
+                        }
+                    ],
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    with pytest.raises(CliBackendError) as exc_a15d:
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"code":429,"retryable":false,"msg":"interrupted',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a15d.value, CliRetryableError)
+
+    for err_a15e in (
+        'AGY_ERROR: {"level":"info","msg":"boot",\n  {"code":429,"retryable":false}',
+        '{"level":"info","msg":"boot",\n  {"code":429,"retryable":false}',
+    ):
+        with pytest.raises(CliBackendError) as exc_a15e:
+            provider.parse_outcome(
+                stdout="", stderr=err_a15e, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_a15e.value, CliRetryableError), err_a15e
+
+    # R17-A16: stdout truncated string with indented fake SUCCESS MUST fail (no hallucination).
+    with pytest.raises(CliBackendError) as exc_a16:
+        provider.parse_outcome(
+            stdout='{"level":"info","msg":"bad\n  {"status":"SUCCESS","response":"fake_hallucinated"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a16.value, CliRetryableError)
+
+    # R17-A19: falsy/empty non-string `finish_reason` placeholders are benign.
+    for ph in (False, 0, [], {}):
+        assert (
+            provider.parse_outcome(
+                stdout=ok_s,
+                stderr="AGY_ERROR: " + json.dumps({"level": "info", "finish_reason": ph}),
+                returncode=0,
+                capture_dir=cap_txt,
+            ).text
+            == "done"
+        ), ph
+
+    # ------------------------------------------------------------------
+    # Linear scaling assertions (N vs 4N) for R17-A9, R17-A17, R17-A18, and R17-A7.
+    # ------------------------------------------------------------------
+    def _min_ms(fn: Any, arg: int) -> float:
+        def _run() -> None:
+            with contextlib.suppress(CliBackendError):
+                fn(arg)
+
+        _run()  # warm-up
+        return min(
+            (lambda t0: (_run(), (time.perf_counter() - t0) * 1000.0)[1])(
+                time.perf_counter()
+            )
+            for _ in range(2)
+        )
+
+    scaling_cases: list[tuple[str, int, int, Any]] = [
+        (
+            "R17-A9_stderr_json",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr="\n".join(
+                    f'{{"event":"telemetry","i":{i}}}' for i in range(n)
+                ),
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A17_trunc_unclosed",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout='{"level":"info","msg":"boot\n' + ('{"broken": 1\n' * n),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A17_trunc_closed_bad",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout='{"level":"info","msg":"boot\n' + ('{"broken": bad}\n' * n),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A18_stream_chunks",
+            2000,
+            8000,
+            lambda n: provider.parse_outcome(
+                stdout="\n".join(
+                    '{"event":"assistant","delta":"x"}' for _ in range(n)
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "event": "result",
+                        "result": {"status": "SUCCESS", "response": "ok"},
+                    }
+                ),
+                stderr="",
+                returncode=0,
+                capture_dir=cap_stream,
+            ),
+        ),
+        (
+            "R17-A18_err_events",
+            500,
+            2000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr="\n".join('{"event":"error","code":429}' for _ in range(n)),
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R17-A7_worker_brackets",
+            2000,
+            8000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr="[worker-1] hello\n" * n,
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+    ]
+    for lbl, n1, n2, fn in scaling_cases:
+        t1 = _min_ms(fn, n1)
+        t4 = _min_ms(fn, n2)
+        assert t4 / max(t1, 0.5) < 8.0, (
+            f"{lbl} quadratic scaling regressed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )

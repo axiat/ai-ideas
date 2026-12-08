@@ -12473,3 +12473,485 @@ def test_r17_colab_unified_rich_boxes_concurrency_and_r16_p1_regressions(
     )
     assert not any(c and c[0] == "restart-kernel" for c in rk_c_calls)
     assert sb_b8_c._active_session is None
+
+
+def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
+    tmp_path: Path,
+) -> None:
+    """Round 18 regressions for R17-P0-1 and R17-B1..R17-B8 in `colab_cli_sandbox.py`."""
+    import io
+    import subprocess
+    import time
+    from typing import Any
+
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliConfig,
+        ColabCliSandbox,
+        _finalize_colab_cli_state,
+        _redact_colab_secrets,
+    )
+
+    def _render(obj: object, width: int) -> str:
+        buf = io.StringIO()
+        Console(file=buf, width=width, force_terminal=False, color_system=None).print(
+            obj
+        )
+        return buf.getvalue()
+
+    # ------------------------------------------------------------------
+    # R17-P0-1 + R17-B4: ReDoS < 10ms gate on Basic/Bearer + `||`/`|;` tokens
+    #                    while leaving ASCII table border `|` unconsumed.
+    # ------------------------------------------------------------------
+    for lbl, hdr in (
+        ("basic_std", "Authorization: Basic ZXhhbXBsZS11c2VyOmV4YW1wbGUtcGFzc3dvcmQ="),
+        ("bearer_std", "Authorization: Bearer ya29.a0AfH6SMBx1234567890abcdef1234567890"),
+        ("bearer_200", "Authorization: Bearer ya29." + "a0AfH6SMBx" * 20),
+        ("pipes_200", "Authorization: Bearer " + "|" * 200 + " "),
+        ("tok_pipes_200", "access_token=" + "|" * 200 + " "),
+    ):
+        _redact_colab_secrets(hdr)  # warm-up
+        t0 = time.perf_counter()
+        out = _redact_colab_secrets(hdr)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 10.0, f"{lbl} ReDoS regressed: {elapsed_ms:.3f} ms"
+        if "pipes_200" not in lbl:
+            assert "[REDACTED]" in out, (lbl, out)
+
+    for raw_b4, leak_b4, exact_b4 in (
+        ("access_token=abc||supersecret123", "supersecret123", "access_token=[REDACTED]"),
+        ("access_token=||supersecret123", "supersecret123", "access_token=[REDACTED]"),
+        (
+            "Authorization: Bearer abc||supersecret123",
+            "supersecret123",
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "Authorization: Bearer ||supersecret123",
+            "supersecret123",
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "Authorization: Bearer abc|;supersecret123",
+            "supersecret123",
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "| Header | Authorization: Bearer abc |",
+            "abc",
+            "| Header | Authorization: Bearer [REDACTED] |",
+        ),
+        ("| k | access_token=abc |", "abc", "| k | access_token=[REDACTED] |"),
+    ):
+        out_b4 = _redact_colab_secrets(raw_b4)
+        assert leak_b4 not in out_b4, (raw_b4, out_b4)
+        assert out_b4 == exact_b4, (raw_b4, out_b4, exact_b4)
+        assert _redact_colab_secrets(out_b4) == out_b4
+
+    # ------------------------------------------------------------------
+    # R17-B1: Single-row AND wrapped Rich panels & Markdown tables redact
+    #         CustomScheme, Digest, AWS4-HMAC-SHA256, OAuth, and Hawk.
+    # ------------------------------------------------------------------
+    b1_cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "custom_box",
+            "│ Authorization: CustomScheme MY_SUPER_SECRET_TOKEN │\n│ done │",
+            ("MY_SUPER_SECRET_TOKEN",),
+        ),
+        (
+            "custom_md",
+            "| Header | Authorization: CustomScheme MY_SUPER_SECRET_TOKEN |\n| Status | 200 |",
+            ("MY_SUPER_SECRET_TOKEN",),
+        ),
+        (
+            "custom_wrap",
+            _render(Panel(Text("Authorization: CustomScheme MY_SUPER_SECRET_TOKEN")), 32),
+            ("MY_SUPER", "SECRET_TOKEN"),
+        ),
+        (
+            "digest_160",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: Digest username="fixture-user", realm="test", '
+                        'nonce="abc", response="deadbeef1234567890abcdef"'
+                    )
+                ),
+                160,
+            ),
+            ("fixture-user", "deadbeef1234567890abcdef"),
+        ),
+        (
+            "digest_42",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: Digest username="fixture-user", realm="test", '
+                        'nonce="abc", response="deadbeef1234567890abcdef"'
+                    )
+                ),
+                42,
+            ),
+            ("fixture-user", "deadbeef", "1234567890"),
+        ),
+        (
+            "aws4_160",
+            _render(
+                Panel(
+                    Text(
+                        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"
+                        "20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, "
+                        "Signature=DEAD_BEEF_SIG"
+                    )
+                ),
+                160,
+            ),
+            ("AKIAIOSFODNN7EXAMPLE", "DEAD_BEEF_SIG"),
+        ),
+        (
+            "aws4_42",
+            _render(
+                Panel(
+                    Text(
+                        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"
+                        "20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, "
+                        "Signature=DEAD_BEEF_SIG"
+                    )
+                ),
+                42,
+            ),
+            ("AKIAIOSFODNN", "DEAD_BEEF"),
+        ),
+        (
+            "oauth_160",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: OAuth oauth_consumer_key="ck", '
+                        'oauth_token="OAUTH_TOK_99", oauth_signature="OAUTH_SIG_88"'
+                    )
+                ),
+                160,
+            ),
+            ("OAUTH_TOK_99", "OAUTH_SIG_88"),
+        ),
+        (
+            "oauth_40",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: OAuth oauth_consumer_key="ck", '
+                        'oauth_token="OAUTH_TOK_99", oauth_signature="OAUTH_SIG_88"'
+                    )
+                ),
+                40,
+            ),
+            ("OAUTH_TOK", "OAUTH_SIG"),
+        ),
+        (
+            "hawk_160",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: Hawk id="dh37fgj492je", ts="1353832234", '
+                        'nonce="j4h3g2", mac="HAWK_MAC_SECRET_77"'
+                    )
+                ),
+                160,
+            ),
+            ("HAWK_MAC_SECRET_77",),
+        ),
+        (
+            "hawk_40",
+            _render(
+                Panel(
+                    Text(
+                        'Authorization: Hawk id="dh37fgj492je", ts="1353832234", '
+                        'nonce="j4h3g2", mac="HAWK_MAC_SECRET_77"'
+                    )
+                ),
+                40,
+            ),
+            ("HAWK_MAC", "SECRET_77"),
+        ),
+    ]
+    for lbl, txt, leaks in b1_cases:
+        for ser_lbl, blob in (
+            ("raw", txt),
+            ("1x", json.dumps({"stderr": txt})),
+            ("2x", json.dumps(json.dumps({"stderr": txt}))),
+        ):
+            red = _redact_colab_secrets(blob)
+            for lk in leaks:
+                assert lk not in red, (lbl, ser_lbl, lk, red)
+            assert _redact_colab_secrets(red) == red
+            if ser_lbl == "1x":
+                json.loads(red)
+            elif ser_lbl == "2x":
+                json.loads(json.loads(red))
+
+    # ------------------------------------------------------------------
+    # R17-B2: Rich tables & Markdown tables preserve subsequent numeric ML metrics
+    #         under BOTH Detector C AND Detector B (even when row 0 has widest label).
+    # ------------------------------------------------------------------
+    for lbl, r0 in (
+        ("auth_row", ("Request", "Authorization: Bearer sample")),
+        ("auth_widest", ("Authorization_Header", "Authorization: Bearer sample")),
+        ("url_row", ("URL", "https://example.org/data?token=sample")),
+        ("url_widest", ("Endpoint_Request_URL", "https://example.org/data?token=sample")),
+    ):
+        tbl_b2 = Table("Field", "Value")
+        tbl_b2.add_row(*r0)
+        tbl_b2.add_row("val_loss", "0.25")
+        tbl_b2.add_row("accuracy", "0.91")
+        out_b2 = _redact_colab_secrets(_render(tbl_b2, 80))
+        assert "sample" not in out_b2, (lbl, out_b2)
+        assert "0.25" in out_b2 and "0.91" in out_b2, (lbl, out_b2)
+        assert _redact_colab_secrets(out_b2) == out_b2
+
+    for md_b2 in (
+        "| Auth | Authorization: Bearer sample |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
+        "| URL | https://example.org/data?token=sample |\n| val_loss | 0.25 |\n| accuracy | 0.91 |",
+    ):
+        out_md = _redact_colab_secrets(md_b2)
+        assert "sample" not in out_md, (md_b2, out_md)
+        assert "0.25" in out_md and "0.91" in out_md, (md_b2, out_md)
+
+    # ------------------------------------------------------------------
+    # R17-B3: Escaped Rich boxes inside repr(), json.dumps({"error": repr(tb)}),
+    #         logfmt, odd-quote prefixes, and repr() tables with embedded `"`.
+    # ------------------------------------------------------------------
+    tb_b3 = "│ Authorization: Bearer TOP_SEC │\n│ RET_TOKEN_ABC987 │"
+    tb_b3_q = '│ "k" │ Authorization: Bearer TOP_SEC │\n│ "v" │ RET_TOKEN_ABC987 │'
+    for lbl, blob in (
+        ("repr_ve", repr(ValueError(tb_b3))),
+        ("json_repr_tb", json.dumps({"error": repr(tb_b3)})),
+        ("json_repr_ve", json.dumps({"error": repr(ValueError(tb_b3))})),
+        (
+            "logfmt",
+            "level=\"error\" msg='│ Authorization: Bearer TOP_SEC │\\n│ RET_TOKEN_ABC987 │'",
+        ),
+        (
+            "odd_quote_pfx",
+            '3.5" disk: {"log": "│ Authorization: Bearer TOP_SEC │\\n│ RET_TOKEN_ABC987 │", "k": "v"}',
+        ),
+        ("repr_embed_q", repr(tb_b3_q)),
+        ("json_repr_embed_q", json.dumps({"error": repr(tb_b3_q)})),
+    ):
+        red_b3 = _redact_colab_secrets(blob)
+        assert "TOP_SEC" not in red_b3 and "RET_TOKEN_ABC987" not in red_b3, (
+            lbl,
+            red_b3,
+        )
+        assert _redact_colab_secrets(red_b3) == red_b3
+        if lbl.startswith("json_"):
+            json.loads(red_b3)
+
+    # ------------------------------------------------------------------
+    # R17-B5: N-vs-4N linear scaling assertions for single-line UCS-4 JSON
+    #         (with & without raw CR) and Rich boxes (Detectors A, B, C).
+    # ------------------------------------------------------------------
+    def _min_ms(fn: Any) -> float:
+        fn()  # warm-up
+        return min(
+            (lambda t0: (fn(), (time.perf_counter() - t0) * 1000.0)[1])(
+                time.perf_counter()
+            )
+            for _ in range(2)
+        )
+
+    s_ucs4_1k = '{"log": "' + ("🚀 https://e.co/a?k=1\\n" * 1000) + '"}\r'
+    s_ucs4_4k = '{"log": "' + ("🚀 https://e.co/a?k=1\\n" * 4000) + '"}\r'
+    t_u1 = _min_ms(lambda: _redact_colab_secrets(s_ucs4_1k))
+    t_u4 = _min_ms(lambda: _redact_colab_secrets(s_ucs4_4k))
+    assert t_u4 / max(t_u1, 0.5) < 8.0, (
+        f"R17-B5 UCS-4 JSON quadratic scaling: 1k={t_u1:.2f}ms, 4k={t_u4:.2f}ms"
+    )
+
+    for lbl, gen in (
+        ("rich_hdr", lambda n: "\n".join(f"│ Authorization: Bearer TOK_{i} │" for i in range(n))),
+        ("rich_query", lambda n: "\n".join(f"│ https://e.co/a?token=TOK_{i} │" for i in range(n))),
+        ("rich_proxy", lambda n: "\n".join(f"│ https://u:P_{i} │\n│ @h{i}.io:80 │" for i in range(n // 2))),
+    ):
+        s_512 = gen(512)
+        s_2048 = gen(2048)
+        t_r1 = _min_ms(lambda s=s_512: _redact_colab_secrets(s))
+        t_r4 = _min_ms(lambda s=s_2048: _redact_colab_secrets(s))
+        assert t_r4 / max(t_r1, 0.5) < 8.0, (
+            f"R17-B5 {lbl} quadratic scaling: 512={t_r1:.2f}ms, 2048={t_r4:.2f}ms"
+        )
+
+    # ------------------------------------------------------------------
+    # R17-B6: Wrapped-query redaction preserves NumPy/training metrics
+    #         (`loss:1.`, `val_loss:1.e-3`, `100:7`) while redacting authority wraps.
+    # ------------------------------------------------------------------
+    for raw_b6, keep_b6 in (
+        ("https://example.org/?token=SECRET_B6\nloss:1.", "loss:1."),
+        ("https://example.org/?token=SECRET_B6\nval_loss:1.e-3", "val_loss:1.e-3"),
+        ("https://example.org/?token=SECRET_B6\n100:7", "100:7"),
+        ("https://example.org/?token=SECRET_B6\nloss : 1.", "loss : 1."),
+        ("https://example.org/?token=SECRET_B6\nloss = 1.", "loss = 1."),
+    ):
+        out_b6 = _redact_colab_secrets(raw_b6)
+        assert "SECRET_B6" not in out_b6 and keep_b6 in out_b6, (raw_b6, out_b6)
+    out_b6_auth = _redact_colab_secrets("https://127.0.0.\n1:8080/api?token=AUTH_B6_SEC")
+    assert "AUTH_B6_SEC" not in out_b6_auth, out_b6_auth
+
+    # ------------------------------------------------------------------
+    # R17-B8: All 4 live-verified Rich box credential leaks (a)-(d).
+    # ------------------------------------------------------------------
+    b8_cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "b8a_quoted_ellipsis",
+            "│ Failed to parse: 'http://user:MY_SECRET… │\n│ more │",
+            ("MY_SECRET",),
+        ),
+        (
+            "b8b_phys_row_embedded_json",
+            '│ log │ {"stderr": "│ Authorization: Bearer PART1 │\\n│ PART2_LEAKED │"} │\n│ ok  │ done │',
+            ("PART1", "PART2_LEAKED"),
+        ),
+        (
+            "b8c_trailing_bs_nl",
+            json.dumps(
+                {
+                    "msg": "│ C:\\\n│ Authorization: Bearer BS_PART1 │\n│ BS_PART2_LEAKED │"
+                }
+            ),
+            ("BS_PART1", "BS_PART2_LEAKED"),
+        ),
+        (
+            "b8c_trailing_bs_nl_2x",
+            json.dumps(
+                json.dumps(
+                    {
+                        "msg": "│ C:\\\n│ Authorization: Bearer BS_PART1 │\n│ BS_PART2_LEAKED │"
+                    }
+                )
+            ),
+            ("BS_PART1", "BS_PART2_LEAKED"),
+        ),
+        (
+            "b8c_bs_crlf_proxy",
+            '{"msg": "│ http://user:PASS1\\\\\\r\\n│ @proxy.internal:8080 │"}',
+            ("PASS1",),
+        ),
+        (
+            "b8d_split_u2026",
+            "│ Failed to parse: http://user:MY_SEC\\u20 │\n│ 26                                     │",
+            ("MY_SEC",),
+        ),
+    ]
+    for lbl, blob, leaks in b8_cases:
+        out_b8 = _redact_colab_secrets(blob)
+        for lk in leaks:
+            assert lk not in out_b8, (lbl, lk, out_b8)
+        assert _redact_colab_secrets(out_b8) == out_b8
+
+    # ------------------------------------------------------------------
+    # R17-B7: Shared-store unknown-endpoint safety (`restart-kernel` & cleanup
+    #         auto-stop refuse rebind risk, while `stop_named_session`, rotated
+    #         `rc-*`, ephemeral stores, and post-new capture retry keep working).
+    # ------------------------------------------------------------------
+    sf_b7 = tmp_path / "r18_b7_shared.json"
+    sf_b7.write_text(
+        json.dumps({"train": {"endpoint": "ep-user-rebound"}}), encoding="utf-8"
+    )
+    fake_bin_b7 = tmp_path / "fake_colab_b7"
+    fake_bin_b7.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "log = pathlib.Path(sys.argv[0]).with_suffix('.log')\n"
+        "prev = json.loads(log.read_text()) if log.is_file() else []\n"
+        "prev.append(sys.argv[1:])\n"
+        "log.write_text(json.dumps(prev))\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_bin_b7.chmod(0o755)
+    b7_cfg = ColabCliConfig(
+        colab_binary=str(fake_bin_b7),
+        session_name="train",
+        state_file=str(sf_b7),
+        keep_alive=False,
+        reuse_session=True,
+        auto_proxy=False,
+    )
+    sb_b7 = ColabCliSandbox(b7_cfg, tmp_path / "wd_b7")
+    sb_b7._active_session = "train"
+    sb_b7._owns_session = True
+    # owned_ep is None on shared store -> restart-kernel MUST refuse and invalidate
+    b7_calls: list[list[str]] = []
+    sb_b7._run_colab = (  # type: ignore[method-assign]
+        lambda sub_args, **_kw: (
+            b7_calls.append(list(sub_args)),
+            subprocess.CompletedProcess(sub_args, 0, "", ""),
+        )[1]
+    )
+    sb_b7._restart_kernel_guarded("train", expected_generation=sb_b7._session_generation)
+    assert not any(c and c[0] == "restart-kernel" for c in b7_calls), b7_calls
+    assert not any(c and c[0] == "stop" for c in b7_calls), b7_calls
+    assert sb_b7._active_session is None
+
+    # Cleanup stop (_stop_session_checked & finalizer) also refuses unverified friendly name
+    assert sb_b7._stop_session_checked("train") is False
+    assert not any(c and c[0] == "stop" for c in b7_calls), b7_calls
+
+    sb_b7_fin = ColabCliSandbox(b7_cfg, tmp_path / "wd_b7_fin")
+    sb_b7_fin._active_session = "train"
+    sb_b7_fin._owns_session = True
+    _finalize_colab_cli_state(sb_b7_fin._cleanup_state)
+    b7_log_fp = fake_bin_b7.with_suffix(".log")
+    assert not b7_log_fp.is_file(), b7_log_fp.read_text()
+
+    # Rotated `rc-*` session on shared store with owned_ep=None MUST still be stopped (no VM leak)
+    assert sb_b7._stop_session_checked("rc-1234abcd") is True
+    assert ["stop", "-s", "rc-1234abcd"] in b7_calls, b7_calls
+
+    # Explicit `stop_named_session(cfg, "train")` with owned_ep=None MUST still work
+    assert ColabCliSandbox.stop_named_session(b7_cfg, "train") is True
+    logged_cmds = json.loads(b7_log_fp.read_text(encoding="utf-8"))
+    assert any("stop" in cmd and "train" in cmd for cmd in logged_cmds), logged_cmds
+
+    # Post-`new` transient capture failure retries and captures endpoint
+    sf_b7_retry = tmp_path / "r18_b7_retry.json"
+    sf_b7_retry.write_text("{}", encoding="utf-8")
+    sb_b7_r = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin_b7),
+            session_name="train",
+            state_file=str(sf_b7_retry),
+            keep_alive=True,
+            reuse_session=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_b7_retry",
+    )
+    sess_calls = {"n": 0}
+
+    def _run_b7_retry(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args[0] == "sessions":
+            sess_calls["n"] += 1
+            # 1=attach probe (empty), 2=pre_entries (empty), 3=1st post-new capture (transient fail),
+            # 4=2nd post-new capture retry (succeeds with endpoint!)
+            if sess_calls["n"] == 3:
+                return subprocess.CompletedProcess(sub_args, 1, "", "transient 503")
+            if sess_calls["n"] >= 4:
+                return subprocess.CompletedProcess(
+                    sub_args,
+                    0,
+                    "[train] m-s-captured-retry | Hardware: A100 | Shape: STANDARD | Variant: GPU\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if sub_args[0] == "new":
+            return subprocess.CompletedProcess(sub_args, 0, "[colab] READY", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b7_r._run_colab = _run_b7_retry  # type: ignore[method-assign]
+    assert sb_b7_r._ensure_session() == "train"
+    assert sb_b7_r._session_endpoints.get("train") == "m-s-captured-retry"

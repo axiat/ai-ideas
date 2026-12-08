@@ -4,8 +4,8 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "researchclaw/experiment/colab_cli_sandbox.py": "1eb956a20117079bc8a4e869e9392ad3ba4e348e226316d5d78e4e439d85db58",
-        "tests/test_agy_acp_and_ssh3.py": "d69d2c5febd8ebd22df31439278b58a5a643121a973fd6871e6520fa245dd67b"
+        "researchclaw/experiment/colab_cli_sandbox.py": "388ac91946900c69e6584f463cd5fc00a3dca4a48c85b8f21a60a605cf6e4727",
+        "tests/test_agy_acp_and_ssh3.py": "261b7f28b4d9c78af476481adf4a6f09185d13fbb0a294d29f022481036df25f"
       },
       "patch_file": "autoresearchclaw.patch",
       "patch_sha256": "f88d7f4c08c4b98d93578696d5e4181997879a0190afc89f4d6b2e986b628a73",
@@ -25,8 +25,8 @@
       "base_commit": "798d839a45cd58aae534b14ae41278d9ca468bae",
       "overlay_dir": "overlays/co-scientist",
       "overlay_files": {
-        "co_scientist/llm/cli_backend/agy.py": "6f8971c9e3e23ac1e0396930a38d5d421c26e0c06d238e9d8fdac54657b6defd",
-        "co_scientist/tests/unit/test_agy_backend.py": "23479594ebf0b5ba2898fba04d6762655100a15c4bac1cb10660232f20e51a52",
+        "co_scientist/llm/cli_backend/agy.py": "ff82111117168ffb80f5c2308b6f82fc689b90305a175a504d64572257aa2e3a",
+        "co_scientist/tests/unit/test_agy_backend.py": "0ed4ad0c74be9b68211367d02a90b869848d362a0577e01db4325d8bcb39eeed",
         "co_scientist/tools/builtins/openalex.py": "6503199a6820e8ab18fa5be685e948108caa34f9e56e45ccdec5f351a2a75391",
         "co_scientist/tools/builtins/prior_ideas.py": "d354f66dac1e6ab5804681b1d4f51e66bb555c6a6912648bc477102e3bfe70b7"
       },
