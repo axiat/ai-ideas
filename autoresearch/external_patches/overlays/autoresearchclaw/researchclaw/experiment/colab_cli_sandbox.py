@@ -499,7 +499,7 @@ _URL_CONT_CHAR = (
     + r")[^\s'\"\\<>{}\[\];()│╭╰─])++)"
 )
 _WRAPPED_PROXY_URL_RE = re.compile(
-    r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
+    r"(?:(?<=')|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"{_URL_CONT_CHAR}*+"
     rf"(?:{_RAW_WRAP_SEP_PAT}(?:[0-9A-Fa-f:.]*+\]{_URL_CONT_CHAR}*+|{_URL_CONT_CHAR}++))++",
@@ -520,7 +520,7 @@ _ESCAPED_WRAPPED_PROXY_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _PROXY_SCHEME_URL_IN_TEXT_RE = re.compile(
-    r"(?:(?<=')|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))"
+    r"(?:(?<=')|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))"
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
     rf"(?:(?!,{_ANY_URI_SCHEME}://)[^\s'\"\\<>{{}}\[\];()/?#│╭╰─])*+"
     rf"[/?#](?:(?!,{_ANY_URI_SCHEME}://)[^\s'\"\\<>{{}}\[\];()@│╭╰─])*+@"
@@ -540,7 +540,7 @@ _PROXY_CRED_RE = re.compile(
     + _NEXT_URI_COMMA_LA
     + r"(?:[^/\s?#'\"\\<>{}\[\]]|\[[0-9A-Fa-f:.]+\]))*)"
     + r"))"
-    + r"|(?:(?:(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))("
+    + r"|(?:(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))("
     + _ANY_URI_SCHEME
     + r")(://)("
     + r"[^/\s?#\"\\<>{}\[\]]+@(?:(?:"
@@ -662,7 +662,7 @@ _REL_PATH_CHAR = r"[A-Za-z0-9_./%+~:@=-]"
 _WRAPPED_QUERY_URL_START_RE = re.compile(
     r"(?:(?<=')|(?<=\")|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://"
     rf"|(?:^|(?<=[\s'\"(:=,\[│])|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502))/(?!/){_REL_PATH_CHAR}*+"
-    rf"(?:(?:{_RAW_WRAP_SEP_PAT}|{_ESC_WRAP_SEP_PAT}){_REL_PATH_CHAR}++){{0,32}}+"
+    rf"(?:(?:{_RAW_WRAP_SEP_PAT}|{_ESC_WRAP_SEP_PAT}){_REL_PATH_CHAR}++)*+"
     rf"(?:{_RAW_WRAP_SEP_PAT}|{_ESC_WRAP_SEP_PAT})?+\?",
     re.IGNORECASE,
 )
@@ -672,8 +672,9 @@ _LOG_HEADER_LINE_RE = re.compile(
 )
 _NUMERIC_METRIC_LINE_RE = re.compile(
     r"^(?:\S+=\S+[ \t]+)?(?:"
-    r"[0-9]+(?:\.[0-9]+)+[ \t]*:(?:[ \t]|\\{1,2}t)*[+-]?[0-9]+\.?[0-9]*(?:[eE][+-]?[0-9]+)?"
+    r"[0-9]+\.(?:[0-9]+(?:\.[0-9]+)*)?[ \t]*:(?:[ \t]|\\{1,2}t)*[+-]?[0-9]+\.?[0-9]*(?:[eE][+-]?[0-9]+)?"
     r"|[0-9]+[ \t]*:(?:[ \t]|\\{1,2}t)+[+-]?[0-9]+\.?[0-9]*(?:[eE][+-]?[0-9]+)?"
+    r"|[0-9]+:[+-]?[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?"
     r")(?:$|[ \t,;]|\\{1,2}[rnt])"
 )
 _SPACE_COLON_METRIC_LINE_RE = re.compile(
@@ -1013,10 +1014,15 @@ def _next_lines_have_query_amp(
     return False
 
 
+_WrappedLineIndex = tuple[
+    int, int, list[int], list[int], list[int], list[int], list[int]
+]
+
+
 def _build_wrapped_line_index(
     text: str, line_start: int, line_end: int
-) -> tuple[int, int, list[int], list[int], int, bool]:
-    """Precompute unescaped `"` positions, single-escaped `\\"` positions, and Rich/newline hints for one raw line."""
+) -> _WrappedLineIndex:
+    """Precompute unescaped `"` positions, single-escaped `\\"` positions, and Rich/newline indices for one raw line."""
     raw_line = text[line_start:line_end]
     unescaped_dqs: list[int] = []
     single_esc_dqs: list[int] = []
@@ -1045,15 +1051,38 @@ def _build_wrapped_line_index(
                 elif bs % 4 == 1:
                     single_esc_dqs.append(idx)
                 cur = idx + 1
-    first_esc_nl = text.find("\\n", line_start, line_end)
     has_rich_vbar = ("│" in raw_line) or ("u2502" in raw_line) or ("U2502" in raw_line)
+    rich_vbar_starts: list[int] = (
+        [m.start() + line_start for m in _RICH_VBAR_RE.finditer(raw_line)]
+        if has_rich_vbar
+        else []
+    )
+    esc_nl_bs1: list[int] = []
+    esc_nl_bs2: list[int] = []
+    if rich_vbar_starts and "\\n" in raw_line:
+        cur = line_start
+        while cur < line_end:
+            idx = text.find("\\n", cur, line_end)
+            if idx == -1:
+                break
+            bs = 1
+            j = idx - 1
+            while j >= line_start and text[j] == "\\":
+                bs += 1
+                j -= 1
+            if bs == 1:
+                esc_nl_bs1.append(idx)
+            elif bs == 2:
+                esc_nl_bs2.append(idx)
+            cur = idx + 2
     return (
         line_start,
         line_end,
         unescaped_dqs,
         single_esc_dqs,
-        first_esc_nl,
-        has_rich_vbar,
+        esc_nl_bs1,
+        esc_nl_bs2,
+        rich_vbar_starts,
     )
 
 
@@ -1062,8 +1091,8 @@ def _scan_wrapped_query_url_secret_spans(
     start: int,
     *,
     match_end: int | None = None,
-    line_cache: dict[int, tuple[int, int, list[int], list[int], int, bool]] | None = None,
-    last_line_slot: list[tuple[int, int, list[int], list[int], int, bool] | None] | None = None,
+    line_cache: dict[int, _WrappedLineIndex] | None = None,
+    last_line_slot: list[_WrappedLineIndex | None] | None = None,
     text_has_esc_dq: bool | None = None,
 ) -> tuple[list[tuple[int, int]], int]:
     """Scan a wrapped `http(s)://`/`ws(s)://` or relative `/...?` URL from *start* for secret query value spans."""
@@ -1079,7 +1108,7 @@ def _scan_wrapped_query_url_secret_spans(
     state = "query_key" if is_relative else "authority"
     bracket_depth = 0
     expected_bs = 0
-    line_info: tuple[int, int, list[int], list[int], int, bool] | None = None
+    line_info: _WrappedLineIndex | None = None
     if last_line_slot is not None and last_line_slot[0] is not None:
         cached = last_line_slot[0]
         if cached[0] <= start <= cached[1]:
@@ -1103,8 +1132,9 @@ def _scan_wrapped_query_url_secret_spans(
         raw_line_end,
         unescaped_dqs,
         single_esc_dqs,
-        first_esc_nl,
-        has_rich_vbar,
+        esc_nl_bs1,
+        esc_nl_bs2,
+        rich_vbar_starts,
     ) = line_info
     # Locate enclosing unescaped double-quoted outer JSON string on this raw line (if any).
     if unescaped_dqs:
@@ -1118,6 +1148,7 @@ def _scan_wrapped_query_url_secret_spans(
         outer_str_start = raw_line_start
         outer_str_end = raw_line_end
         in_outer_json_str = False
+    cnt_before = 0
     if in_outer_json_str and single_esc_dqs:
         cnt_before = bisect.bisect_left(single_esc_dqs, start) - bisect.bisect_left(
             single_esc_dqs, outer_str_start
@@ -1132,13 +1163,17 @@ def _scan_wrapped_query_url_secret_spans(
     allow_double = (
         in_balanced_inner_json_str
         or (
-            (not in_outer_json_str or has_esc_dq_global)
+            (not in_outer_json_str or (cnt_before % 2 == 1))
             and start >= 3
             and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t")
         )
         or (start >= 2 and text[start - 2 : start] == '\\"')
     )
-    if not allow_double and has_esc_dq_global:
+    if (
+        not allow_double
+        and has_esc_dq_global
+        and (not in_outer_json_str or (cnt_before % 2 == 1))
+    ):
         win_low = text[max(0, start - 512) : min(n, start + 4096)].lower()
         allow_double = any(
             tok in win_low
@@ -1154,29 +1189,23 @@ def _scan_wrapped_query_url_secret_spans(
             )
         )
     # Detect whether the URL starts inside a Rich boxed source/locals/panel/table frame (`│ ... │` or `\u2502 ... \u2502`).
-    if has_rich_vbar:
-        raw_prefix = text[raw_line_start:start]
-        if _RICH_BOX_SINGLE_PIPE_RE.match(raw_prefix) is not None:
-            line_prefix = raw_prefix
+    if rich_vbar_starts:
+        if _RICH_BOX_SINGLE_PIPE_RE.match(text, raw_line_start, start) is not None:
+            prefix_start = raw_line_start
         else:
             esc_nl_pos = -1
-            if first_esc_nl != -1 and first_esc_nl < start:
-                search_end = start
-                while search_end > raw_line_start:
-                    cand = text.rfind("\\n", raw_line_start, search_end)
-                    if cand == -1:
-                        break
-                    bs_n = 1
-                    k_n = cand - 1
-                    while k_n >= raw_line_start and text[k_n] == "\\":
-                        bs_n += 1
-                        k_n -= 1
-                    if bs_n == 1 or (allow_double and bs_n == 2):
-                        esc_nl_pos = cand
-                        break
-                    search_end = cand - bs_n + 1
-            line_prefix = text[esc_nl_pos + 2 : start] if esc_nl_pos != -1 else raw_prefix
-        rich_col_idx = len(_RICH_VBAR_RE.findall(line_prefix))
+            if esc_nl_bs1:
+                i1 = bisect.bisect_left(esc_nl_bs1, start)
+                if i1 > 0:
+                    esc_nl_pos = esc_nl_bs1[i1 - 1]
+            if allow_double and esc_nl_bs2:
+                i2 = bisect.bisect_left(esc_nl_bs2, start)
+                if i2 > 0 and esc_nl_bs2[i2 - 1] > esc_nl_pos:
+                    esc_nl_pos = esc_nl_bs2[i2 - 1]
+            prefix_start = esc_nl_pos + 2 if esc_nl_pos != -1 else raw_line_start
+        rich_col_idx = bisect.bisect_left(rich_vbar_starts, start) - bisect.bisect_left(
+            rich_vbar_starts, prefix_start
+        )
         in_rich_box = rich_col_idx > 0
     else:
         rich_col_idx = 0
@@ -1512,8 +1541,8 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
     ):
         return text
     spans: list[tuple[int, int]] = []
-    line_cache: dict[int, tuple[int, int, list[int], list[int], int, bool]] = {}
-    last_line_slot: list[tuple[int, int, list[int], list[int], int, bool] | None] = [None]
+    line_cache: dict[int, _WrappedLineIndex] = {}
+    last_line_slot: list[_WrappedLineIndex | None] = [None]
     text_has_esc_dq = '\\"' in text
     pos = 0
     n = len(text)
@@ -3040,7 +3069,7 @@ _PROXY_SCHEME_START_RE = re.compile(
     r"^(?:http|https|socks4|socks4a|socks5|socks5h)://", re.IGNORECASE
 )
 _RAW_EMBED_PROXY_SCHEME_RE = re.compile(
-    r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))(?:http|https|socks4|socks4a|socks5|socks5h)://",
+    r"(?:(?<=')|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'-]))(?:http|https|socks4|socks4a|socks5|socks5h)://",
     re.IGNORECASE,
 )
 _ESC_EMBED_PROXY_SCHEME_RE = re.compile(
@@ -3048,6 +3077,341 @@ _ESC_EMBED_PROXY_SCHEME_RE = re.compile(
     r"(?:http|https|socks4|socks4a|socks5|socks5h)://",
     re.IGNORECASE,
 )
+_RICH_PROXY_CELL_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n'\"\\<>{};()│╭╰─")
+
+
+def _rich_proxy_cell_token_len(cell_text: str) -> int:
+    """Return length of the leading wrapped-URL token inside a Rich table cell (allowing IPv6 `[...]`)."""
+    i = 0
+    n = len(cell_text)
+    b_depth = 0
+    while i < n:
+        ch = cell_text[i]
+        if ch == "[":
+            b_depth += 1
+            i += 1
+            continue
+        if ch == "]" and b_depth > 0:
+            b_depth -= 1
+            i += 1
+            continue
+        if ch in _RICH_PROXY_CELL_STOP_CHARS or (ch == "]" and b_depth == 0):
+            break
+        if ch == "," and _SCHEME_PREFIX_RE.match(cell_text[i + 1 :]):
+            break
+        i += 1
+    return i
+
+
+def _redact_rich_table_wrapped_proxy_urls(text: str) -> str:
+    """Column-aware in-place redaction of wrapped proxy credentials inside N-column Rich boxes/tables."""
+    if (
+        not text
+        or "://" not in text
+        or "@" not in text
+        or (("\n" not in text) and ("\\n" not in text))
+        or (("│" not in text) and ("u2502" not in text) and ("U2502" not in text))
+    ):
+        return text
+    n = len(text)
+    line_cache: dict[int, _WrappedLineIndex] = {}
+    last_line_slot: list[_WrappedLineIndex | None] = [None]
+    text_has_esc_dq = '\\"' in text
+    edits: list[tuple[int, int, str]] = []
+    scan_pos = 0
+    while scan_pos < n:
+        m = _ESC_EMBED_PROXY_SCHEME_RE.search(text, scan_pos)
+        if m is None:
+            break
+        start = m.start()
+        scan_pos = m.end()
+        line_info: _WrappedLineIndex | None = None
+        if last_line_slot[0] is not None:
+            cached = last_line_slot[0]
+            if cached[0] <= start <= cached[1]:
+                line_info = cached
+        if line_info is None:
+            prev_raw_nl = text.rfind("\n", 0, start)
+            raw_line_start = prev_raw_nl + 1
+            if raw_line_start in line_cache:
+                line_info = line_cache[raw_line_start]
+            else:
+                raw_line_end = text.find("\n", start)
+                if raw_line_end == -1:
+                    raw_line_end = n
+                line_info = _build_wrapped_line_index(text, raw_line_start, raw_line_end)
+                line_cache[raw_line_start] = line_info
+            last_line_slot[0] = line_info
+        (
+            raw_line_start,
+            raw_line_end,
+            unescaped_dqs,
+            single_esc_dqs,
+            esc_nl_bs1,
+            esc_nl_bs2,
+            rich_vbar_starts,
+        ) = line_info
+        if not rich_vbar_starts:
+            continue
+        if unescaped_dqs:
+            i_r = bisect.bisect_left(unescaped_dqs, start)
+            open_dq = unescaped_dqs[i_r - 1] if i_r > 0 else -1
+            outer_close_dq = unescaped_dqs[i_r] if i_r < len(unescaped_dqs) else -1
+            outer_str_start = open_dq + 1 if open_dq != -1 else raw_line_start
+            outer_str_end = outer_close_dq if outer_close_dq != -1 else raw_line_end
+            in_outer_json_str = open_dq != -1 and outer_close_dq != -1
+        else:
+            outer_str_start = raw_line_start
+            outer_str_end = raw_line_end
+            in_outer_json_str = False
+        cnt_before = 0
+        if in_outer_json_str and single_esc_dqs:
+            cnt_before = bisect.bisect_left(single_esc_dqs, start) - bisect.bisect_left(
+                single_esc_dqs, outer_str_start
+            )
+            cnt_after = bisect.bisect_left(
+                single_esc_dqs, outer_str_end
+            ) - bisect.bisect_left(single_esc_dqs, start)
+            in_balanced_inner = (cnt_before % 2 == 1) and (cnt_after % 2 == 1)
+        else:
+            in_balanced_inner = False
+        allow_double = (
+            in_balanced_inner
+            or (
+                (not in_outer_json_str or (cnt_before % 2 == 1))
+                and start >= 3
+                and text[start - 3 : start] in ("\\\\n", "\\\\r", "\\\\t")
+            )
+            or (start >= 2 and text[start - 2 : start] == '\\"')
+        )
+        if (
+            not allow_double
+            and text_has_esc_dq
+            and (not in_outer_json_str or (cnt_before % 2 == 1))
+        ):
+            win_low = text[max(0, start - 512) : min(n, start + 4096)].lower()
+            allow_double = any(
+                tok in win_low
+                for tok in ('{\\"', '\\":', ':\\"', '\\"}', '\\",', '\\"]', '\\"http', '\\"ws')
+            )
+
+        if _RICH_BOX_SINGLE_PIPE_RE.match(text, raw_line_start, start) is not None:
+            use_escaped = False
+            expected_bs = 0
+            cur_line_start = raw_line_start
+            cur_line_end = raw_line_end
+            next_row_pos = raw_line_end + 1 if raw_line_end < n else n
+            rich_col_idx = bisect.bisect_left(
+                rich_vbar_starts, start
+            ) - bisect.bisect_left(rich_vbar_starts, raw_line_start)
+        else:
+            esc_nl_pos = -1
+            esc_nl_bs = 0
+            if esc_nl_bs1:
+                i1 = bisect.bisect_left(esc_nl_bs1, start)
+                if i1 > 0:
+                    esc_nl_pos = esc_nl_bs1[i1 - 1]
+                    esc_nl_bs = 1
+            if allow_double and esc_nl_bs2:
+                i2 = bisect.bisect_left(esc_nl_bs2, start)
+                if i2 > 0 and esc_nl_bs2[i2 - 1] > esc_nl_pos:
+                    esc_nl_pos = esc_nl_bs2[i2 - 1]
+                    esc_nl_bs = 2
+            cur_line_start = esc_nl_pos + 2 if esc_nl_pos != -1 else raw_line_start
+            rich_col_idx = bisect.bisect_left(
+                rich_vbar_starts, start
+            ) - bisect.bisect_left(rich_vbar_starts, cur_line_start)
+            if rich_col_idx <= 0:
+                continue
+            use_escaped = True
+            expected_bs = esc_nl_bs
+            eol_limit = outer_str_end if in_outer_json_str else raw_line_end
+            j = start
+            cur_line_end = eol_limit
+            next_row_pos = eol_limit
+            while j < eol_limit:
+                ch_j = text[j]
+                if ch_j in ("\r", "\n"):
+                    cur_line_end = j
+                    next_row_pos = (
+                        j + 2 if (ch_j == "\r" and j + 1 < eol_limit and text[j + 1] == "\n") else j + 1
+                    )
+                    break
+                if ch_j == "\\":
+                    e_len, e_bs = _escaped_nl_len(
+                        text, j, expected_bs, allow_double=allow_double
+                    )
+                    if e_len:
+                        if expected_bs == 0:
+                            expected_bs = e_bs
+                        cur_line_end = j
+                        next_row_pos = j + e_len
+                        break
+                j += 1
+
+        if rich_col_idx <= 0:
+            continue
+        cur_line = text[cur_line_start:cur_line_end].rstrip("\r")
+        if _RICH_BOX_RIGHT_BORDER_RE.search(cur_line) is None:
+            continue
+        m_cell_bar = _RICH_VBAR_RE.search(text, start, cur_line_end)
+        if m_cell_bar is None:
+            continue
+        cell0_raw = text[start : m_cell_bar.start()].rstrip(" \t")
+        if not cell0_raw:
+            continue
+        tok0_len = _rich_proxy_cell_token_len(cell0_raw)
+        if tok0_len < len(cell0_raw):
+            # URL ended before the right border of its starting cell; single-line pass handles it.
+            continue
+        cell_segs: list[tuple[str, int, int]] = [(cell0_raw, start, start + tok0_len)]
+
+        row_pos = next_row_pos
+        row_limit = outer_str_end if (use_escaped and in_outer_json_str) else n
+        for _ in range(64):
+            if row_pos >= row_limit:
+                break
+            r_end = row_limit
+            r_next = row_limit
+            if not use_escaped:
+                nl_p = text.find("\n", row_pos, row_limit)
+                if nl_p != -1:
+                    r_end = nl_p
+                    r_next = nl_p + 1
+            else:
+                j = row_pos
+                while j < row_limit:
+                    ch_j = text[j]
+                    if ch_j in ("\r", "\n"):
+                        r_end = j
+                        r_next = (
+                            j + 2
+                            if (ch_j == "\r" and j + 1 < row_limit and text[j + 1] == "\n")
+                            else j + 1
+                        )
+                        break
+                    if ch_j == "\\":
+                        e_len, _e_bs = _escaped_nl_len(
+                            text, j, expected_bs, allow_double=allow_double
+                        )
+                        if e_len:
+                            r_end = j
+                            r_next = j + e_len
+                            break
+                    j += 1
+            row_str = text[row_pos:r_end].rstrip("\r")
+            extracted = _extract_rich_col_content(row_str, rich_col_idx)
+            if extracted is None:
+                break
+            c_off, c_text = extracted
+            if (
+                not c_text
+                or c_text[0] in (" ", "\t")
+                or c_text.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
+                or _SCHEME_PREFIX_RE.match(c_text)
+            ):
+                break
+            seg_len = _rich_proxy_cell_token_len(c_text)
+            if seg_len <= 0:
+                break
+            cell_segs.append((c_text[:seg_len], row_pos + c_off, row_pos + c_off + seg_len))
+            if seg_len < len(c_text):
+                break
+            row_pos = r_next
+
+        if len(cell_segs) < 2 or not any("@" in s[0] for s in cell_segs):
+            continue
+        win_segs = [s[0] for s in cell_segs]
+        best: tuple[int, str, str, str] | None = None
+        for cand_end in range(1, len(win_segs)):
+            joined = "".join(win_segs[: cand_end + 1])
+            core = joined.rstrip(".,:;!?")
+            if not core or "@" not in core:
+                continue
+            port_tail_segs, _port_tail_seps = _midword_port_tail(win_segs, None, cand_end)
+            has_later_cont = bool(port_tail_segs) or any(
+                "@" in s or s.startswith(":") for s in win_segs[cand_end + 1 :]
+            )
+            next_from_0 = win_segs[1 : cand_end + 1]
+            if _is_complete_url_refusing_join(
+                win_segs[0], next_from_0, core, allow_quotes=False
+            ):
+                forbidden_break_0 = (
+                    _has_forbidden_continuation_token([*next_from_0, *port_tail_segs])
+                    if port_tail_segs
+                    else _has_forbidden_continuation_token(next_from_0)
+                )
+                if best is not None and (not has_later_cont or forbidden_break_0):
+                    break
+                continue
+            if best is not None:
+                next_from_best = win_segs[best[0] + 1 : cand_end + 1]
+                if _is_complete_url_refusing_join(
+                    best[1], next_from_best, core, allow_quotes=False
+                ):
+                    forbidden_break_b = (
+                        _has_forbidden_continuation_token([*next_from_best, *port_tail_segs])
+                        if port_tail_segs
+                        else _has_forbidden_continuation_token(next_from_best)
+                    )
+                    if not has_later_cont or forbidden_break_b:
+                        break
+                    continue
+            redacted_core = _redact_proxy_url_core(core)
+            if redacted_core != core:
+                best = (cand_end, joined, core, redacted_core)
+
+        if best is None:
+            continue
+        cand_end, _joined, core, redacted_core = best
+        scheme_sep = core.find("://")
+        marker = "://[REDACTED]@"
+        m_pos = redacted_core.find(marker)
+        if scheme_sep == -1 or m_pos == -1:
+            continue
+        cred_start = scheme_sep + 3
+        suffix_after_at = redacted_core[m_pos + len(marker) :]
+        cred_end = len(core) - len(suffix_after_at) - 1
+        if not (cred_start < cred_end < len(core) and core[cred_end] == "@"):
+            continue
+        joined_off = 0
+        cred_slices: list[tuple[int, int]] = []
+        at_abs_pos: int | None = None
+        for seg_str, abs_s, _abs_e in cell_segs[: cand_end + 1]:
+            seg_end = joined_off + len(seg_str)
+            if joined_off <= cred_end < seg_end:
+                at_abs_pos = abs_s + (cred_end - joined_off)
+            ov_l = max(cred_start, joined_off)
+            ov_r = min(cred_end, seg_end)
+            if ov_r > ov_l:
+                cred_slices.append((abs_s + (ov_l - joined_off), abs_s + (ov_r - joined_off)))
+            joined_off = seg_end
+        if not cred_slices:
+            continue
+        if at_abs_pos is not None and cred_slices[-1][1] == at_abs_pos:
+            for idx_cs, (cs_s, cs_e) in enumerate(cred_slices):
+                edits.append((cs_s, cs_e, "[REDACTED]" if idx_cs == len(cred_slices) - 1 else ""))
+        elif at_abs_pos is not None:
+            for cs_s, cs_e in cred_slices:
+                edits.append((cs_s, cs_e, ""))
+            edits.append((at_abs_pos, at_abs_pos, "[REDACTED]"))
+        else:
+            for idx_cs, (cs_s, cs_e) in enumerate(cred_slices):
+                edits.append((cs_s, cs_e, "[REDACTED]" if idx_cs == len(cred_slices) - 1 else ""))
+
+    if not edits:
+        return text
+    edits.sort(key=lambda it: it[0])
+    pieces: list[str] = []
+    cursor = 0
+    for e_start, e_end, repl in edits:
+        if e_start < cursor:
+            continue
+        pieces.append(text[cursor:e_start])
+        pieces.append(repl)
+        cursor = e_end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def _process_wrapped_proxy_match(
@@ -3432,6 +3796,12 @@ def _redact_colab_secrets(text: str | None) -> str:
             _replace_urllib3_failed_parse_url, redacted
         )
     if "://" in redacted and "@" in redacted:
+        if (("\n" in redacted) or ("\\n" in redacted)) and (
+            ("│" in redacted) or ("u2502" in redacted) or ("U2502" in redacted)
+        ):
+            if "?" in redacted:
+                redacted = _redact_wrapped_url_query_secrets(redacted)
+            redacted = _redact_rich_table_wrapped_proxy_urls(redacted)
         if "\n" in redacted:
             redacted = _WRAPPED_PROXY_URL_RE.sub(_replace_wrapped_proxy_url, redacted)
         if "\\n" in redacted:
@@ -5002,14 +5372,15 @@ class ColabCliSandbox:
     ) -> bool:
         """Release the active session (or flush pending stops when idle) only if generation matches."""
         with _defer_sigterm_exit(), self._session_lock:
-            if expected_session is None:
-                return False
             if (
                 expected_generation is not None
                 and self._session_generation != expected_generation
             ):
                 return False
-            if self._active_session not in (expected_session, None):
+            if expected_session is None:
+                if self._active_session is not None:
+                    return False
+            elif self._active_session not in (expected_session, None):
                 return False
             self._close_unlocked()
             return True
@@ -6434,6 +6805,8 @@ class ColabCliSandbox:
         )
 
         t0 = time.monotonic()
+        with self._session_lock:
+            initial_gen = self._session_generation
         bound_session: tuple[str, int] | None = None
         try:
             for attempt in range(2):
@@ -6676,5 +7049,8 @@ class ColabCliSandbox:
                             tmp_fp.unlink()
                     except OSError:
                         pass
-                if not self.config.reuse_session and bound_session is not None:
-                    self._close_if_matching(bound_session[0], bound_session[1])
+                if not self.config.reuse_session:
+                    if bound_session is not None:
+                        self._close_if_matching(bound_session[0], bound_session[1])
+                    else:
+                        self._close_if_matching(None, initial_gen)

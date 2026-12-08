@@ -11526,3 +11526,245 @@ def test_r15_p1_colab_generation_cas_recursion_perf_metrics_maxretry_table_port_
                 json.loads(red)
             elif ser_lbl == "2x":
                 json.loads(json.loads(red))
+        # 1x JSON containing escaped quotes `\"` (neighbor field OR same string) must NOT enable allow_double!
+        for esc_lbl, esc_blob in (
+            ("1x-neighbor-esc-dq", json.dumps({"msg": 'bad "cmd"', "stderr": pnl_txt})),
+            (
+                "1x-same-str-esc-dq",
+                json.dumps({"stderr": 'File "app.py", line 1\n' + pnl_txt}),
+            ),
+        ):
+            red_e = _redact_colab_secrets(esc_blob)
+            for lk in ("TYPER_PNL", "PANEL_NL", "112233", "445566", "778899", "AABBCC"):
+                assert lk not in red_e, (width, esc_lbl, lk, red_e)
+            assert "&k=1" in red_e and _redact_colab_secrets(red_e) == red_e
+            json.loads(red_e)
+
+    # Raw & JSON Rich Panel with literal `\n` before wrapped proxy credential.
+    buf_pp = io.StringIO()
+    Console(file=buf_pp, width=50, force_terminal=False, color_system=None).print(
+        Panel(
+            "foo\\nhttps://user:PANEL_PROXY_PASS_9988776655443322@proxy.example.com:8080/path",
+            title="Error",
+            width=50,
+        )
+    )
+    pp_txt = buf_pp.getvalue()
+    for pp_lbl, pp_blob in (
+        ("raw", pp_txt),
+        ("1x-esc-dq", json.dumps({"msg": 'bad "cmd"', "stderr": pp_txt})),
+        ("2x", json.dumps(json.dumps({"stderr": pp_txt}))),
+    ):
+        red_pp = _redact_colab_secrets(pp_blob)
+        assert "PANEL_PROXY" not in red_pp and "55443322" not in red_pp, (pp_lbl, red_pp)
+        assert "[REDACTED]@proxy.example.com:8080" in red_pp, (pp_lbl, red_pp)
+        assert _redact_colab_secrets(red_pp) == red_pp
+
+    # Live Typer `rich_format_error` probe when `google-colab-cli` venv is installed.
+    if real_colab:
+        typer_probe = subprocess.run(
+            [
+                str(Path(real_colab).resolve().parent / "python"),
+                "-c",
+                "import io, click, typer.rich_utils as ru; from rich.console import Console; "
+                "sec='TYPER_LIVE_SEC_112233445566778899'; "
+                "\nfor w in (50, 55):\n b=io.StringIO()\n ru._get_rich_console=lambda stderr=False, _b=b, _w=w: "
+                "Console(file=_b, width=_w, force_terminal=False, color_system=None)\n "
+                "ru.rich_format_error(click.UsageError(f'foo\\\\nhttps://r.io/a?colab-runtime-proxy-token={sec}&k=1'))\n "
+                "print(f'===TW{w}==='); print(b.getvalue())",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if typer_probe.returncode == 0 and "===TW50===" in typer_probe.stdout:
+            for chunk_tw in typer_probe.stdout.split("===TW")[1:]:
+                tw_txt = chunk_tw.split("===\n", 1)[1]
+                for tw_lbl, tw_blob in (
+                    ("raw", tw_txt),
+                    ("1x-esc-dq", json.dumps({"msg": 'bad "cmd"', "stderr": tw_txt})),
+                    ("2x", json.dumps(json.dumps({"stderr": tw_txt}))),
+                ):
+                    red_tw = _redact_colab_secrets(tw_blob)
+                    assert "TYPER_LIVE" not in red_tw and "5566778899" not in red_tw, (
+                        tw_lbl,
+                        red_tw,
+                    )
+                    assert _redact_colab_secrets(red_tw) == red_tw
+
+    # 3-column Rich `Table(overflow="fold")`: wrapped proxy + query credentials in Col 2 and Col 3
+    # without scrambling adjacent columns, plus worst-case `@` wrapping at start of next row.
+    tbl3 = Table(show_header=True)
+    tbl3.add_column("C1", overflow="fold")
+    tbl3.add_column("C2", overflow="fold")
+    tbl3.add_column("C3", overflow="fold")
+    tbl3.add_row(
+        "col1_wraps_across_many_lines_alpha_beta_gamma",
+        "https://proxyuser:TBL3_MID_SEC_112233445566@proxy.corp:8080/api?colab-runtime-proxy-token=TBL3_Q_SEC_9988776655&v=1",
+        "col3_wraps_across_many_lines_one_two_three",
+    )
+    tbl3.add_row(
+        "col1_row2_wraps_delta_epsilon",
+        "col2_row2_wraps_zeta_eta",
+        "https://proxyuser:TBL3_C3_SEC_AABBCCDDEEFF@proxy.corp:8080/tunnel",
+    )
+    buf_tbl3 = io.StringIO()
+    Console(file=buf_tbl3, width=55, force_terminal=False, color_system=None).print(tbl3)
+    tbl3_txt = buf_tbl3.getvalue()
+    for ser_lbl, blob in (
+        ("raw", tbl3_txt),
+        ("1x", json.dumps({"stderr": tbl3_txt})),
+        ("2x", json.dumps(json.dumps({"stderr": tbl3_txt}))),
+    ):
+        red3 = _redact_colab_secrets(blob)
+        for lk in ("TBL3_MID_", "TBL3_Q_", "TBL3_C3_", "445566", "776655", "DDEEFF"):
+            assert lk not in red3, (ser_lbl, lk, red3)
+        for keep in ("col1_wraps", "col3_wraps", "col2_row2", "&v=1"):
+            assert keep in red3, (ser_lbl, keep, red3)
+        assert _redact_colab_secrets(red3) == red3
+        if ser_lbl == "1x":
+            json.loads(red3)
+        elif ser_lbl == "2x":
+            json.loads(json.loads(red3))
+
+    # Deep relative path (40+ wraps at 40 cols) in `MaxRetryError` must not hit wrap cap.
+    deep_40 = _render_maxretry(
+        "/" + ("b" * 1400) + "?authuser=0&colab-runtime-proxy-token=MR_40W_SEC_AABBCC112233",
+        40,
+    )
+    for ser_lbl, blob in (
+        ("raw", deep_40),
+        ("1x", json.dumps({"stderr": deep_40})),
+        ("2x", json.dumps(json.dumps({"stderr": deep_40}))),
+    ):
+        red40 = _redact_colab_secrets(blob)
+        assert "MR_40W_" not in red40 and "112233" not in red40, (ser_lbl, red40)
+        assert _redact_colab_secrets(red40) == red40
+
+    # Trailing-dot and integer:float metric formats accepted by `parse_metrics`.
+    for m_line_h, m_exp_h in (
+        ("1.: 0.9", {"1.": 0.9}),
+        ("100:0.9", {"100": 0.9}),
+    ):
+        red_mh = _redact_colab_secrets(f"/api/a?token=demo\n{m_line_h}\n")
+        assert "demo" not in red_mh and parse_metrics(red_mh) == m_exp_h
+
+    # Worst-case single-line JSON with Rich vbar + 2,000 literal `\n` + `\"` must stay linear (< 1.0s).
+    vbar_2000 = json.dumps(
+        {
+            "stdout": '│ "hdr" │\n'
+            + " ".join(
+                f"x\\\\nhttps://example.org/item/{i:04d}/shard.tar?v=1"
+                for i in range(2000)
+            )
+        }
+    )
+    t_vb = time.perf_counter()
+    _redact_colab_secrets(vbar_2000)
+    assert time.perf_counter() - t_vb < 1.0
+
+    # `reuse_session=False` failed `colab new` cleans up ephemeral state file when idle.
+    sb_fail_new = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r15_fail_new",
+    )
+    sf_fail = sb_fail_new._state_file
+    assert sf_fail is not None
+    sf_fail.write_text("{}", encoding="utf-8")
+    sb_fail_new._run_colab = (  # type: ignore[method-assign]
+        lambda sub_args, **_kw: subprocess.CompletedProcess(
+            sub_args, 1 if sub_args and sub_args[0] == "new" else 0, "", "quota exceeded"
+        )
+    )
+    res_fn = sb_fail_new.run_project(proj, entry_point="main.py", timeout_sec=10)
+    assert res_fn.returncode == -1 and not sf_fail.exists()
+
+    # `@` wrapping at col 0 of next row in a 3-col Rich table preserves `[REDACTED]@host` and all columns.
+    at_col0_tbl = (
+        "│ col1_part1 │ http://user:AT0_SECRET_1122 │ col3_part1 │\n"
+        "│ col1_part2 │ @proxy.example.org:8080/x   │ col3_part2 │\n"
+    )
+    for at_lbl, at_blob in (
+        ("raw", at_col0_tbl),
+        ("1x", json.dumps({"stderr": at_col0_tbl})),
+    ):
+        red_at = _redact_colab_secrets(at_blob)
+        assert "AT0_SECRET" not in red_at and "1122" not in red_at, (at_lbl, red_at)
+        assert "[REDACTED]@proxy.example.org:8080/x" in red_at, (at_lbl, red_at)
+        for keep in ("col1_part1", "col1_part2", "col3_part1", "col3_part2"):
+            assert keep in red_at, (at_lbl, keep, red_at)
+        assert _redact_colab_secrets(red_at) == red_at
+
+    # Real two-thread `reuse_session=False` race: Thread A finishing after replacement must not stop Thread B's VM.
+    import threading
+
+    sb_thr = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            keep_alive=False,
+            reuse_session=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "w_r15_thr",
+    )
+    stops_thr: list[str] = []
+    exec_a_in = threading.Event()
+    b_ready = threading.Event()
+    b_go = threading.Event()
+
+    def _run_thr(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        cmd = sub_args[0] if sub_args else ""
+        if cmd == "stop":
+            stops_thr.append(sub_args[sub_args.index("-s") + 1])
+            return subprocess.CompletedProcess(sub_args, 0, "", "")
+        if cmd == "exec":
+            if not exec_a_in.is_set():
+                exec_a_in.set()
+                assert b_ready.wait(timeout=5.0)
+                return subprocess.CompletedProcess(
+                    sub_args,
+                    0,
+                    'accuracy: 0.9\n__RC_COLAB_META__:{"returncode":0,"timed_out":false,"elapsed_sec":0.1}\n',
+                    "",
+                )
+            b_ready.set()
+            assert b_go.wait(timeout=5.0)
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                'accuracy: 0.95\n__RC_COLAB_META__:{"returncode":0,"timed_out":false,"elapsed_sec":0.1}\n',
+                "",
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_thr._run_colab = _run_thr  # type: ignore[method-assign]
+    t_a = threading.Thread(
+        target=lambda: sb_thr.run_project(proj, entry_point="main.py", timeout_sec=10)
+    )
+    t_a.start()
+    assert exec_a_in.wait(timeout=5.0)
+    sess_a_thr = sb_thr._active_session
+    assert sess_a_thr is not None
+    sb_thr._invalidate_dead_session(expected_session=sess_a_thr)
+    t_b = threading.Thread(
+        target=lambda: sb_thr.run_project(proj, entry_point="main.py", timeout_sec=10)
+    )
+    t_b.start()
+    assert b_ready.wait(timeout=5.0)
+    sess_b_thr = sb_thr._active_session
+    assert sess_b_thr is not None and sess_b_thr != sess_a_thr
+    t_a.join(timeout=5.0)
+    assert not t_a.is_alive()
+    assert sb_thr._active_session == sess_b_thr and sess_b_thr not in stops_thr
+    b_go.set()
+    t_b.join(timeout=5.0)
+    assert not t_b.is_alive()
+    assert sess_b_thr in stops_thr and sb_thr._active_session is None

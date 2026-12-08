@@ -141,10 +141,12 @@ _ERROR_RESULT_DIAG_KEYS: tuple[str, ...] = (
     "status",
     "error",
     "detail",
+    "details",
     "code",
     "reason",
     "retryable",
     "message",
+    "msg",
     "finished_reason",
     "finish_reason",
 )
@@ -457,6 +459,20 @@ def _is_unclosed_brace_fragment(body: str) -> bool:
     return depth > 0
 
 
+_TRUNCATED_NON_ERROR_LOG_LEVEL_RE = re.compile(
+    r'"(?:level|severity)"\s*:\s*"(?:trace|debug|info|warn|warning)"',
+    re.I,
+)
+
+
+def _is_truncated_non_error_json_log(body: str) -> bool:
+    """Return True iff *body* is an unclosed JSON fragment with a non-error `level`/`severity`."""
+    return bool(
+        _is_unclosed_brace_fragment(body)
+        and _TRUNCATED_NON_ERROR_LOG_LEVEL_RE.search(body)
+    )
+
+
 def _find_truncated_json_span_end(
     text: str,
     brace_pos: int,
@@ -534,6 +550,15 @@ def _read_agy_error_block(
         parsed_dict = obj if isinstance(obj, dict) else None
         raw = text[err_pos:end_pos].strip()
         return err_pos, end_pos, raw, parsed_dict, end_pos
+    if ws_pos < n and text[ws_pos] == "[" and _can_start_json_container(text, ws_pos):
+        try:
+            arr_obj, end_pos = decoder.raw_decode(text, ws_pos)
+        except json.JSONDecodeError:
+            arr_obj = None
+            end_pos = -1
+        if isinstance(arr_obj, list):
+            raw = text[err_pos:end_pos].strip()
+            return err_pos, end_pos, raw, None, end_pos
 
     nl_ws = ws_pos
     if nl_ws < n and text[nl_ws] in "\r\n":
@@ -845,7 +870,7 @@ def _is_warning_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
         if v is not None and (not isinstance(v, str) or v.strip() != ""):
             return False
     nested_non_empty: list[Any] = []
-    for nk in ("error", "detail"):
+    for nk in ("error", "detail", "details"):
         if nk not in meta:
             continue
         nv = meta.get(nk)
@@ -1085,7 +1110,7 @@ def _is_non_error_log_list(items: Any, *, depth: int = 0) -> bool:
         if it is None or (isinstance(it, str) and not it.strip()):
             continue
         if isinstance(it, list):
-            if not it:
+            if _is_empty_diag_list(it, depth=depth + 1):
                 continue
             if not _is_non_error_log_list(it, depth=depth + 1):
                 return False
@@ -1110,11 +1135,13 @@ def _is_non_error_log_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
     if _is_non_error_json_log(meta) or _is_warning_only_err_meta(meta, depth=depth):
         return True
     for k in _WARNING_FATAL_OUTER_KEYS:
+        if k in ("message", "msg"):
+            continue
         v = meta.get(k)
         if v is not None and (not isinstance(v, str) or v.strip() != ""):
             return False
     nested_non_empty: list[Any] = []
-    for nk in ("error", "detail", "details"):
+    for nk in ("error", "detail", "details", "message", "msg"):
         if nk not in meta:
             continue
         nv = meta.get(nk)
@@ -1122,6 +1149,8 @@ def _is_non_error_log_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
             continue
         if isinstance(nv, list) and _is_empty_diag_list(nv, depth=depth + 1):
             continue
+        if nk in ("message", "msg") and not isinstance(nv, str):
+            return False
         nested_non_empty.append(nv)
     if not nested_non_empty:
         return False
@@ -1624,6 +1653,25 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
         or _is_print_timeout_meta(merged)
     )
     if not has_known_identity:
+        details_val = merged.get("details")
+        if details_val is not None:
+            det_meta = _normalize_err_meta(details_val, depth=depth + 1)
+            if isinstance(det_meta, dict):
+                for k, v in det_meta.items():
+                    if k == "retryable":
+                        merged.setdefault("retryable", v)
+                    elif (
+                        k == "status"
+                        and _norm_err_identity(merged.get("status"))
+                        in ("", *_GENERIC_WRAPPER_STATUSES)
+                    ) or not _norm_err_identity(merged.get(k)):
+                        merged[k] = v
+                has_known_identity = (
+                    _is_terminal_client_err_identity(merged)
+                    or _is_transient_err_identity(merged)
+                    or _is_print_timeout_meta(merged)
+                )
+    if not has_known_identity:
         msg_str = merged.get("message") or merged.get("msg")
         if isinstance(msg_str, str) and msg_str.strip():
             synth = _synthesize_text_err_meta(msg_str)
@@ -1653,8 +1701,10 @@ def _synthesized_block_meta(
     if not body:
         return None
     if _is_unclosed_brace_fragment(body):
-        # Unclosed truncated JSON `AGY_ERROR: {...`: only synthesize `print_timeout`;
-        # do not synthesize complete structured metadata from partial fragments.
+        # Unclosed truncated JSON `AGY_ERROR: {...`: ignore non-error log fragments;
+        # otherwise only synthesize `print_timeout` from partial fragments.
+        if _is_truncated_non_error_json_log(body):
+            return None
         if "print_timeout" in body.lower():
             return {"reason": "print_timeout", "retryable": False}
         return None
@@ -1675,8 +1725,10 @@ def _is_agy_block_dropped(
         if parsed_dict is not None:
             if _is_non_error_log_only_err_meta(parsed_dict):
                 return True
-        elif _is_plain_warning_agy_error(raw) or _is_non_error_log_string(
-            _agy_error_body(raw)
+        elif (
+            _is_plain_warning_agy_error(raw)
+            or _is_non_error_log_string(_agy_error_body(raw))
+            or _is_truncated_non_error_json_log(_agy_error_body(raw))
         ):
             return True
     if active_meta is not None:
@@ -1703,6 +1755,8 @@ def _has_actionable_agy_error(
         if _is_plain_warning_agy_error(raw) or _is_non_error_log_string(body):
             continue
         if _is_unclosed_brace_fragment(body):
+            if _is_truncated_non_error_json_log(body):
+                continue
             low = body.lower()
             if empty_output or "print_timeout" in low or "deadline_exceeded" in low:
                 return True
@@ -1887,7 +1941,9 @@ def _has_structured_err_detail(val: Any, *, depth: int = 0) -> bool:
             return True
         if "detail" in val and _has_structured_err_detail(val.get("detail"), depth=depth + 1):
             return True
-        msg = val.get("message")
+        if "details" in val and _has_structured_err_detail(val.get("details"), depth=depth + 1):
+            return True
+        msg = val.get("message") or val.get("msg")
         if isinstance(msg, str) and msg.strip() and not _is_non_error_log_string(msg, depth=depth + 1):
             synth = _synthesize_text_err_meta(_strip_non_error_log_text(msg, depth=depth + 1))
             if isinstance(synth, dict) and (
@@ -2092,7 +2148,7 @@ def _sanitize_agy_error_raw(
     body = _agy_error_body(raw)
     if not body:
         return raw
-    if _is_non_error_log_string(body):
+    if _is_non_error_log_string(body) or _is_truncated_non_error_json_log(body):
         return ""
     cleaned = _strip_non_error_log_text(body)
     if not cleaned:
@@ -2191,7 +2247,7 @@ def _filter_active_agy_errors(
                     pos = brace_pos + 1
                 continue
             if isinstance(obj, dict):
-                if _is_non_error_json_log(obj):
+                if _is_non_error_log_only_err_meta(obj):
                     line_start = text.rfind("\n", 0, brace_pos) + 1
                     prefix = text[line_start:brace_pos]
                     drop_start = (
@@ -2203,6 +2259,24 @@ def _filter_active_agy_errors(
                         else brace_pos
                     )
                     edits.append((drop_start, end_pos, ""))
+                else:
+                    san_obj = _sanitize_diag_value(obj)
+                    if san_obj is None:
+                        line_start = text.rfind("\n", 0, brace_pos) + 1
+                        prefix = text[line_start:brace_pos]
+                        drop_start = (
+                            line_start
+                            if (
+                                not prefix.strip()
+                                or _BRACKET_TAG_PREFIX_RE.fullmatch(prefix)
+                            )
+                            else brace_pos
+                        )
+                        edits.append((drop_start, end_pos, ""))
+                    elif san_obj != obj:
+                        edits.append(
+                            (brace_pos, end_pos, json.dumps(san_obj, sort_keys=True))
+                        )
                 pos = end_pos
                 continue
             pos = brace_pos + 1

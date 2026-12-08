@@ -5021,3 +5021,93 @@ def test_r15_p1_agy_error_arrays_plain_sanitization_non_error_logs_details_and_n
         assert (
             backoff_seconds(1, str(exc_14.value), CliRetryPolicy(), jitter=1) == 30.0
         ), str(exc_14.value)
+
+    # Hardening regressions: top-level `msg`/`details` result payloads, multi-line `AGY_ERROR: [...]`,
+    # nested `[null]` non-error lists, message-only debug dicts on exit-0, bare stderr JSON dicts,
+    # and unclosed truncated non-error log fragments.
+    for benign_hard in (
+        'AGY_ERROR: [\n  {"level": "warning", "message": "telemetry"}\n]',
+        'AGY_ERROR: {"error": [[{"level": "debug", "message": "print_timeout"}], [null]]}',
+        'AGY_ERROR: {"message": "{\\"level\\": \\"debug\\", \\"message\\": \\"print_timeout\\"}"}',
+    ):
+        out_h = provider.parse_outcome(
+            stdout=ok_payload, stderr=benign_hard, returncode=0, capture_dir=cap_txt
+        )
+        assert out_h.text == "done", (benign_hard, out_h)
+
+    for out_h1, err_h1, cap_h1 in (
+        (
+            'AGY_ERROR: [\n  {"level": "debug", "message": "print_timeout"},\n  {"code": 429, "message": "rate limit"}\n]',
+            "",
+            cap_txt,
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "msg": 'HTTP 429 Too Many Requests {"level": "debug", "message": "print_timeout"}',
+                }
+            ),
+            "",
+            cap_txt,
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "details": [{"code": 429, "message": "rate limit"}],
+                }
+            ),
+            "",
+            cap_txt,
+        ),
+        ("", json.dumps({"event": "error", **grpc_details_err}), cap_txt),
+        ("", json.dumps(grpc_details_err), cap_txt),
+        (
+            "",
+            '{"error": [{"level": "debug", "message": "print_timeout"}], "detail": [null]}\n'
+            'AGY_ERROR: {"code": 429, "message": "rate limit"}',
+            cap_txt,
+        ),
+        (
+            "",
+            'AGY_ERROR: {"level": "debug", "message": "print_timeout"\n'
+            'AGY_ERROR: {"code": 429, "message": "rate limit"}',
+            cap_txt,
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_h1:
+            provider.parse_outcome(
+                stdout=out_h1, stderr=err_h1, returncode=1, capture_dir=cap_h1
+            )
+        assert "print_timeout" not in str(exc_h1.value).lower(), (
+            out_h1,
+            err_h1,
+            str(exc_h1.value),
+        )
+        assert (
+            backoff_seconds(1, str(exc_h1.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (out_h1, err_h1, str(exc_h1.value))
+
+    # Outer terminal 401 must not be overridden by a 429 inside `details`; real message errors on exit-0 still fail.
+    with pytest.raises(CliBackendError) as exc_h2:
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "code": 401,
+                    "details": [{"code": 429, "message": "rate limit"}],
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_h2.value, CliRetryableError)
+    with pytest.raises(CliBackendError):
+        provider.parse_outcome(
+            stdout=ok_payload,
+            stderr='AGY_ERROR: {"message": "real failure"}',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
