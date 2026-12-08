@@ -6220,3 +6220,359 @@ def test_r18_agy_parser_sanitizer_precedence_and_linear_scaling(tmp_path: Path) 
         assert t4 / max(t1, 0.5) < 8.0, (
             f"{lbl} quadratic scaling regressed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
         )
+
+
+def test_r19_agy_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
+    """Round 19 regressions for all 5 P0 + 12 P1 Subsystem A items and N-vs-4N scaling gates."""
+    import contextlib
+    import time
+
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r19_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "r19_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+    ok_s = json.dumps({"status": "SUCCESS", "response": "done"})
+
+    # R18-P0-A5: Truncated request array MUST NOT return echoed indented example as model answer.
+    with pytest.raises(CliBackendError) as exc_p0a5:
+        provider.parse_outcome(
+            stdout='Request body: [\n  {"status":"SUCCESS","response":"example"}',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_p0a5.value, CliRetryableError)
+    assert "example" not in str(exc_p0a5.value)
+    # Col-0 valid JSON or AGY_ERROR after truncated request array still recovers / reports error.
+    assert (
+        provider.parse_outcome(
+            stdout='Request body: [\n  {"status":"SUCCESS","response":"example"}\n' + ok_s,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "done"
+    )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='Request body: [\n  {"status":"SUCCESS","response":"example"}\nAGY_ERROR: HTTP 503\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+
+    # R18-P1-A1: Extended bracket tag prefixes accepted; JSON containers and primitive lists rejected.
+    for tag_ok in (
+        "[2026-01-01T09:00:00+08:00]",
+        "[worker=1]",
+        "[2026-01-01 09:00:00,123]",
+        "[2026-01-01T09:00:00.123456789+08:00]",
+    ):
+        assert (
+            provider.parse_outcome(
+                stdout=f"{ok_s}\n{tag_ok} AGY_ERROR: WARNING: stale\n",
+                stderr="",
+                returncode=0,
+                capture_dir=cap_txt,
+            ).text
+            == "done"
+        ), tag_ok
+    for tag_bad in ('[{"code":401}] ', "[401] ", "[1, 2] ", "[true, null] ", "[a\nb] "):
+        assert not agy_mod._is_bracket_tag_prefix(tag_bad), tag_bad
+
+    # R18-P1-A2: Glued AGY_ERROR info log + error payload/event (with usage/num_turns/event) fails on rc=0.
+    for glued_a2 in (
+        'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"usage":{}}\n' + ok_s,
+        'AGY_ERROR: {"level":"info"}{"status":"ERROR","code":429,"num_turns":1}\n' + ok_s,
+        'AGY_ERROR: {"level":"info"}{"event":"step","status":"ERROR","code":429}\n' + ok_s,
+        'AGY_ERROR: {"level":"info"}{"event":"status","error":"HTTP 429"}\n' + ok_s,
+    ):
+        with pytest.raises(CliRetryableError):
+            provider.parse_outcome(
+                stdout=glued_a2, stderr="", returncode=0, capture_dir=cap_txt
+            )
+
+    # R18-P1-A3: Skipped stdout JSON array does not reappear in diagnostic stdout gap or leak 429 prose.
+    with pytest.raises(CliBackendError) as exc_a3:
+        provider.parse_outcome(
+            stdout='Request body: [{"response":"HTTP 429 Too Many Requests"}]\ninvalid flag --bad',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a3.value, CliRetryableError)
+    assert "HTTP 429" not in str(exc_a3.value)
+
+    # R18-P1-A4: Literal AGY_ERROR inside stderr JSON array does not reject rc=0 SUCCESS.
+    assert (
+        provider.parse_outcome(
+            stdout=ok_s,
+            stderr='Request body: ["AGY_ERROR: HTTP 401"]',
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "done"
+    )
+
+    # R18-P1-A5: AGY_ERROR truncated JSON strips response/structured_output and never fabricates print_timeout.
+    for benign_trunc_resp in (
+        'AGY_ERROR: {"status":"SUCCESS","response":"mention print_timeout',
+        'AGY_ERROR: {"response":"mention deadline_exceeded',
+    ):
+        assert (
+            provider.parse_outcome(
+                stdout=ok_s,
+                stderr=benign_trunc_resp,
+                returncode=0,
+                capture_dir=cap_txt,
+            ).text
+            == "done"
+        ), benign_trunc_resp
+    for retry_trunc in (
+        'AGY_ERROR: {"code":429,"response":"SECRET_A5 print_timeout',
+        'AGY_ERROR: {"code":503,"structured_output":{"note":"SECRET_A5 print_timeout',
+        'AGY_ERROR: {"reason":"rate_limit","response":"SECRET_A5 deadline_exceeded',
+    ):
+        with pytest.raises(CliRetryableError) as exc_a5:
+            provider.parse_outcome(
+                stdout="", stderr=retry_trunc, returncode=1, capture_dir=cap_txt
+            )
+        assert "SECRET_A5" not in str(exc_a5.value)
+        assert "print_timeout" not in str(exc_a5.value).lower()
+
+    # R18-P1-A6: Unrelated keys (`prompt`) and complete `response` stripped even when `error` is truncated.
+    with pytest.raises(CliRetryableError) as exc_a6a:
+        provider.parse_outcome(
+            stdout="",
+            stderr='{"prompt":"SECRET_PROMPT_A6","code":429,"response":"SECRET_MODEL_PROSE_DO_NOT_LEAK',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "SECRET_PROMPT_A6" not in str(exc_a6a.value)
+    assert "SECRET_MODEL_PROSE_DO_NOT_LEAK" not in str(exc_a6a.value)
+    with pytest.raises(CliBackendError) as exc_a6b:
+        provider.parse_outcome(
+            stdout="",
+            stderr='{"response":"SECRET_MODEL_PROSE_DO_NOT_LEAK","error":"HTTP 429',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert "SECRET_MODEL_PROSE_DO_NOT_LEAK" not in str(exc_a6b.value)
+
+    # R18-P1-A7: Benign truncated records ignored; assistant delta never overrides 503; truncated event:"error" kept.
+    for benign_a7 in (
+        'AGY_ERROR: {"code":0,"msg":"ok',
+        'AGY_ERROR: {"code":200,"msg":"ok',
+        'AGY_ERROR: {"status":"WARNING","msg":"stale',
+        'AGY_ERROR: {"level":"warn","status":"WARNING","msg":"stale',
+        'AGY_ERROR: {"retryable":false,"msg":"ok',
+    ):
+        assert (
+            provider.parse_outcome(
+                stdout=ok_s, stderr=benign_a7, returncode=0, capture_dir=cap_txt
+            ).text
+            == "done"
+        ), benign_a7
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"event":"error","code":503}\n{"event":"assistant","delta":"hi","retryable":false',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    with pytest.raises(CliBackendError) as exc_a7_ev:
+        provider.parse_outcome(
+            stdout='{"event":"error","response":"SECRET_PARTIAL_A7',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_stream,
+        )
+    assert "no output" not in str(exc_a7_ev.value)
+    assert "SECRET_PARTIAL_A7" not in str(exc_a7_ev.value)
+
+    # R18-P1-A8: Later truncated stream error event overrides earlier 429 or event:"result" SUCCESS.
+    with pytest.raises(CliBackendError) as exc_a8a:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","code":429}\n{"event":"error","code":401,"message":"interrupted',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_a8a.value, CliRetryableError)
+    assert "401" in str(exc_a8a.value)
+    with pytest.raises(CliBackendError) as exc_a8b:
+        provider.parse_outcome(
+            stdout='{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n{"event":"error","code":401,"message":"interrupted',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_stream,
+        )
+    assert not isinstance(exc_a8b.value, CliRetryableError)
+    assert "401" in str(exc_a8b.value)
+
+    # R18-P1-A9: Quoted request prompt inside `msg` does not flip HTTP 429 to terminal `print_timeout`.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "code": 429,
+                    "msg": 'Request body: {"prompt":"print_timeout"}',
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # R18-P1-A10: Unqualified nested `retryable:true` never overrides outer terminal 401; `detail` == `details`.
+    for fld in ("detail", "details", "message", "msg", "error"):
+        nested_val: Any = [{"retryable": True}] if fld == "details" else {"retryable": True}
+        with pytest.raises(CliBackendError) as exc_a10:
+            provider.parse_outcome(
+                stdout=json.dumps({"status": "ERROR", "code": 401, fld: nested_val}),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_a10.value, CliRetryableError), fld
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps({"status": "ERROR", "code": 401, "retryable": True}),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout=json.dumps(
+                {
+                    "status": "UNAVAILABLE",
+                    "code": 503,
+                    "retryable": True,
+                    "detail": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "retryable": False,
+                    },
+                }
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # R18-P1-A11: Multiline SUCCESS recovery succeeds after >16 malformed candidate lines.
+    pretty_ok = '{\n  "status": "SUCCESS",\n  "response": "RECOVERED_AFTER_25"\n}\n'
+    assert (
+        provider.parse_outcome(
+            stdout=('{"broken":1\n' * 25) + pretty_ok,
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "RECOVERED_AFTER_25"
+    )
+
+    # N-vs-4N linear scaling gates for all newly discovered quadratic shapes in Subsystem A.
+    def _min_ms(fn: Any, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            with contextlib.suppress(CliBackendError):
+                fn(n)
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    r19_scaling: list[tuple[str, int, int, Any]] = [
+        (
+            "R18-P0-A1_unclosed_dirty_braces",
+            2000,
+            8000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr=('x {"a": 1, "b": ' * n) + "}\n",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R18-P0-A1_nested_closing_dirty_braces",
+            2000,
+            8000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr=('x {"a": ' * n) + ("}" * n) + "\n",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R18-P0-A2_bracket_closes_before",
+            2000,
+            8000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr=("[a " * n) + "] {}\n",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R18-P0-A3_same_line_prefix_clean",
+            1000,
+            4000,
+            lambda n: agy_mod._extract_stdout_error_meta(
+                '{"event":"assistant","delta":"a"}' * n,
+                include_stream_error_events=False,
+            ),
+        ),
+        (
+            "R18-P0-A6_scan_agy_error_blocks",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout="",
+                stderr=('x {"a": 1, "b": ' * n) + "\nAGY_ERROR: HTTP 503\n",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+        (
+            "R18-P1-A0_glued_valid_dicts",
+            1000,
+            4000,
+            lambda n: agy_mod._filter_active_agy_errors('{"a":1}' * n, None),
+        ),
+        (
+            "R18-P1-A11_unclosed_quoted_key_lines",
+            1000,
+            4000,
+            lambda n: provider.parse_outcome(
+                stdout=('{"broken": 1\n"k": 1\n') * n,
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            ),
+        ),
+    ]
+    for lbl, n1, n2, fn in r19_scaling:
+        t1 = _min_ms(fn, n1)
+        t4 = _min_ms(fn, n2)
+        assert t4 / max(t1, 0.5) < 6.0 and t4 < 100.0, (
+            f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )

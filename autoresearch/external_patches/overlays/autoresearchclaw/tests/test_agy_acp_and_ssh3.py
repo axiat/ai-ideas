@@ -13014,3 +13014,331 @@ def test_r18_colab_redos_rich_boxes_metrics_scaling_and_rebind_safety(
     sb_b7_r._run_colab = _run_b7_retry  # type: ignore[method-assign]
     assert sb_b7_r._ensure_session() == "train"
     assert sb_b7_r._session_endpoints.get("train") == "m-s-captured-retry"
+
+
+def test_r19_colab_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
+    """Round 19 regressions for all 3 P0 + 12 P1 Subsystem B items and N-vs-4N scaling gates."""
+    import io
+    import subprocess
+    import time
+
+    from rich import box as rich_box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _redact_colab_secrets,
+        _resolve_stop_target,
+    )
+
+    def _render(obj: object, width: int = 60) -> str:
+        buf = io.StringIO()
+        Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            no_color=True,
+        ).print(obj)
+        return buf.getvalue()
+
+    # R18-P0-B2 functional: Rich comma-separated URLs preserve prefix URL and redact wrapped proxy credentials.
+    s_b2 = (
+        "│ https://safe.example.com/a,https://u2:s3cr3t │\n"
+        "│ _pass_999@proxy2.internal:8080/path          │"
+    )
+    r_b2 = _redact_colab_secrets(s_b2)
+    assert "https://safe.example.com/a," in r_b2, r_b2
+    assert "s3cr3t" not in r_b2 and "_pass_999" not in r_b2, r_b2
+    assert _redact_colab_secrets(r_b2) == r_b2
+
+    # R18-P0-B4: NEVER run unlocked post-bootstrap endpoint capture for non-ephemeral shared friendly names.
+    sf_b4 = tmp_path / "r19_b4_sessions.json"
+    sf_b4.write_text("{}", encoding="utf-8")
+    fake_bin_b4 = tmp_path / "fake_colab_r19_b4"
+    fake_bin_b4.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin_b4.chmod(0o755)
+    sb_b4 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin_b4),
+            session_name="train",
+            state_file=str(sf_b4),
+            reuse_session=True,
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r19_b4",
+    )
+    sb_b4._probe_existing_sessions_stdout = lambda **_kw: ""  # type: ignore[method-assign]
+    sb_b4._list_session_entries = lambda **_kw: []  # type: ignore[method-assign]
+    sb_b4._run_colab = (  # type: ignore[method-assign]
+        lambda sub_args, **_kw: subprocess.CompletedProcess(sub_args, 0, "ok", "")
+    )
+
+    def _rebind_during_bootstrap(_sess: str) -> None:
+        sf_b4.write_text(json.dumps({"train": {"endpoint": "vm-B"}}), encoding="utf-8")
+
+    sb_b4._run_session_bootstrap_once = _rebind_during_bootstrap  # type: ignore[method-assign]
+    cap_calls = {"n": 0}
+    orig_cap = ColabCliSandbox._capture_session_endpoint
+
+    def _flaky_cap(sess_name: str, **kw: object) -> str | None:
+        cap_calls["n"] += 1
+        if cap_calls["n"] <= 2:
+            return None
+        return orig_cap(sb_b4, sess_name, **kw)  # type: ignore[arg-type]
+
+    sb_b4._capture_session_endpoint = _flaky_cap  # type: ignore[method-assign]
+    assert sb_b4._ensure_session() == "train"
+    assert cap_calls["n"] == 2
+    assert "train" not in sb_b4._session_endpoints
+    target, _fb, _allow_fb = _resolve_stop_target(
+        "train",
+        owned_ep=sb_b4._session_endpoints.get("train"),
+        state_file_path=sf_b4,
+        is_ephemeral_store=False,
+        allow_endpoint_fallback=True,
+        refuse_unverified_friendly=True,
+    )
+    assert target is None
+
+    # R18-P1-B1: Table(padding=(0, 2)) redacts wrapped tails across all 3 detectors.
+    for lbl, val, leaks in (
+        (
+            "basic",
+            "Authorization: Basic YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+            ("YWJj", "dnd4eXo"),
+        ),
+        (
+            "query",
+            "https://example.org/api/v1/sessions?access_token=TOK_PAD2_PART1_PART2_SECRET",
+            ("TOK_PAD2", "PART2_SECRET"),
+        ),
+        (
+            "colab_tok",
+            "X-Colab-Runtime-Proxy-Token: COLAB_PAD2_PART1_PART2_SECRET_END",
+            ("COLAB_PAD2", "SECRET_END"),
+        ),
+    ):
+        t_p2 = Table(padding=(0, 2))
+        t_p2.add_column("Field", width=10, overflow="fold")
+        t_p2.add_column("Value", width=26, overflow="fold")
+        t_p2.add_row("req", val)
+        red_p2 = _redact_colab_secrets(_render(t_p2, 60))
+        for lk in leaks:
+            assert lk not in red_p2, (lbl, lk, red_p2)
+        assert _redact_colab_secrets(red_p2) == red_p2
+
+    # R18-P1-B2: Multiline Col-0 labels (2-col and 3-col) do not split logical row or leak wrapped secrets.
+    for col0 in ("Header\n(auth)", "HTTP\nheader", "Header\n\nNote"):
+        for val, leaks in (
+            (
+                "Authorization: Bearer ML_B2_SECRET_PART1_PART2_TAIL",
+                ("ML_B2_SECRET", "PART2_TAIL"),
+            ),
+            (
+                "Authorization: Basic YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+                ("YWJj", "dnd4eXo"),
+            ),
+            (
+                "X-Colab-Runtime-Proxy-Token: ML_COLAB_PART1_PART2_TAIL",
+                ("ML_COLAB", "PART2_TAIL"),
+            ),
+        ):
+            t2 = Table()
+            t2.add_column("Field", width=12, overflow="fold")
+            t2.add_column("Value", width=24, overflow="fold")
+            t2.add_row(col0, val)
+            red2 = _redact_colab_secrets(_render(t2, 60))
+            for lk in leaks:
+                assert lk not in red2, (col0, lk, red2)
+        t3 = Table()
+        t3.add_column("ID", width=4, overflow="fold")
+        t3.add_column("Field", width=12, overflow="fold")
+        t3.add_column("Value", width=24, overflow="fold")
+        t3.add_row("1", col0, "Authorization: Bearer ML3_SECRET_PART1_PART2_TAIL")
+        red3 = _redact_colab_secrets(_render(t3, 60))
+        assert "ML3_SECRET" not in red3 and "PART2_TAIL" not in red3, (col0, red3)
+
+    # R18-P1-B3: CJK wide-character label in rich.box.ASCII preserves width alignment and redacts Bearer token.
+    t_cjk = Table(box=rich_box.ASCII)
+    t_cjk.add_column("名称", overflow="fold")
+    t_cjk.add_column("值", width=26, overflow="fold")
+    t_cjk.add_row("请求", "Authorization: Bearer CJK_SECRET_PART1_PART2_TAIL")
+    rendered_cjk = _render(t_cjk, 60)
+    for ser_cjk in (
+        rendered_cjk,
+        json.dumps({"t": rendered_cjk}),
+        json.dumps({"t": rendered_cjk}, ensure_ascii=False),
+    ):
+        rcjk = _redact_colab_secrets(ser_cjk)
+        assert "CJK_SECRET" not in rcjk and "PART2_TAIL" not in rcjk, rcjk
+
+    # R18-P1-B4: Cross-field single-quote span clamped in 1x JSON and 2x JSON+repr.
+    box_b4 = (
+        "│ Authorization: Bearer TOP_B4_SEC │\n"
+        "│ RET_B4_TAIL_999                  │"
+    )
+    for payload_b4 in (
+        json.dumps({"a": "note: 'unmatched", "b": box_b4, "c": "say 'ok' done"}),
+        json.dumps({"a": "prefix: " + repr(box_b4), "b": "note 'ok' done"}),
+        json.dumps(
+            json.dumps({"a": "note: 'unmatched", "b": box_b4, "c": "say 'ok' done"})
+        ),
+        json.dumps(
+            {"a": "prefix: " + repr(box_b4), "b": "note 'ok' done"}, ensure_ascii=False
+        ),
+    ):
+        rb4 = _redact_colab_secrets(payload_b4)
+        assert "TOP_B4_SEC" not in rb4 and "RET_B4_TAIL_999" not in rb4, rb4
+
+    # R18-P1-B5: ML metrics preserved after Bearer and JSON `"val_loss": 0.42` preserved after Custom.
+    rb5a = _redact_colab_secrets(
+        "│ Authorization: Bearer │\n│ val_loss=0.1234       │\n│ epoch=5               │"
+    )
+    assert "val_loss=0.1234" in rb5a and "epoch=5" in rb5a, rb5a
+    rb5b = _redact_colab_secrets(
+        '│ Authorization: Custom │\n│ "val_loss": 0.42      │'
+    )
+    assert '"val_loss": 0.42' in rb5b, rb5b
+
+    # R18-P1-B6: Single-`=` Base64 padding does not swallow subsequent ML metrics.
+    for s_b6 in (
+        "Authorization: Basic YWJjZA= val_loss=0.1234 step=10",
+        "│ Authorization: Basic YWJjZA= │\n│ val_loss=0.1234              │\n│ step=10                      │",
+        "│ Authorization: Basic YWJjZA= val_loss=0.1234 │",
+    ):
+        rb6 = _redact_colab_secrets(s_b6)
+        assert "YWJjZA=" not in rb6 and "val_loss=0.1234" in rb6, (s_b6, rb6)
+
+    # R18-P1-B7: Numeric ML metric in col 0 (`Value | Field`) preserved after Bearer.
+    t_b7 = Table("Value", "Field")
+    t_b7.add_row("Authorization: Bearer sample_tok", "auth")
+    t_b7.add_row("0.25", "val_loss")
+    rb7 = _redact_colab_secrets(_render(t_b7, 80))
+    assert "sample_tok" not in rb7 and "0.25" in rb7, rb7
+
+    # R18-P1-B8: Formatted ML metrics (`0.25 ± 0.01`, `1,234`, `+/-`) preserved in Rich tables.
+    t_b8 = Table("Field", "Value")
+    t_b8.add_row("auth", "Authorization: Bearer sample_tok")
+    t_b8.add_row("loss", "0.25 ± 0.01")
+    t_b8.add_row("steps", "1,234")
+    t_b8.add_row("acc", "85.3% +/- 1.2%")
+    rb8 = _redact_colab_secrets(_render(t_b8, 80))
+    assert (
+        "sample_tok" not in rb8
+        and "0.25 ± 0.01" in rb8
+        and "1,234" in rb8
+        and "85.3% +/- 1.2%" in rb8
+    ), rb8
+
+    # R18-P1-B9: Slash-qualified metrics preserved after query URL.
+    rb9 = _redact_colab_secrets(
+        "https://example.org/api?access_token=SECRET_B9\ntrain/loss:0.25\neval/accuracy: 0.88"
+    )
+    assert (
+        "SECRET_B9" not in rb9
+        and "train/loss:0.25" in rb9
+        and "eval/accuracy: 0.88" in rb9
+    ), rb9
+
+    # R18-P1-B11: Trailing `;` at EOL of non-wrapped Rich row does not wipe next row `foo=bar`.
+    rb11 = _redact_colab_secrets(
+        "│ Authorization: Bearer secret_tok_123;      │\n"
+        "│ foo=bar                                    │"
+    )
+    assert "secret_tok_123" not in rb11 and "foo=bar" in rb11, rb11
+
+    # R18-P1-B12: Leading comma on next row after Digest does not wipe metric row.
+    rb12 = _redact_colab_secrets(
+        '│ auth   │ Authorization: Digest username="alice" │\n'
+        "│ metric │ , val_loss=0.456                       │"
+    )
+    assert "alice" not in rb12 and ", val_loss=0.456" in rb12, rb12
+
+    # N-vs-4N linear scaling gates for all newly discovered quadratic shapes in Subsystem B.
+    def _min_ms_b(fn: object, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            fn(n)  # type: ignore[operator]
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    r19_b_scaling = [
+        (
+            "R18-P0-B1_backslash_run",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                json.dumps({"log": "https://e.invalid/?q=1\nkey=value\n" + "\\" * n + "d+"})
+            ),
+        ),
+        (
+            "R18-P0-B2_comma_urls_q",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                ",".join(["https://x.io/a"] * n) + "\nfoo?bar=1"
+            ),
+        ),
+        (
+            "R18-P0-B2_nested_query_urls",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?" + "&".join(["u=https://b.com/p"] * n) + "\n"
+            ),
+        ),
+        (
+            "R18-P0-B2_nested_query_q_urls",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?" + "&".join(["u=https://b.com/?k=1"] * n) + "\n"
+            ),
+        ),
+        (
+            "R18-P0-B2_rich_comma_urls",
+            100,
+            400,
+            lambda n: _redact_colab_secrets(
+                "│ " + ",".join(["https://x.io/@me"] * n) + " │\n"
+            ),
+        ),
+        (
+            "R18-P0-B2_digest_quoted_params",
+            100,
+            400,
+            lambda n: _redact_colab_secrets(
+                "│ Authorization: Digest "
+                + ", ".join(f'k{i}="v{i}"' for i in range(n))
+                + " │\n│ x │"
+            ),
+        ),
+        (
+            "R18-P0-B2_unknown_scheme_suffix",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "│ Authorization: Custom "
+                + " ".join(f"w{i}" for i in range(n))
+                + " │\n│ x │"
+            ),
+        ),
+        (
+            "R18-P1-B0_wide_table_c1600",
+            400,
+            1600,
+            lambda n: _redact_colab_secrets(
+                ("│ " + " │ ".join(["x"] * n) + " │\n") * 3
+            ),
+        ),
+    ]
+    for lbl, n1, n2, fn in r19_b_scaling:
+        t1 = _min_ms_b(fn, n1)
+        t4 = _min_ms_b(fn, n2)
+        assert t4 / max(t1, 0.5) < 6.0 and t4 < 100.0, (
+            f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )
