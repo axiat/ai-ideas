@@ -271,6 +271,10 @@ def _append_active_meta_summary(detail: str, meta: dict[str, Any] | None) -> str
 _AGY_KNOWN_RESULT_STATUSES: frozenset[str] = frozenset(
     {"SUCCESS", "ERROR", "FAILED", "FAILURE", "TIMEOUT"}
 )
+_ERROR_RESULT_STATUSES: frozenset[str] = frozenset(
+    {"ERROR", "FAILED", "FAILURE", "TIMEOUT"}
+    | {s.upper() for s in (_TRANSIENT_ERR_STATUSES | _TERMINAL_CLIENT_ERR_STATUSES)}
+)
 
 
 def _is_agy_result_payload(obj: Any) -> bool:
@@ -287,7 +291,10 @@ def _is_agy_result_payload(obj: Any) -> bool:
     if not has_level:
         err_val = obj.get("error")
         if isinstance(err_val, str):
-            if err_val.strip():
+            if err_val.strip() and not _is_warning_string(err_val):
+                return True
+        elif isinstance(err_val, dict):
+            if err_val and not _is_warning_only_err_meta(err_val):
                 return True
         elif err_val and not isinstance(err_val, bool):
             return True
@@ -297,16 +304,23 @@ def _is_agy_result_payload(obj: Any) -> bool:
                 return True
     status_val = obj.get("status")
     if isinstance(status_val, str) and status_val.strip():
+        status_up = status_val.strip().upper()
+        has_result_body = (
+            isinstance(obj.get("response"), str)
+            or isinstance(obj.get("usage"), dict)
+            or (
+                isinstance(obj.get("num_turns"), int)
+                and not isinstance(obj.get("num_turns"), bool)
+            )
+        )
         if not has_level:
+            if status_up in ("WARNING", "WARN"):
+                return has_result_body
             return True
         # Structured log records with `"level"` (e.g. `{"level":"info","status":"ok","msg":...}`
         # or `{"level":"info","status":"SUCCESS","msg":"logger init"}`) must carry both a
         # canonical `agy` status and a genuine `agy` payload field.
-        return status_val.strip().upper() in _AGY_KNOWN_RESULT_STATUSES and (
-            isinstance(obj.get("response"), str)
-            or isinstance(obj.get("usage"), dict)
-            or isinstance(obj.get("num_turns"), int)
-        )
+        return status_up in _AGY_KNOWN_RESULT_STATUSES and has_result_body
     # Structured log records with `"level"` (e.g. `{"level":"debug","response":""}`)
     # must carry a strong `agy` envelope key above, never bare `"response"`.
     return not has_level and isinstance(obj.get("response"), str)
@@ -650,10 +664,7 @@ def _extract_agy_result_parts(
             and isinstance(obj.get("result"), dict)
             and "level" not in obj
             and "severity" not in obj
-            and not (
-                ("level" in obj["result"] or "severity" in obj["result"])
-                and not _is_agy_result_payload(obj["result"])
-            )
+            and _is_agy_result_payload(obj["result"])
             and _same_line_prefix_is_clean(stdout, start, tokens[:idx])
         ):
             trailing = tokens[idx + 1 :]
@@ -837,7 +848,7 @@ def _err_meta_identities_conflict(
     for key in ("status", "reason", "code"):
         b_val = _norm_err_identity(base.get(key))
         o_val = _norm_err_identity(overlay.get(key))
-        if same_object and key == "status":
+        if key == "status":
             if b_val in _GENERIC_WRAPPER_STATUSES:
                 b_val = ""
             if o_val in _GENERIC_WRAPPER_STATUSES:
@@ -1245,6 +1256,96 @@ def _extract_stream_error_event_meta(obj: dict[str, Any]) -> dict[str, Any] | No
     return dict(obj) if not _is_warning_only_err_meta(obj) else None
 
 
+def _diag_obj_has_structured_err(diag_obj: dict[str, Any]) -> bool:
+    """Return True iff *diag_obj* carries structured error fields beyond generic status/plain text."""
+    for key in ("code", "reason", "retryable"):
+        if key in diag_obj:
+            return True
+    status_norm = _norm_err_identity(diag_obj.get("status"))
+    if status_norm and status_norm not in ("success", *_GENERIC_WRAPPER_STATUSES, "timeout"):
+        return True
+    for nested_key in ("error", "detail"):
+        val = diag_obj.get(nested_key)
+        if isinstance(val, dict):
+            return True
+        if isinstance(val, str) and (
+            "AGY_ERROR" in val or val.strip().startswith("{")
+        ):
+            return True
+    return False
+
+
+def _diag_obj_has_detail(diag_obj: dict[str, Any]) -> bool:
+    """Return True iff *diag_obj* adds diagnostic detail beyond generic `status` / `finished_reason`."""
+    for k, v in diag_obj.items():
+        if k in ("finished_reason", "finish_reason"):
+            continue
+        if k == "status":
+            if _norm_err_identity(v) not in (
+                "",
+                "success",
+                *_GENERIC_WRAPPER_STATUSES,
+                "timeout",
+            ):
+                return True
+            continue
+        return True
+    return False
+
+
+def _extract_error_result_diag(
+    target: dict[str, Any],
+    *,
+    require_error_trigger: bool = True,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """Extract `(err_meta, sanitized_diag_json, diag_obj)` from an error/timeout result dict."""
+    status_up = str(target.get("status") or "").strip().upper()
+    raw_err = target.get("error")
+    if isinstance(raw_err, str):
+        has_err = bool(raw_err.strip()) and not _is_warning_string(raw_err.strip())
+    elif isinstance(raw_err, dict):
+        has_err = bool(raw_err) and not _is_warning_only_err_meta(raw_err)
+    else:
+        has_err = bool(raw_err and not isinstance(raw_err, bool))
+    fin_reason = str(
+        target.get("finished_reason") or target.get("finish_reason") or ""
+    ).strip().lower()
+    is_err_status = status_up in _ERROR_RESULT_STATUSES
+    is_timeout_fin = fin_reason in ("print_timeout", "deadline_exceeded", "timeout")
+    if require_error_trigger and not (is_err_status or has_err or is_timeout_fin):
+        return None, "", {}
+    diag_obj: dict[str, Any] = {}
+    for k in _ERROR_RESULT_DIAG_KEYS:
+        if k not in target:
+            continue
+        v = target[k]
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        if k == "status" and str(v).strip().upper() == "SUCCESS":
+            continue
+        if k in ("error", "detail") and (
+            (isinstance(v, dict) and _is_warning_only_err_meta(v))
+            or (isinstance(v, str) and _is_warning_string(v.strip()))
+        ):
+            continue
+        diag_obj[k] = v
+    if not diag_obj:
+        return None, "", {}
+    meta = _normalize_err_meta(diag_obj)
+    if fin_reason == "print_timeout":
+        meta = _merge_err_meta(meta, {"reason": "print_timeout"})
+    elif fin_reason == "deadline_exceeded" and (
+        meta is None
+        or (
+            not _is_terminal_client_err_identity(meta)
+            and not _is_transient_err_identity(meta)
+            and not _is_print_timeout_meta(meta)
+        )
+    ):
+        meta = _merge_err_meta(meta, {"status": "DEADLINE_EXCEEDED"})
+    return meta, json.dumps(diag_obj, sort_keys=True), diag_obj
+
+
 def _extract_error_result_payload(
     obj: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str]:
@@ -1272,56 +1373,10 @@ def _extract_error_result_payload(
                 return None, ""
         else:
             return None, ""
-    status_up = str(target.get("status") or "").strip().upper()
-    raw_err = target.get("error")
-    if isinstance(raw_err, str):
-        has_err = bool(raw_err.strip()) and not _is_warning_string(raw_err.strip())
-    elif isinstance(raw_err, dict):
-        has_err = bool(raw_err) and not _is_warning_only_err_meta(raw_err)
-    else:
-        has_err = bool(raw_err and not isinstance(raw_err, bool))
-    fin_reason = str(
-        target.get("finished_reason") or target.get("finish_reason") or ""
-    ).strip().lower()
-    is_err_status = status_up in ("ERROR", "FAILED", "FAILURE", "TIMEOUT")
-    is_timeout_fin = fin_reason in ("print_timeout", "deadline_exceeded", "timeout")
-    if not (is_err_status or has_err or is_timeout_fin):
-        return None, ""
-    diag_obj: dict[str, Any] = {}
-    for k in _ERROR_RESULT_DIAG_KEYS:
-        if k not in target:
-            continue
-        v = target[k]
-        if v is None or (isinstance(v, str) and not v.strip()):
-            continue
-        if k in ("error", "detail") and (
-            (isinstance(v, dict) and _is_warning_only_err_meta(v))
-            or (isinstance(v, str) and _is_warning_string(v.strip()))
-        ):
-            continue
-        diag_obj[k] = v
-    if not diag_obj:
-        return None, ""
-    meta = _normalize_err_meta(diag_obj)
-    if fin_reason == "print_timeout":
-        pt_overlay: dict[str, Any] = {"reason": "print_timeout"}
-        if not (
-            isinstance(meta, dict)
-            and meta.get("retryable") is True
-            and _is_print_timeout_meta(meta)
-        ):
-            pt_overlay["retryable"] = False
-        meta = _merge_err_meta(meta, pt_overlay)
-    elif fin_reason == "deadline_exceeded" and (
-        meta is None
-        or (
-            not _is_terminal_client_err_identity(meta)
-            and not _is_transient_err_identity(meta)
-            and not _is_print_timeout_meta(meta)
-        )
-    ):
-        meta = _merge_err_meta(meta, {"status": "DEADLINE_EXCEEDED"})
-    return meta, json.dumps(diag_obj, sort_keys=True)
+    meta, diag_json, _diag_obj = _extract_error_result_diag(
+        target, require_error_trigger=True
+    )
+    return meta, diag_json
 
 
 def _extract_agy_error_text(
@@ -1959,19 +2014,34 @@ class AgyCliProvider(AgentCliProvider):
             (isinstance(raw_error, dict) and _is_warning_only_err_meta(raw_error))
             or (isinstance(raw_error, str) and _is_warning_string(raw_error))
         )
-        payload_err_is_plain_str = (
-            not raw_error_is_warning
-            and isinstance(raw_error, str)
-            and "AGY_ERROR" not in raw_error
-            and not raw_error.strip().startswith("{")
+        has_payload_error = (
+            False
+            if raw_error_is_warning
+            else (
+                bool(raw_error.strip())
+                if isinstance(raw_error, str)
+                else bool(raw_error)
+            )
         )
-        payload_err_meta = (
-            None
-            if (not raw_error or raw_error_is_warning)
-            else _normalize_err_meta(raw_error)
+        is_timeout_reason = finished_reason in (
+            "print_timeout",
+            "deadline_exceeded",
+            "timeout",
         )
+        is_error_payload = (
+            status_bad
+            or has_payload_error
+            or is_timeout_reason
+            or (returncode != 0 and status.upper() != "SUCCESS")
+        )
+        if is_error_payload:
+            payload_err_meta, payload_diag_str, payload_diag_obj = (
+                _extract_error_result_diag(payload, require_error_trigger=False)
+            )
+        else:
+            payload_err_meta, payload_diag_str, payload_diag_obj = None, "", {}
         if (
-            payload_err_is_plain_str
+            not _diag_obj_has_structured_err(payload_diag_obj)
             and payload_err_meta is not None
             and isinstance(stderr_err_meta, dict)
             and stderr_err_meta.get("retryable") is False
@@ -1981,7 +2051,7 @@ class AgyCliProvider(AgentCliProvider):
 
         # Pre-check exit-0 failure triggers using ONLY `AGY_ERROR:` diagnostics
         # (never treating a recovered `stream-json` `event == "error"` as an exit-0 failure).
-        # Fold sequentially: before_text -> stderr -> payload["error"] -> after_text.
+        # Fold sequentially: before_text -> stderr -> payload error envelope -> after_text.
         agy_err_meta = _extract_stdout_error_meta(
             before_text, include_stream_error_events=False
         )
@@ -2021,20 +2091,6 @@ class AgyCliProvider(AgentCliProvider):
         ).strip()
         agy_err_status = str((agy_err_meta or {}).get("status") or "").strip().upper()
         agy_err_reason = str((agy_err_meta or {}).get("reason") or "").strip().lower()
-        has_payload_error = (
-            False
-            if raw_error_is_warning
-            else (
-                bool(raw_error.strip())
-                if isinstance(raw_error, str)
-                else bool(raw_error)
-            )
-        )
-        is_timeout_reason = finished_reason in (
-            "print_timeout",
-            "deadline_exceeded",
-            "timeout",
-        )
         empty_output = not response_text and structured is None
         stderr_deadline = "deadline_exceeded" in stderr_diag.lower() and empty_output
         agy_err_timeout = (
@@ -2110,14 +2166,19 @@ class AgyCliProvider(AgentCliProvider):
                     extra_err_meta=[stdout_agy_err_text, stderr_agy_err_text]
                 )
             )
-            raw_error_str = _format_raw_error(raw_error)
+            raw_error_str = "" if raw_error_is_warning else _format_raw_error(raw_error)
+            payload_fallback_str = (
+                payload_diag_str
+                if (payload_diag_str and _diag_obj_has_detail(payload_diag_obj))
+                else ""
+            )
             payload_superseded = bool(
                 payload_err_meta is not None
                 and agy_err_meta is not None
                 and _err_meta_identities_conflict(payload_err_meta, agy_err_meta)
             )
             active_raw_error_str = (
-                "" if (payload_superseded or raw_error_is_warning) else raw_error_str
+                "" if payload_superseded else (raw_error_str or payload_fallback_str)
             )
             is_print_timeout = _has_print_timeout_signal(
                 finished_reason=finished_reason,

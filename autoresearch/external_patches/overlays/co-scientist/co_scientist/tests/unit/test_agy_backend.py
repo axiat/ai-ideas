@@ -3057,3 +3057,196 @@ def test_r7_p1_agy_cross_block_severity_excerpt_conflict_print_timeout_and_json_
             backoff_seconds(1, str(err_r8_qe.value), CliRetryPolicy(), jitter=1)
             == 30.0
         ), (stdout_qe, str(err_r8_qe.value))
+
+
+def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
+    tmp_path: Path,
+) -> None:
+    """Round 9 regressions for `R8-P1-1`, `R8-P1-2`, and `R8-P1-3` in `agy.py`."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r8_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text"}), encoding="utf-8"
+    )
+    cap_stream = tmp_path / "r8_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # R8-P1-1: Generic wrapper status (`ERROR`/`FAILED`/`FAILURE`) must never wipe earlier
+    # specific `AGY_ERROR` metadata in cross-block merges.
+    for out_w, err_w in (
+        (
+            '{"status":"ERROR","error":{"status":"ERROR","message":"request failed"}}',
+            'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n',
+        ),
+        (
+            "",
+            (
+                'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n'
+                'AGY_ERROR: {"status":"ERROR","message":"turn aborted"}\n'
+            ),
+        ),
+    ):
+        with pytest.raises(CliRetryableError) as exc_r8_1_ret:
+            provider.parse_outcome(
+                stdout=out_w, stderr=err_w, returncode=1, capture_dir=cap_txt
+            )
+        assert (
+            backoff_seconds(1, str(exc_r8_1_ret.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), (out_w, err_w, str(exc_r8_1_ret.value))
+
+    for out_t, err_t in (
+        (
+            '{"status":"ERROR","error":{"status":"ERROR","message":"request timed out"}}',
+            'AGY_ERROR: {"status":"UNAUTHENTICATED","code":401,"retryable":false}\n',
+        ),
+        (
+            (
+                '{"status":"ERROR","message":"failed"}\n'
+                '{"type":"error","status":"FAILED","message":"connection error"}\n'
+            ),
+            'AGY_ERROR: {"status":"UNAUTHENTICATED","code":401,"retryable":false}\n',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_r8_1_term:
+            provider.parse_outcome(
+                stdout=out_t, stderr=err_t, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(exc_r8_1_term.value, CliRetryableError), (
+            out_t,
+            err_t,
+            str(exc_r8_1_term.value),
+        )
+
+    # R8-P1-2: Warning-only JSON records (including `event:"result"` wrappers and bare
+    # `status:"WARNING"` dicts) must never replace `SUCCESS` with empty `end_turn` or
+    # masquerade as a standalone empty `SUCCESS`.
+    succ_line = '{"status":"SUCCESS","response":"done","usage":{"input_tokens":12,"output_tokens":3}}'
+    for trailing_warn in (
+        '{"error":"WARNING: deprecated model"}',
+        '{"error":{"severity":"WARNING","message":"cache"}}',
+        '{"event":"result","result":{"error":"WARNING: deprecated model"}}',
+        '{"event":"result","result":{"error":{"severity":"WARNING","message":"cache"}}}',
+        '{"status":"WARNING","message":"deprecated model"}',
+    ):
+        out_ok = provider.parse_outcome(
+            stdout=f"{succ_line}\n{trailing_warn}",
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+        assert out_ok.text == "done", trailing_warn
+        assert out_ok.input_tokens == 12, trailing_warn
+        assert out_ok.output_tokens == 3, trailing_warn
+
+    for warn_only_out, cap_w in (
+        ('{"error":"WARNING: deprecated model"}', cap_txt),
+        ('{"status":"WARNING","message":"deprecated model"}', cap_txt),
+        ('{"event":"result","result":{"error":"WARNING: deprecated model"}}', cap_txt),
+        ('{"event":"result","result":{"error":"WARNING: deprecated model"}}', cap_stream),
+    ):
+        with pytest.raises(CliBackendError) as exc_r8_2:
+            provider.parse_outcome(
+                stdout=warn_only_out, stderr="", returncode=0, capture_dir=cap_w
+            )
+        assert not isinstance(exc_r8_2.value, CliRetryableError), warn_only_out
+
+    # Genuine `event:"result"` carrying both SUCCESS response and warning `error` still succeeds
+    ok_stream_warn = provider.parse_outcome(
+        stdout=(
+            '{"event":"result","result":{"status":"SUCCESS","response":"done",'
+            '"error":"WARNING: deprecated","usage":{"input_tokens":12,"output_tokens":3}}}\n'
+        ),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_stream,
+    )
+    assert ok_stream_warn.text == "done" and ok_stream_warn.input_tokens == 12
+
+    # R8-P1-3: Selected error `payload` preserves top-level `code`/`retryable`/`reason`/
+    # `message`/`detail`/`status` identically across clean AND trailing-line stdout, while
+    # never extracting top-level keys from `status == "SUCCESS"` payloads without `raw_error`.
+    for suffix in ("", "\nfailed to clean up child process\n"):
+        for retry_30_payload in (
+            '{"status":"ERROR","code":429}',
+            '{"status":"ERROR","message":"HTTP 429 Too Many Requests"}',
+            '{"status":"ERROR","detail":{"code":429,"message":"rate limited"}}',
+            '{"status":"RESOURCE_EXHAUSTED","message":"quota"}',
+        ):
+            with pytest.raises(CliRetryableError) as exc_r8_3_ret:
+                provider.parse_outcome(
+                    stdout=retry_30_payload + suffix,
+                    stderr="",
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            msg_ret = str(exc_r8_3_ret.value)
+            assert "unknown agy error" not in msg_ret, (retry_30_payload, suffix, msg_ret)
+            assert (
+                backoff_seconds(1, msg_ret, CliRetryPolicy(), jitter=1) == 30.0
+            ), (retry_30_payload, suffix, msg_ret)
+
+        for term_payload in (
+            '{"status":"ERROR","retryable":false,"error":{"code":503}}',
+            '{"status":"ERROR","retryable":false,"error":{"code":503,"retryable":true}}',
+            '{"status":"ERROR","finished_reason":"print_timeout","error":{"reason":"rate_limit","retryable":true}}',
+            '{"status":"UNAUTHENTICATED","message":"bad token"}',
+        ):
+            with pytest.raises(CliBackendError) as exc_r8_3_term:
+                provider.parse_outcome(
+                    stdout=term_payload + suffix,
+                    stderr="",
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert not isinstance(exc_r8_3_term.value, CliRetryableError), (
+                term_payload,
+                suffix,
+                str(exc_r8_3_term.value),
+            )
+            assert "unknown agy error" not in str(exc_r8_3_term.value)
+
+        with pytest.raises(CliRetryableError) as exc_r8_3_pt:
+            provider.parse_outcome(
+                stdout='{"status":"ERROR","finished_reason":"print_timeout","retryable":true}'
+                + suffix,
+                stderr="",
+                returncode=3,
+                capture_dir=cap_txt,
+            )
+        assert "print_timeout" in str(exc_r8_3_pt.value)
+
+    # Guardrail: NEVER extract top-level `code`/`message` from a `status == "SUCCESS"` payload
+    # without `raw_error` (both rc=0 and nonzero rc with terminal stderr).
+    ok_succ_extra = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"ok","code":429,"message":"HTTP 429"}',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_succ_extra.text == "ok"
+    with pytest.raises(CliBackendError) as exc_r8_3_succ_rc1:
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"partial","code":429}',
+            stderr="invalid argument: bad schema\n",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_r8_3_succ_rc1.value, CliRetryableError)

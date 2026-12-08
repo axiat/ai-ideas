@@ -7600,3 +7600,252 @@ def test_r7_p1_colab_redaction_brace_unassign_and_proxy_url_hardening(
         _redact_colab_secrets("ProxyError: http://user:EXAMPLE/SEC@proxy.")
         == "ProxyError: http://[REDACTED]@proxy."
     )
+
+
+def test_r8_p1_colab_urllib3_rich80_port_cast_malformed_port_and_wrapped_unassign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Round 9 regressions for `R8-P1-4` and `R8-P1-5` in `colab_cli_sandbox.py`."""
+    import io
+    import logging
+
+    from rich.console import Console
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _combine_colab_diag,
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        _redact_proxy_url,
+        build_colab_cli_env,
+    )
+
+    for k in (
+        "COLAB_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # R8-P1-4 (1): urllib3 `Failed to parse: '...' is not a valid host or port` (raw + Rich-wrapped + double-quoted)
+    q_secret = "Q" * 60
+    for raw_u3, leak_tok in (
+        (
+            "InvalidURL: Failed to parse: 'alice:DEMO_SECRET' is not a valid host or port",
+            "DEMO_SECRET",
+        ),
+        (
+            f"InvalidURL: Failed to parse: \n'alice:{q_secret}' is \nnot a valid host or port",
+            "QQQQ",
+        ),
+        (
+            """InvalidURL: Failed to parse: "alice:O'SECRET" is not a valid host or port""",
+            "SECRET",
+        ),
+    ):
+        red_u3 = _redact_colab_secrets(raw_u3)
+        assert leak_tok not in red_u3 and "alice" not in red_u3, (raw_u3, red_u3)
+        assert (
+            "Failed to parse: '[REDACTED]' is not a valid host or port" in red_u3
+        ), red_u3
+        assert _redact_colab_secrets(red_u3) == red_u3
+
+    # R8-P1-4 (2): Rich 80-col wrapped proxy URLs across 2+ lines (including malformed ports and trailing traceback)
+    p67 = "P" * 67
+    wrapped_u = f"InvalidURL: Failed to parse: \nhttp://alice:{p67}\nXY@proxy.example:65536"
+    red_wu = _redact_colab_secrets(wrapped_u)
+    assert "PPP" not in red_wu and "XY" not in red_wu and "alice" not in red_wu, red_wu
+    assert "http://[REDACTED]@proxy.example:65536" in red_wu, red_wu
+    assert _redact_colab_secrets(red_wu) == red_wu
+
+    wrapped_with_tb = (
+        f"InvalidURL: Failed to parse: \nhttp://alice:{p67}\n"
+        f"{'R' * 60}\nXY@proxy.example:65536\nTraceback (most recent call last):"
+    )
+    red_tb = _redact_colab_secrets(wrapped_with_tb)
+    assert "PPP" not in red_tb and "RRR" not in red_tb and "XY" not in red_tb, red_tb
+    assert (
+        red_tb
+        == "InvalidURL: Failed to parse: \nhttp://[REDACTED]@proxy.example:65536\nTraceback (most recent call last):"
+    )
+    assert _redact_colab_secrets(red_tb) == red_tb
+
+    # Benign multiline outputs with unrelated emails or separate proxy lines remain unmangled
+    for benign_ml in (
+        "Connected to http://myproxy.example.com:8080\nalice@example.com",
+        "GET https://colab.research.google.com\nalice@example.com",
+        "Connected to http://myproxy.example.com:8080/path\nbob@example.com",
+    ):
+        assert _redact_colab_secrets(benign_ml) == benign_ml
+    assert (
+        _redact_colab_secrets(
+            "http://alice:SECRET_ONE@proxy.example:8080\nbob@example.com"
+        )
+        == "http://[REDACTED]@proxy.example:8080\nbob@example.com"
+    )
+    assert (
+        _redact_colab_secrets(
+            "http://proxy1.example:8080\nhttp://alice:SECRET_TWO@proxy2.example:8080"
+        )
+        == "http://proxy1.example:8080\nhttp://[REDACTED]@proxy2.example:8080"
+    )
+
+    # R8-P1-4 (3): websocket-client / urllib.parse `Port could not be cast to integer value as '...'`
+    w50 = "W" * 50
+    for raw_pc, leak_pc in (
+        (
+            "ValueError: Port could not be cast to integer value as 'WS_SECRET_99'",
+            "WS_SECRET_99",
+        ),
+        (
+            f"ValueError: Port could not be cast to integer value as \n'{w50}ZZ'",
+            "WWWW",
+        ),
+        (
+            """ValueError: Port could not be cast to integer value as "O'WS_SEC\"""",
+            "WS_SEC",
+        ),
+    ):
+        red_pc = _redact_colab_secrets(raw_pc)
+        assert leak_pc not in red_pc and "ZZ" not in red_pc, (raw_pc, red_pc)
+        assert (
+            "Port could not be cast to integer value as '[REDACTED]'" in red_pc
+        ), red_pc
+        assert _redact_colab_secrets(red_pc) == red_pc
+
+    # R8-P1-4 (4): Malformed-port `config.proxy_url` with `/` in password never leaks across
+    # `build_colab_cli_env`, `_redact_proxy_url`, `_redact_colab_secrets`, `check_colab_available`,
+    # `query_usage`, `query_whoami`, and `stop_named_session`.
+    dummy_bin = tmp_path / "fake_colab_r8_p1_4"
+    dummy_bin.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    dummy_bin.chmod(0o755)
+    for bad_proxy in (
+        "http://alice:MYSECRET/abc@proxy.corp.com:312800",
+        "http://alice:MYSECRET/abc@proxy.corp.com:abc",
+        "http://alice:MYSECRET/abc@[::1]:312800",
+        "http://alice:MYSECRET/abc@proxy:abc",
+    ):
+        red_bp = _redact_proxy_url(bad_proxy)
+        assert "MYSECRET" not in red_bp and "/abc" not in red_bp, (bad_proxy, red_bp)
+        assert _redact_proxy_url(red_bp) == red_bp
+        assert "MYSECRET" not in _redact_colab_secrets(f"ProxyError: {bad_proxy}")
+
+        cfg_bad = ColabCliConfig(
+            colab_binary=str(dummy_bin), proxy_url=bad_proxy, auto_proxy=False
+        )
+        with pytest.raises(ValueError) as exc_bp:
+            build_colab_cli_env(cfg_bad)
+        assert "MYSECRET" not in str(exc_bp.value) and "/abc" not in str(exc_bp.value)
+
+        ok_chk, msg_chk = ColabCliSandbox.check_colab_available(cfg_bad)
+        assert ok_chk is False and "MYSECRET" not in msg_chk and "/abc" not in msg_chk
+        usage_res = ColabCliSandbox.query_usage(cfg_bad)
+        assert (
+            usage_res["ok"] is False
+            and "MYSECRET" not in str(usage_res["error"])
+            and "/abc" not in str(usage_res["error"])
+        )
+        whoami_res = ColabCliSandbox.query_whoami(cfg_bad)
+        assert (
+            whoami_res["ok"] is False
+            and "MYSECRET" not in str(whoami_res["error"])
+            and "/abc" not in str(whoami_res["error"])
+        )
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            stopped = ColabCliSandbox.stop_named_session(cfg_bad, "s1")
+        assert stopped is False
+        assert "MYSECRET" not in caplog.text and "/abc" not in caplog.text
+
+    # Verify failing `colab` CLI stderr emitting all 3 runtime leak shapes leaks ZERO chars
+    # through `_combine_colab_diag`, `check_colab_available`, `query_usage`, `query_whoami`, and `stop_named_session`.
+    leak_payloads = [
+        (
+            "InvalidURL: Failed to parse: \n'alice:" + q_secret + "' is \nnot a valid host or port\n",
+            "QQQQ",
+        ),
+        (
+            f"InvalidURL: Failed to parse: \nhttp://alice:{p67}\nXY@proxy.example:65536\n",
+            "PPPP",
+        ),
+        (
+            f"ValueError: Port could not be cast to integer value as \n'{w50}ZZ'\n",
+            "WWWW",
+        ),
+    ]
+    for idx_lp, (stderr_leak, leak_marker) in enumerate(leak_payloads):
+        comb_lp = _combine_colab_diag("noise\n" * 15, stderr_leak, max_chars=400)
+        assert leak_marker not in comb_lp and "XY" not in comb_lp and "ZZ" not in comb_lp
+        err_file = tmp_path / f"r8_leak_{idx_lp}.txt"
+        err_file.write_text(stderr_leak, encoding="utf-8")
+        fail_bin = tmp_path / f"fake_colab_r8_leak_{idx_lp}"
+        fail_bin.write_text(
+            f'#!/bin/sh\ncat "{err_file}" >&2\nexit 1\n', encoding="utf-8"
+        )
+        fail_bin.chmod(0o755)
+        cfg_lp = ColabCliConfig(colab_binary=str(fail_bin), auto_proxy=False)
+        ok_l, msg_l = ColabCliSandbox.check_colab_available(cfg_lp)
+        assert ok_l is False and leak_marker not in msg_l and "XY" not in msg_l and "ZZ" not in msg_l
+        u_l = ColabCliSandbox.query_usage(cfg_lp)
+        assert u_l["ok"] is False and leak_marker not in str(u_l["error"])
+        w_l = ColabCliSandbox.query_whoami(cfg_lp)
+        assert w_l["ok"] is False and leak_marker not in str(w_l["error"])
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            assert ColabCliSandbox.stop_named_session(cfg_lp, "s1") is False
+        assert leak_marker not in caplog.text and "XY" not in caplog.text and "ZZ" not in caplog.text
+
+    # R8-P1-5: Rich 80-col line wrapping across `ep_len` 8..55 (48/48) returns True on genuine
+    # `/unassign/` 404s, while wrapped multi-word transport errors and non-404 HTTP errors return False.
+    buf = io.StringIO()
+    console = Console(file=buf, width=80, force_terminal=False, highlight=False)
+    for ep_len in range(8, 56):
+        ep = "m-s-" + ("a" * (ep_len - 4))
+        msg = (
+            "ColabRequestError: Failed to issue request GET "
+            f"https://colab.research.google.com/tun/m/unassign/{ep}: Not Found"
+        )
+        buf.seek(0)
+        buf.truncate()
+        console.print(msg)
+        wrapped_404 = buf.getvalue()
+        assert _is_session_already_gone("s1", wrapped_404.lower()) is True, (
+            ep_len,
+            wrapped_404,
+        )
+        assert _is_session_already_gone("s1", wrapped_404) is True, (ep_len, wrapped_404)
+
+    for wrapped_not_gone in (
+        "Tunnel \nconnection failed while calling /unassign/m-s-abc: Not Found",
+        "Proxy \ntunnel failed while calling /unassign/m-s-abc: Not Found",
+        "Read \ntimed out while calling /unassign/m-s-abc: Not Found",
+        "Connection \nrefused on /unassign/m-s-abc: Not Found",
+        "Max retries \nexceeded with url: /tun/m/unassign/m-s-abc: Not Found",
+        "403 \nForbidden while calling /unassign/m-s-abc: Not Found",
+    ):
+        assert _is_session_already_gone("s1", wrapped_not_gone.lower()) is False, (
+            wrapped_not_gone
+        )
+
+    # End-to-end `stop_named_session` confirms wrapped Rich 80-col `/unassign/` 404 is already gone
+    wrapped_stop_404 = (
+        "ColabRequestError: Failed to issue request GET \n"
+        "https://colab.research.google.com/tun/m/unassign/m-s-aaaaaaaaaaaaaaaaa: Not \nFound\n"
+    )
+    stop_err_file = tmp_path / "r8_stop_404.txt"
+    stop_err_file.write_text(wrapped_stop_404, encoding="utf-8")
+    stop_404_bin = tmp_path / "fake_colab_r8_stop_404"
+    stop_404_bin.write_text(
+        f'#!/bin/sh\ncat "{stop_err_file}" >&2\nexit 1\n', encoding="utf-8"
+    )
+    stop_404_bin.chmod(0o755)
+    assert (
+        ColabCliSandbox.stop_named_session(
+            ColabCliConfig(colab_binary=str(stop_404_bin), auto_proxy=False),
+            "s1",
+        )
+        is True
+    )
