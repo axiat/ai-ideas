@@ -4163,3 +4163,21 @@ def test_r13_p1_4_and_7_ascii_2xx_codes_and_nested_detail_six_path_parity(
                 stdout=out, stderr="", returncode=0, capture_dir=cap_txt
             )
             assert res_b.text == "", (label, benign_detail, res_b)
+
+    # Non-error log `detail` on an actual FAILED payload MUST NOT turn a terminal failure into a 30s retry.
+    for log_detail in (
+        {"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
+        {"level": "info", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True},
+        json.dumps({"severity": "WARNING", "status": "RESOURCE_EXHAUSTED", "code": 429, "retryable": True}),
+    ):
+        with pytest.raises(CliBackendError) as exc_fail_log:
+            provider.parse_outcome(
+                stdout=json.dumps({"status": "FAILED", "detail": log_detail}),
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(exc_fail_log.value, CliRetryableError), (
+            log_detail,
+            str(exc_fail_log.value),
+        )

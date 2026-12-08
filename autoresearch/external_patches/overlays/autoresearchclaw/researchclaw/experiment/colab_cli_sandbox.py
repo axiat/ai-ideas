@@ -350,12 +350,16 @@ _SINGLE_LABEL_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
 )
 _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
-_COLON_METRIC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:[0-9]+(?:\.[0-9]+)?$")
+_COLON_METRIC_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*:[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+)
 _COLON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:$")
-_FLOAT_COLON_METRIC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:[0-9]+\.[0-9]+$")
-_SCALAR_NUM_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?[.,;!?)]*$")
+_FLOAT_COLON_METRIC_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*:(?:[+-]?[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[+-]?[0-9]+[eE][+-]?[0-9]+|[+-][0-9]+)$"
+)
+_SCALAR_NUM_RE = re.compile(r"^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?[.,;!?)]*$")
 _KV_SCALAR_METRIC_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*=-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+    r"^[A-Za-z_][A-Za-z0-9_.-]*=[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
 _ANSI_ESCAPE_RE = re.compile(
@@ -588,11 +592,14 @@ _WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
     }
 )
 _WRAPPED_QUERY_URL_START_RE = re.compile(
-    r"(?:(?<=')|(?<=\")|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
+    r"(?:(?<=')|(?<=\")|(?:(?<=\\n)(?<!\\\\n))|(?:(?<=\\r)(?<!\\\\r))|(?:(?<=\\t)(?<!\\\\t))|(?<![A-Za-z0-9+.'\"-]))(?:https?|wss?)://",
     re.IGNORECASE,
 )
 _URL_QUERY_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'<>()[]{}\\,;`")
-_LOG_HEADER_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*:(?:[ \t]|$)")
+_LOG_HEADER_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t]|$)")
+_SPACE_COLON_METRIC_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+:[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:$|[ \t,;])"
+)
 _STRICT_KV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=\s&]")
 _NEXT_LINE_METRIC_TAIL_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]+(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=|:(?:[ \t]|[0-9])))"
@@ -787,6 +794,19 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+def _escaped_nl_len(text: str, pos: int) -> int:
+    """Return 4 for single-escaped `\\r\\n`, 2 for `\\n`, else 0."""
+    if pos >= len(text) or text[pos] != "\\":
+        return 0
+    if pos > 0 and text[pos - 1] == "\\":
+        return 0
+    if text.startswith("\\r\\n", pos):
+        return 4
+    if text.startswith("\\n", pos):
+        return 2
+    return 0
+
+
 def _scan_wrapped_query_url_secret_spans(
     text: str, start: int
 ) -> tuple[list[tuple[int, int]], int]:
@@ -794,7 +814,7 @@ def _scan_wrapped_query_url_secret_spans(
     n = len(text)
     pos = start
     state = "authority"
-    in_ipv6 = False
+    bracket_depth = 0
     partial_key: list[str] = []
     cur_secret_start: int | None = None
     cur_secret_end = -1
@@ -806,6 +826,8 @@ def _scan_wrapped_query_url_secret_spans(
             if cur_secret_end > cur_secret_start:
                 unwrapped_val = (
                     text[cur_secret_start:cur_secret_end]
+                    .replace("\\r\\n", "")
+                    .replace("\\n", "")
                     .replace("\r", "")
                     .replace("\n", "")
                 )
@@ -822,16 +844,37 @@ def _scan_wrapped_query_url_secret_spans(
 
     while pos < n:
         i = pos
+        esc_nl = 0
         while i < n:
             ch = text[i]
             if ch in ("\r", "\n"):
                 break
-            if state == "authority" and ch == "[":
-                in_ipv6 = True
+            if ch == "\\":
+                esc_nl = _escaped_nl_len(text, i)
+                if esc_nl:
+                    break
+            if (
+                state == "query_val_secret"
+                and ch == "["
+                and cur_secret_start is not None
+                and cur_secret_end == cur_secret_start
+                and text.startswith("[REDACTED]", i)
+            ):
+                cur_secret_start = None
+                cur_secret_end = -1
+                state = "query_val_normal"
+                i += len("[REDACTED]")
+                continue
+            if state != "query_val_secret" and ch == "[":
+                bracket_depth += 1
+                if state == "query_key":
+                    partial_key.append(ch)
                 i += 1
                 continue
-            if state == "authority" and in_ipv6 and ch == "]":
-                in_ipv6 = False
+            if state != "query_val_secret" and bracket_depth > 0 and ch == "]":
+                bracket_depth -= 1
+                if state == "query_key":
+                    partial_key.append(ch)
                 i += 1
                 continue
             if ch in _URL_QUERY_STOP_CHARS:
@@ -889,12 +932,38 @@ def _scan_wrapped_query_url_secret_spans(
         if i >= n or state == "fragment":
             _flush_secret()
             return secret_spans, i
-        nl_end = i + 2 if (text[i] == "\r" and i + 1 < n and text[i + 1] == "\n") else i + 1
+        use_escaped = esc_nl > 0
+        if use_escaped:
+            nl_end = i + esc_nl
+        else:
+            nl_end = (
+                i + 2
+                if (text[i] == "\r" and i + 1 < n and text[i + 1] == "\n")
+                else i + 1
+            )
         if nl_end >= n:
             _flush_secret()
             return secret_spans, i
-        next_nl = text.find("\n", nl_end)
-        next_line_end = n if next_nl == -1 else next_nl
+        next_line_end = n
+        after_next_nl = n
+        j = nl_end
+        while j < n:
+            c_j = text[j]
+            if c_j in ("\r", "\n"):
+                next_line_end = j
+                after_next_nl = (
+                    j + 2
+                    if (c_j == "\r" and j + 1 < n and text[j + 1] == "\n")
+                    else j + 1
+                )
+                break
+            if use_escaped and c_j == "\\":
+                e_j = _escaped_nl_len(text, j)
+                if e_j:
+                    next_line_end = j
+                    after_next_nl = j + e_j
+                    break
+            j += 1
         next_line = text[nl_end:next_line_end].rstrip("\r")
         if (
             not next_line
@@ -912,10 +981,16 @@ def _scan_wrapped_query_url_secret_spans(
         while tok_end < len(next_line) and next_line[tok_end] not in _URL_QUERY_STOP_CHARS:
             tok_end += 1
         next_tok = next_line[:tok_end]
+        is_colon_metric_next = (
+            _FLOAT_COLON_METRIC_RE.match(next_tok)
+            if state == "authority"
+            else _COLON_METRIC_RE.match(next_tok)
+        )
         if (
             not next_tok
-            or _COLON_METRIC_RE.match(next_tok)
+            or is_colon_metric_next
             or _LOG_HEADER_LINE_RE.match(next_line)
+            or _SPACE_COLON_METRIC_LINE_RE.match(next_line)
             or _NEXT_LINE_METRIC_TAIL_RE.match(next_line)
         ):
             _flush_secret()
@@ -924,7 +999,7 @@ def _scan_wrapped_query_url_secret_spans(
             if state == "query_key":
                 cand_key = ("".join(partial_key) + next_tok.partition("=")[0]).lower()
                 next_after_nl = (
-                    text[next_nl + 1 : next_nl + 2] if next_nl != -1 else ""
+                    text[after_next_nl : after_next_nl + 1] if after_next_nl < n else ""
                 )
                 if (
                     cand_key not in _WRAPPED_QUERY_SECRET_KEYS
@@ -944,7 +1019,7 @@ def _scan_wrapped_query_url_secret_spans(
 
 def _redact_wrapped_url_query_secrets(text: str) -> str:
     """Redact query-string runtime/OAuth tokens split across Rich/terminal line wraps in `http(s)://`/`ws(s)://` URLs."""
-    if not text or "\n" not in text or "://" not in text:
+    if not text or (("\n" not in text) and ("\\n" not in text)) or "://" not in text:
         return text
     spans: list[tuple[int, int]] = []
     pos = 0
@@ -1628,6 +1703,24 @@ def _has_intermediate_scalar_metric(
             and _SCALAR_NUM_RE.match(segs[idx + 1])
         ):
             return True
+        if (
+            seps is not None
+            and idx < len(segs) - 1
+            and idx < len(seps)
+            and (" " in seps[idx] or "\t" in seps[idx])
+            and _COLON_KEY_RE.match(f"{seg}:")
+        ):
+            nxt = segs[idx + 1]
+            if (
+                nxt == ":"
+                and idx + 2 < len(segs)
+                and idx + 1 < len(seps)
+                and (" " in seps[idx + 1] or "\t" in seps[idx + 1])
+                and _SCALAR_NUM_RE.match(segs[idx + 2])
+            ):
+                return True
+            if nxt.startswith(":") and len(nxt) > 1 and _SCALAR_NUM_RE.match(nxt[1:]):
+                return True
     return False
 
 
@@ -2100,7 +2193,19 @@ def _is_complete_url_refusing_join(
                 )
                 and not has_forbidden_next
                 and not has_scalar_metric
-                and ends_allowed_proxy
+                and (
+                    ends_allowed_proxy
+                    or (
+                        ends_portless_dotted
+                        and (
+                            s0_core.endswith("@")
+                            or (
+                                s0_trail == "."
+                                and "@" in first_rest[len(first_auth) :]
+                            )
+                        )
+                    )
+                )
             )
             next_joined = "".join(next_segs)
             next_port_tail = (
@@ -2600,7 +2705,7 @@ def _redact_colab_secrets(text: str | None) -> str:
         )
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
-    if "\n" in redacted and "://" in redacted:
+    if (("\n" in redacted) or ("\\n" in redacted)) and "://" in redacted:
         redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
@@ -2832,6 +2937,11 @@ def _acquire_state_sandbox_lock(state_file: Path | None) -> Iterator[None]:
             fd = None
         yield
         return
+    except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
     try:
         yield
     finally:
@@ -2889,11 +2999,7 @@ def _read_session_endpoint_from_state_file(
     """Read backend `endpoint` for *sess_name* from `colab-cli`'s `sessions.json`."""
     if not sess_name:
         return None
-    target = (
-        state_file
-        if state_file is not None
-        else (Path.home() / ".config" / "colab-cli" / "sessions.json")
-    )
+    target = _effective_state_file_path(state_file)
     try:
         if not target.is_file():
             return None

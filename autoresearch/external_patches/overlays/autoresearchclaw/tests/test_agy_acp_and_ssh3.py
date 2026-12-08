@@ -9638,6 +9638,11 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
         ("http://user:p@ss/word@\n[::1]:8080", ("ss", "word")),
         ("http://user:p@ss?k=v@proxy.\nexample:8080", ("ss", "k=v")),
         ("http://user:p@ss?k=v@127.\n0.0.1:8080", ("ss", "k=v")),
+        ("http://user:p@ss/word@\nproxy.example", ("ss", "word")),
+        ("http://user:p@ss?word@\nproxy.example", ("ss", "word")),
+        ("http://user:p@ss#word@\nproxy.example", ("ss", "word")),
+        ("http://user:p@ss/word@\n[::1]", ("ss", "word")),
+        ("http://user:p@ss/word@proxy.\nexample", ("ss", "word")),
     ):
         red_p1 = _redact_colab_secrets(raw_p1)
         for lk in leaks_p1:
@@ -9697,6 +9702,26 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
         (
             "http://localhost:6006\naccuracy:0.81\ntrain@gpu0:1",
             {"accuracy": 0.81},
+        ),
+        (
+            "http://localhost:6006\nloss:1e-3\ntrain@gpu0:1",
+            {"loss": 1e-3},
+        ),
+        (
+            "http://localhost:6006\nloss:-0.42\ntrain@gpu0:1",
+            {"loss": -0.42},
+        ),
+        (
+            "Failed to parse: http://user:pass@proxy.example:8080\nloss:1e-3\nops@alert.internal:8080",
+            {"loss": 1e-3},
+        ),
+        (
+            "Failed to parse: http://user:pass@proxy.example:8080\naccuracy : 0.81\nops@alert.internal:8080",
+            {"accuracy": 0.81},
+        ),
+        (
+            "http://user:pass@proxy.example:8080\neval\nloss:-0.42\nops@alert.internal:8080",
+            {"loss": -0.42},
         ),
     ):
         red_m7 = _redact_colab_secrets(raw_m7)
@@ -9759,6 +9784,55 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
             "&extra=ok",
             {},
         ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels"
+            "?token=DUMMY123\nloss:1e-3",
+            ("DUMMY123",),
+            "loss:1e-3",
+            {"loss": 1e-3},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels"
+            "?token=DUMMY123\nloss:-0.42",
+            ("DUMMY123",),
+            "loss:-0.42",
+            {"loss": -0.42},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels"
+            "?token=DUMMY123\ndelta:+0.15",
+            ("DUMMY123",),
+            "delta:+0.15",
+            {"delta": 0.15},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels"
+            "?token=DUMMY123\naccuracy : 0.91",
+            ("DUMMY123",),
+            "accuracy : 0.91",
+            {"accuracy": 0.91},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api/kernels/1/channels"
+            "?token=DUMMY123\nval_loss : -1.2e-3",
+            ("DUMMY123",),
+            "val_loss : -1.2e-3",
+            {"val_loss": -0.0012},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api"
+            "?token=[REDACTED]&refresh_token=AAA111\nBBB222",
+            ("AAA111", "BBB222"),
+            "token=[REDACTED]&refresh_token=[REDACTED]",
+            {},
+        ),
+        (
+            "https://8080-m-s-abc123.prod.colab.dev/api"
+            "?filter[a]=1&token=AAA111\nBBB222",
+            ("AAA111", "BBB222"),
+            "filter[a]=1&token=[REDACTED]",
+            {},
+        ),
     ):
         red_tok = _redact_colab_secrets(raw_tok)
         for lk in leak_toks:
@@ -9770,6 +9844,20 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
             parse_metrics(red_tok),
         )
         assert _redact_colab_secrets(red_tok) == red_tok
+        # Serialized JSON & repr wraps MUST stay valid, leak-free, metric-preserving, and idempotent.
+        red_tok_json = _redact_colab_secrets(json.dumps({"stderr": raw_tok}))
+        red_tok_repr = _redact_colab_secrets(repr(raw_tok))
+        for ser_lbl, ser_red in (("json", red_tok_json), ("repr", red_tok_repr)):
+            for lk in leak_toks:
+                assert lk not in ser_red, (raw_tok, ser_lbl, lk, ser_red)
+            assert "[REDACTED]" in ser_red, (raw_tok, ser_lbl, ser_red)
+            assert _redact_colab_secrets(ser_red) == ser_red
+        parsed_json_stderr = json.loads(red_tok_json)["stderr"]
+        assert parse_metrics(parsed_json_stderr) == exp_tok_m, (
+            raw_tok,
+            parsed_json_stderr,
+        )
+        compile(red_tok_repr, "<repr>", "eval")
 
     # Scalar KV guard for R13-P1-9d: never swallow numeric scalar KV metrics even under `Failed to parse:`.
     guard_9d = "Failed to parse: http://user:SECRET@proxy.example\nloss=0.42\n@other.example:8080\naccuracy: 0.91"
@@ -9879,6 +9967,14 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
                 assert "RUNTIMEDUMMY" not in red_tb, red_tb[-400:]
                 assert "[REDACTED]" in red_tb, red_tb[-400:]
                 assert _redact_colab_secrets(red_tb) == red_tb
+                for ser_tb in (
+                    _redact_colab_secrets(json.dumps({"stderr": tb_text})),
+                    _redact_colab_secrets(repr(tb_text)),
+                ):
+                    assert "DUMMYRUNTIME" not in ser_tb, ser_tb[-400:]
+                    assert "RUNTIMEDUMMY" not in ser_tb, ser_tb[-400:]
+                    assert "[REDACTED]" in ser_tb, ser_tb[-400:]
+                    assert _redact_colab_secrets(ser_tb) == ser_tb
 
             # Live `google-colab-cli 0.8.1` `StateStore(sf).add(...)` inside `_acquire_state_sandbox_lock(sf)`
             # MUST NOT deadlock with `filelock.ReadWriteLock(f"{sf}.lock")`!
@@ -10141,3 +10237,33 @@ def test_r13_p1_colab_sandbox_lock_wrapped_tokens_proxy_and_metrics(
     sb_ephem.close()
     assert not ephem_sf.exists()
     assert not Path(f"{ephem_sf}.sandbox.lock").exists()
+
+    # 6d. Interrupted `fcntl.flock` (BaseException) MUST close the opened lock fd (no fd leak).
+    import researchclaw.experiment.colab_cli_sandbox as _colab_mod
+
+    if _colab_mod.fcntl is not None:
+        closed_fds: list[int] = []
+        opened_fds: list[int] = []
+        orig_open = _colab_mod.os.open
+        orig_close = _colab_mod.os.close
+
+        def _track_open(path: str, flags: int, mode: int = 0o777) -> int:
+            fd_num = orig_open(path, flags, mode)
+            opened_fds.append(fd_num)
+            return fd_num
+
+        def _track_close(fd_num: int) -> None:
+            closed_fds.append(fd_num)
+            orig_close(fd_num)
+
+        def _boom_flock(_fd: int, _op: int) -> None:
+            raise KeyboardInterrupt("simulated interrupt during flock")
+
+        with monkeypatch.context() as mp_fd:
+            mp_fd.setattr(_colab_mod.os, "open", _track_open)
+            mp_fd.setattr(_colab_mod.os, "close", _track_close)
+            mp_fd.setattr(_colab_mod.fcntl, "flock", _boom_flock)
+            with pytest.raises(KeyboardInterrupt):
+                with _acquire_state_sandbox_lock(tmp_path / "intr_sessions.json"):
+                    pass
+        assert opened_fds and opened_fds == closed_fds, (opened_fds, closed_fds)

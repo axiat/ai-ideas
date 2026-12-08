@@ -1552,9 +1552,20 @@ def _extract_error_result_diag(
             continue
         if k == "status" and str(v).strip().upper() == "SUCCESS":
             continue
-        if k in ("error", "detail") and (
+        if k == "error" and (
             (isinstance(v, dict) and _is_warning_only_err_meta(v))
             or (isinstance(v, str) and _is_warning_string(v.strip()))
+        ):
+            continue
+        if k == "detail" and (
+            (isinstance(v, dict) and _is_non_error_log_only_err_meta(v))
+            or (
+                isinstance(v, str)
+                and (
+                    _is_warning_string(v.strip())
+                    or _is_non_error_log_only_err_meta({"detail": v})
+                )
+            )
         ):
             continue
         diag_obj[k] = v
