@@ -2701,3 +2701,248 @@ def test_r6_p1_agy_nested_warnings_generic_wrapper_logs_numeric_codes_cross_bloc
         )
     assert not isinstance(err_succ_warn_trunc.value, CliRetryableError)
     assert "SUCCESS" not in str(err_succ_warn_trunc.value)
+
+
+def test_r7_p1_agy_cross_block_severity_excerpt_conflict_print_timeout_and_json_error_events(
+    tmp_path: Path,
+) -> None:
+    """Round 8 regressions for `R7-P1-6`..`R7-P1-15` in `agy.py`."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "r7_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text"}), encoding="utf-8"
+    )
+    cap_stream = tmp_path / "r7_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    # R7-P1-6: Generic `"status":"ERROR"` suppression applies only within `same_object=True`,
+    # never bleeding stale `retryable:false` across separate `AGY_ERROR:` blocks onto later 429.
+    with pytest.raises(CliRetryableError) as err_r7_6:
+        provider.parse_outcome(
+            stdout="",
+            stderr=(
+                'AGY_ERROR: {"status":"ERROR","message":"invalid schema","retryable":false}\n'
+                'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n'
+            ),
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert backoff_seconds(1, str(err_r7_6.value), CliRetryPolicy(), jitter=1) == 30.0
+
+    # R7-P1-7: Discarded warning `type:"error"` events and `"severity"` logs must not resurrect
+    # as live `HTTP 503` via `_extract_error_result_payload`.
+    for cap_c, out_c in (
+        (cap_stream, '{"type":"error","severity":"WARNING","error":"HTTP 503"}\n'),
+        (cap_stream, '{"type":"error","severity":"INFO","error":"HTTP 503"}\n'),
+        (cap_stream, '{"severity":"INFO","error":"HTTP 503"}\n'),
+        (cap_txt, '{"severity":"WARNING","error":"HTTP 503"}\ntrailing\n'),
+        (
+            cap_stream,
+            '{"event":"result","result":{"severity":"WARNING","error":"HTTP 503"}} trailing\n',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as err_r7_7:
+            provider.parse_outcome(
+                stdout=out_c,
+                stderr="invalid argument: bad schema\n",
+                returncode=1,
+                capture_dir=cap_c,
+            )
+        assert not isinstance(err_r7_7.value, CliRetryableError), out_c
+
+    # R7-P1-8: Trailing sentence period does not break HTTP code detection, while decimals stay ignored.
+    for msg_p in ("HTTP 401.", "status 401.", "error 401.", "(401).", "HTTP 401. Retry later."):
+        with pytest.raises(CliBackendError) as err_r7_8:
+            provider.parse_outcome(
+                stdout=f'{{"status":"ERROR","error":{{"code":503}}}}\nAGY_ERROR: {msg_p}\n',
+                stderr="",
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(err_r7_8.value, CliRetryableError), msg_p
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":"HTTP 503 Service Unavailable after code 401.5"}',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+
+    # R7-P1-9: Split-line `AGY_ERROR:\n{...}` ignores `severity:"INFO"` logs and captures `level:"ERROR"`.
+    ok_r7_9_info = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"done"}\nAGY_ERROR:\n{"severity":"INFO","message":"telemetry flushed"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_r7_9_info.text == "done"
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"SUCCESS","response":"done"}',
+            stderr='AGY_ERROR:\n{"level":"ERROR","code":503,"message":"backend unavailable"}',
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    ok_r7_9_warn = provider.parse_outcome(
+        stdout='{"status":"SUCCESS","response":"done"}\nAGY_ERROR:\n{"level":"warn","message":"benign"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_r7_9_warn.text == "done"
+
+    # R7-P1-10: Long stderr `AGY_ERROR:` preserves `code: 429` (30.0s backoff) across all 3 failure branches.
+    long_429_stderr = "AGY_ERROR: " + json.dumps({"message": "x" * 500, "code": 429})
+    long_429_multiline = (
+        'AGY_ERROR: {\n  "message": "' + ("x" * 500) + '",\n  "code": 429\n}'
+    )
+    for stderr_10 in (long_429_stderr, long_429_multiline):
+        for stdout_10 in (
+            'AGY_ERROR: DEADLINE_EXCEEDED\n{"status":"ERROR","finished_reason":"deadline_exceeded"}',
+            '{"status":"ERROR","error":"upstream failure"}',
+            "some non-json stdout\n",
+        ):
+            with pytest.raises(CliRetryableError) as err_r7_10:
+                provider.parse_outcome(
+                    stdout=stdout_10,
+                    stderr=stderr_10,
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert (
+                backoff_seconds(1, str(err_r7_10.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            ), (stdout_10, str(err_r7_10.value))
+
+    # R7-P1-11: Outer `retryable:false` survives ANY `same_object=True` conflict inside one `AGY_ERROR:` dict.
+    for stderr_11 in (
+        'AGY_ERROR: {"status":"ERROR","reason":"retry_budget_exhausted","retryable":false,"error":{"reason":"rate_limit","code":429}}',
+        'AGY_ERROR: {"status":"UNAUTHENTICATED","retryable":false,"error":{"code":429}}',
+        'AGY_ERROR: {"code":400,"retryable":false,"error":{"status":"UNAVAILABLE","code":503}}',
+        'AGY_ERROR: {"code":400,"retryable":false,"error":{"status":"UNAVAILABLE","code":503,"retryable":true}}',
+    ):
+        with pytest.raises(CliBackendError) as err_r7_11:
+            provider.parse_outcome(
+                stdout="", stderr=stderr_11, returncode=1, capture_dir=cap_txt
+            )
+        assert not isinstance(err_r7_11.value, CliRetryableError), stderr_11
+
+    # R7-P1-12: Explicit `retryable:true` on `print_timeout` survives `payload is None`,
+    # while non-print_timeout nested `retryable:true` stays terminal.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","finished_reason":"print_timeout","error":{"reason":"print_timeout","retryable":true}}\nfailed to clean up child process\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as err_r7_12_term:
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","finished_reason":"print_timeout","error":{"reason":"rate_limit","retryable":true}}\nfailed to clean up child process\n',
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_r7_12_term.value, CliRetryableError)
+
+    # R7-P1-13: Warning-only `payload["error"]` strings/dicts neither trigger false `print_timeout`
+    # nor fail exit-0 `SUCCESS` responses.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout='{"status":"ERROR","error":"WARNING: print_timeout configured"}',
+            stderr='AGY_ERROR: {"code":503}\n',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    for ok_warn_stdout in (
+        '{"status":"SUCCESS","response":"done","error":{"severity":"WARNING","message":"cache unavailable"}}',
+        '{"status":"SUCCESS","response":"done","error":"WARNING: deprecated model"}',
+        '{"status":"SUCCESS","response":"done","error":"{\\"severity\\":\\"WARNING\\",\\"message\\":\\"cache\\"}"}',
+    ):
+        ok_r7_13 = provider.parse_outcome(
+            stdout=ok_warn_stdout, stderr="", returncode=0, capture_dir=cap_txt
+        )
+        assert ok_r7_13.text == "done"
+
+    # R7-P1-14: JSON-mode (`stream_json=False`) folds trailing `type:"error"` events on failure paths
+    # while still ignoring recovered `type:"error"` events on exit-0 `SUCCESS`.
+    with pytest.raises(CliRetryableError) as err_r7_14_429:
+        provider.parse_outcome(
+            stdout=(
+                '{"status":"ERROR","message":"request failed"}\n'
+                '{"type":"error","error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert (
+        backoff_seconds(1, str(err_r7_14_429.value), CliRetryPolicy(), jitter=1) == 30.0
+    )
+    with pytest.raises(CliBackendError) as err_r7_14_401:
+        provider.parse_outcome(
+            stdout=(
+                '{"status":"ERROR","error":{"code":503}}\n'
+                '{"type":"error","error":{"code":401,"retryable":false}}\n'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_r7_14_401.value, CliRetryableError)
+    ok_r7_14_rec = provider.parse_outcome(
+        stdout='{"type":"error","error":{"code":503}}\n{"status":"SUCCESS","response":"recovered"}\n',
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_r7_14_rec.text == "recovered"
+
+    # R7-P1-15: GCP/Cloud structured log dicts with `"severity"` do not impersonate `agy` payloads.
+    for sev_stdout, exp_text in (
+        (
+            '{"status":"SUCCESS","response":"real answer"}\n{"severity":"INFO","status":"ok","message":"telemetry flushed"}\n',
+            "real answer",
+        ),
+        (
+            '{"status":"SUCCESS","response":"real answer"}\n{"severity":"WARNING","status":"WARNING","message":"deprecated"}\n',
+            "real answer",
+        ),
+        (
+            '{"status":"SUCCESS","response":"done"}\n{"severity":"INFO","error":"x"}\n',
+            "done",
+        ),
+        (
+            '{"status":"SUCCESS","response":"done"}\n{"severity":"WARNING","finished_reason":"stop"}\n',
+            "done",
+        ),
+    ):
+        ok_r7_15 = provider.parse_outcome(
+            stdout=sev_stdout, stderr="", returncode=0, capture_dir=cap_txt
+        )
+        assert ok_r7_15.text == exp_text, sev_stdout
+    with pytest.raises(CliBackendError) as err_r7_15_only:
+        provider.parse_outcome(
+            stdout='{"severity":"INFO","status":"SUCCESS","message":"logger init"}\n',
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(err_r7_15_only.value, CliRetryableError)

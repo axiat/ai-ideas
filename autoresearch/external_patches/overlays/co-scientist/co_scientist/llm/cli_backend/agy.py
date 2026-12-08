@@ -106,7 +106,7 @@ _STRONG_HTTP_CODE_RE = re.compile(
     rf"|(?<![a-z0-9_])(?:http[\s_]*)?status(?:[\s_]*code)?\s*[:=]?\s*({_HTTP_CODES_ALT})"
     rf"|(?<![\w.,])({_HTTP_CODE_WITH_REASON_ALT})"
     rf"|^\s*({_HTTP_CODES_ALT})\s*$"
-    rf")(?![\w.])(?!/\d)"
+    rf")(?!\w)(?!\.\d)(?!/\d)"
     rf"{_HTTP_UNIT_SUFFIX_NEG_LA}",
     re.I,
 )
@@ -115,7 +115,7 @@ _WEAK_HTTP_CODE_RE = re.compile(
     rf"(?<![a-z0-9_])(?:error[\s_]*)?code\s*[:=]?\s*({_HTTP_CODES_ALT})"
     rf"|(?<![a-z0-9_])error\s*[:=]?\s*({_HTTP_CODES_ALT})"
     rf"|\(\s*({_HTTP_CODES_ALT})\s*\)"
-    rf")(?![\w.])(?!/\d)"
+    rf")(?!\w)(?!\.\d)(?!/\d)"
     rf"{_HTTP_UNIT_SUFFIX_NEG_LA}",
     re.I,
 )
@@ -177,6 +177,21 @@ _AGY_RESULT_PAYLOAD_KEYS: frozenset[str] = frozenset(
         "finish_reason",
     }
 )
+_RATE_LIMIT_SIGNAL_RE = re.compile(
+    r"resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"too many requests|overloaded|(?<![\w.,])(?:429|529)(?!\w)",
+    re.I,
+)
+_NON_PREFIX_STDERR_SIGNAL_RE = re.compile(
+    r"resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"too many requests|overloaded|deadline_exceeded|timed out|"
+    r"internal server error|connection error|network error|socket hang up|"
+    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)|"
+    r"(?<![a-z0-9_])(?:invalid_argument|unauthenticated|permission_denied|not_found|"
+    r"failed_precondition|unimplemented)(?![a-z0-9_])|"
+    r"(?<![\w.,])(?:400|401|403|404|422)(?!\w)",
+    re.I,
+)
 _STDERR_SIGNAL_RE = re.compile(
     r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
@@ -196,11 +211,21 @@ def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
         joined = " | ".join(signal_lines)
         if len(joined) <= max_chars:
             return joined
+        rate_limit_lines = [ln for ln in signal_lines if _RATE_LIMIT_SIGNAL_RE.search(ln)]
         transient_lines = [ln for ln in signal_lines if is_transient(ln)]
-        pick = transient_lines[-1] if transient_lines else signal_lines[-1]
+        if rate_limit_lines:
+            pick = rate_limit_lines[-1]
+        elif transient_lines:
+            pick = transient_lines[-1]
+        else:
+            pick = signal_lines[-1]
         if len(pick) <= max_chars:
             return pick
-        m = _STDERR_SIGNAL_RE.search(pick)
+        m = (
+            _RATE_LIMIT_SIGNAL_RE.search(pick)
+            or _NON_PREFIX_STDERR_SIGNAL_RE.search(pick)
+            or _STDERR_SIGNAL_RE.search(pick)
+        )
         if m is not None:
             half = max_chars // 2
             start = max(0, min(m.start() - half, len(pick) - max_chars))
@@ -208,6 +233,39 @@ def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
         return pick[-max_chars:]
     half = max(1, (max_chars - 5) // 2)
     return f"{text[:half]} ... {text[-half:]}"
+
+
+def _append_active_meta_summary(detail: str, meta: dict[str, Any] | None) -> str:
+    """Ensure active structured `code`/`status`/`reason` survive excerpt truncation in error messages."""
+    if not isinstance(meta, dict):
+        return detail
+    parts: list[str] = []
+    status = meta.get("status")
+    if isinstance(status, str):
+        status_s = status.strip()
+        if (
+            status_s
+            and _norm_err_identity(status_s) not in ("success", *_GENERIC_WRAPPER_STATUSES)
+            and status_s.lower() not in detail.lower()
+        ):
+            parts.append(f"status={status_s}")
+    code = meta.get("code")
+    if code is not None and not isinstance(code, bool):
+        code_s = str(code).strip()
+        if code_s and re.search(rf"(?<![\w.,]){re.escape(code_s)}(?!\w)", detail) is None:
+            parts.append(f"code={code_s}")
+    reason = meta.get("reason")
+    if isinstance(reason, str):
+        reason_s = reason.strip()
+        if (
+            reason_s
+            and _norm_err_identity(reason_s) in _TRANSIENT_ERR_REASONS
+            and reason_s.lower() not in detail.lower()
+        ):
+            parts.append(f"reason={reason_s}")
+    if not parts:
+        return detail
+    return f"{detail} [{', '.join(parts)}]"
 
 
 _AGY_KNOWN_RESULT_STATUSES: frozenset[str] = frozenset(
@@ -223,7 +281,7 @@ def _is_agy_result_payload(obj: Any) -> bool:
         return False
     if str(obj.get("type") or "").strip().lower() == "error":
         return False
-    has_level = "level" in obj
+    has_level = "level" in obj or "severity" in obj
     if obj.get("structured_output") is not None:
         return True
     if not has_level:
@@ -255,7 +313,10 @@ def _is_agy_result_payload(obj: Any) -> bool:
 
 
 _AGY_SPLIT_ERROR_META_KEYS: frozenset[str] = frozenset(
-    {"code", "reason", "retryable", "detail", "severity"}
+    {"code", "reason", "retryable", "detail", "severity", "level"}
+)
+_AGY_SPLIT_ALLOWED_LEVELS: frozenset[str] = frozenset(
+    {"warn", "warning", "error", "fatal", "critical"}
 )
 
 
@@ -266,8 +327,7 @@ def _is_split_line_agy_error_json(
     if not isinstance(obj, dict):
         return False
     if (
-        "level" in obj
-        or "event" in obj
+        "event" in obj
         or "response" in obj
         or "structured_output" in obj
         or "usage" in obj
@@ -276,6 +336,11 @@ def _is_split_line_agy_error_json(
         or "finish_reason" in obj
     ):
         return False
+    for lvl_key in ("level", "severity"):
+        if lvl_key in obj:
+            lvl_val = str(obj.get(lvl_key) or "").strip().lower()
+            if lvl_val not in _AGY_SPLIT_ALLOWED_LEVELS:
+                return False
     status_up = str(obj.get("status") or "").strip().upper()
     if status_up == "SUCCESS":
         return False
@@ -638,7 +703,7 @@ def _is_warning_string(text: str, *, depth: int = 0) -> bool:
     if not s:
         return False
     if _AGY_ERROR_PLAIN_WARNING_RE.match(s) or _PLAIN_WARNING_PREFIX_RE.match(s):
-        return True
+        return _AGY_ERROR_LINE_RE.search(s, 1) is None
     if s.startswith("{"):
         try:
             parsed = json.loads(s)
@@ -719,7 +784,7 @@ def _err_meta_identities_conflict(
     for key in ("status", "reason", "code"):
         b_val = _norm_err_identity(base.get(key))
         o_val = _norm_err_identity(overlay.get(key))
-        if key == "status":
+        if same_object and key == "status":
             if b_val in _GENERIC_WRAPPER_STATUSES:
                 b_val = ""
             if o_val in _GENERIC_WRAPPER_STATUSES:
@@ -805,6 +870,8 @@ def _merge_err_meta(
         if conflict or (overlay_d.get("retryable") is True and not overlay_is_pt):
             return dict(base_d)
     if conflict:
+        if same_object and base_d.get("retryable") is False:
+            return {**overlay_d, "retryable": False}
         return dict(overlay_d)
 
     merged: dict[str, Any] = dict(base_d)
@@ -963,6 +1030,8 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
             extracted = _extract_agy_error_meta(s, anchored=False)
             if extracted is not None:
                 return extracted
+        if _is_warning_string(s, depth=depth):
+            return None
         if s.startswith("{"):
             try:
                 parsed = json.loads(s)
@@ -1105,6 +1174,11 @@ def _extract_stream_error_event_meta(obj: dict[str, Any]) -> dict[str, Any] | No
     ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
     if ev != "error" or _is_warning_only_err_meta(obj):
         return None
+    if any(
+        str(obj.get(k) or "").strip().lower() in ("trace", "debug", "info")
+        for k in ("level", "severity")
+    ):
+        return None
     meta = _normalize_err_meta(obj)
     if meta is not None:
         return meta
@@ -1118,13 +1192,26 @@ def _extract_error_result_payload(
     obj: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str]:
     """Extract `(err_meta, sanitized_diag_json)` from a non-log error result JSON dict (never leaking `response`)."""
-    if not isinstance(obj, dict) or "level" in obj:
+    if (
+        not isinstance(obj, dict)
+        or "level" in obj
+        or "severity" in obj
+        or str(obj.get("type") or "").strip().lower() == "error"
+        or _is_non_error_json_log(obj)
+        or _is_warning_only_err_meta(obj)
+    ):
         return None, ""
     target = obj
     if "event" in obj:
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
             target = obj["result"]
-            if "level" in target:
+            if (
+                "level" in target
+                or "severity" in target
+                or str(target.get("type") or "").strip().lower() == "error"
+                or _is_non_error_json_log(target)
+                or _is_warning_only_err_meta(target)
+            ):
                 return None, ""
         else:
             return None, ""
@@ -1160,7 +1247,14 @@ def _extract_error_result_payload(
         return None, ""
     meta = _normalize_err_meta(diag_obj)
     if fin_reason == "print_timeout":
-        meta = _merge_err_meta(meta, {"reason": "print_timeout", "retryable": False})
+        pt_overlay: dict[str, Any] = {"reason": "print_timeout"}
+        if not (
+            isinstance(meta, dict)
+            and meta.get("retryable") is True
+            and _is_print_timeout_meta(meta)
+        ):
+            pt_overlay["retryable"] = False
+        meta = _merge_err_meta(meta, pt_overlay)
     elif fin_reason == "deadline_exceeded" and (
         meta is None
         or (
@@ -1329,9 +1423,12 @@ def _extract_stdout_error_meta(
             meta_cand = _synthesized_block_meta(raw, obj)
         elif kind == "json" and isinstance(obj, dict):
             prefix_clean = _same_line_prefix_is_clean(text, start, tokens[:idx])
-            if include_stream_error_events and prefix_clean:
+            is_error_event = (
+                str(obj.get("event") or obj.get("type") or "").strip().lower() == "error"
+            )
+            if include_stream_error_events and prefix_clean and is_error_event:
                 meta_cand = _extract_stream_error_event_meta(obj)
-            if meta_cand is None and include_error_payloads and prefix_clean:
+            elif not is_error_event and include_error_payloads and prefix_clean:
                 meta_cand, _diag = _extract_error_result_payload(obj)
         if isinstance(meta_cand, dict) and not _is_warning_only_err_meta(meta_cand):
             merged = _merge_err_meta(merged, meta_cand)
@@ -1411,9 +1508,12 @@ def _extract_diagnostic_stdout(
             and isinstance(obj, dict)
             and _same_line_prefix_is_clean(stdout_clean, start, tokens[:idx])
         ):
-            ev_meta = _extract_stream_error_event_meta(obj)
-            if ev_meta is not None:
-                if not (
+            is_error_event = (
+                str(obj.get("event") or obj.get("type") or "").strip().lower() == "error"
+            )
+            if is_error_event:
+                ev_meta = _extract_stream_error_event_meta(obj)
+                if ev_meta is not None and not (
                     active_meta is not None
                     and _err_meta_identities_conflict(ev_meta, active_meta)
                 ):
@@ -1770,6 +1870,7 @@ class AgyCliProvider(AgentCliProvider):
                 detail = _extract_error_excerpt(
                     stderr_diag or stdout_diag or "no output", 800
                 )
+            detail = _append_active_meta_summary(detail, agy_err_meta)
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
             is_print_timeout = _has_print_timeout_signal(
@@ -1797,12 +1898,21 @@ class AgyCliProvider(AgentCliProvider):
             payload.get("finished_reason") or payload.get("finish_reason") or ""
         ).strip().lower()
         raw_error = payload.get("error")
+        raw_error_is_warning = bool(
+            (isinstance(raw_error, dict) and _is_warning_only_err_meta(raw_error))
+            or (isinstance(raw_error, str) and _is_warning_string(raw_error))
+        )
         payload_err_is_plain_str = (
-            isinstance(raw_error, str)
+            not raw_error_is_warning
+            and isinstance(raw_error, str)
             and "AGY_ERROR" not in raw_error
             and not raw_error.strip().startswith("{")
         )
-        payload_err_meta = _normalize_err_meta(raw_error) if raw_error else None
+        payload_err_meta = (
+            None
+            if (not raw_error or raw_error_is_warning)
+            else _normalize_err_meta(raw_error)
+        )
         if (
             payload_err_is_plain_str
             and payload_err_meta is not None
@@ -1855,7 +1965,13 @@ class AgyCliProvider(AgentCliProvider):
         agy_err_status = str((agy_err_meta or {}).get("status") or "").strip().upper()
         agy_err_reason = str((agy_err_meta or {}).get("reason") or "").strip().lower()
         has_payload_error = (
-            bool(raw_error.strip()) if isinstance(raw_error, str) else bool(raw_error)
+            False
+            if raw_error_is_warning
+            else (
+                bool(raw_error.strip())
+                if isinstance(raw_error, str)
+                else bool(raw_error)
+            )
         )
         is_timeout_reason = finished_reason in (
             "print_timeout",
@@ -1885,62 +2001,57 @@ class AgyCliProvider(AgentCliProvider):
             or agy_err_timeout
             or actionable_agy_err
         ):
-            if stream_json:
-                # On failure paths, also fold `stream-json` `event == "error"` metadata
-                # and diagnostic lines sequentially in chronological order.
-                agy_err_meta = _extract_stdout_error_meta(
-                    before_text, include_stream_error_events=True
+            # On failure paths, also fold `event`/`type == "error"` metadata
+            # and diagnostic lines sequentially in chronological order (both JSON and stream-json modes).
+            agy_err_meta = _extract_stdout_error_meta(
+                before_text, include_stream_error_events=True
+            )
+            agy_err_meta = _extract_agy_error_meta(
+                raw_stderr, anchored=False, base=agy_err_meta
+            )
+            agy_err_meta = _merge_err_meta(agy_err_meta, payload_err_meta)
+            agy_err_meta = _extract_stdout_error_meta(
+                after_text, include_stream_error_events=True, base=agy_err_meta
+            )
+            stdout_agy_err_text = "\n".join(
+                part
+                for part in (
+                    _extract_outside_error_text(
+                        before_text,
+                        include_stream_error_events=True,
+                        active_meta=agy_err_meta,
+                    ),
+                    _extract_outside_error_text(
+                        after_text,
+                        include_stream_error_events=True,
+                        active_meta=agy_err_meta,
+                    ),
                 )
-                agy_err_meta = _extract_agy_error_meta(
-                    raw_stderr, anchored=False, base=agy_err_meta
+                if part
+            )
+            stderr_agy_err_text = _extract_agy_error_text(
+                raw_stderr, anchored=False, active_meta=agy_err_meta
+            )
+            stderr_diag = _filter_active_agy_errors(
+                raw_stderr.strip(), agy_err_meta, anchored=False
+            ).strip()
+            agy_err_status = (
+                str((agy_err_meta or {}).get("status") or "").strip().upper()
+            )
+            agy_err_reason = (
+                str((agy_err_meta or {}).get("reason") or "").strip().lower()
+            )
+            stderr_deadline = (
+                "deadline_exceeded" in stderr_diag.lower() and empty_output
+            )
+            agy_err_timeout = (
+                agy_err_status == "DEADLINE_EXCEEDED"
+                or agy_err_reason == "print_timeout"
+                or "deadline_exceeded" in stdout_agy_err_text.lower()
+                or "deadline_exceeded" in stderr_agy_err_text.lower()
+                or _has_print_timeout_signal(
+                    extra_err_meta=[stdout_agy_err_text, stderr_agy_err_text]
                 )
-                agy_err_meta = _merge_err_meta(agy_err_meta, payload_err_meta)
-                agy_err_meta = _extract_stdout_error_meta(
-                    after_text, include_stream_error_events=True, base=agy_err_meta
-                )
-                stdout_agy_err_text = "\n".join(
-                    part
-                    for part in (
-                        _extract_outside_error_text(
-                            before_text,
-                            include_stream_error_events=True,
-                            active_meta=agy_err_meta,
-                        ),
-                        _extract_outside_error_text(
-                            after_text,
-                            include_stream_error_events=True,
-                            active_meta=agy_err_meta,
-                        ),
-                    )
-                    if part
-                )
-                stderr_agy_err_text = _extract_agy_error_text(
-                    raw_stderr, anchored=False, active_meta=agy_err_meta
-                )
-                stderr_diag = _filter_active_agy_errors(
-                    raw_stderr.strip(), agy_err_meta, anchored=False
-                ).strip()
-                agy_err_status = (
-                    str((agy_err_meta or {}).get("status") or "").strip().upper()
-                )
-                agy_err_reason = (
-                    str((agy_err_meta or {}).get("reason") or "").strip().lower()
-                )
-                stderr_deadline = (
-                    "deadline_exceeded" in stderr_diag.lower() and empty_output
-                )
-                agy_err_timeout = (
-                    agy_err_status == "DEADLINE_EXCEEDED"
-                    or agy_err_reason == "print_timeout"
-                    or "deadline_exceeded" in stdout_agy_err_text.lower()
-                    or "deadline_exceeded" in stderr_agy_err_text.lower()
-                    or _has_print_timeout_signal(
-                        extra_err_meta=[stdout_agy_err_text, stderr_agy_err_text]
-                    )
-                )
-            raw_error_is_warning = bool(
-                (isinstance(raw_error, dict) and _is_warning_only_err_meta(raw_error))
-                or (isinstance(raw_error, str) and _is_warning_string(raw_error))
             )
             raw_error_str = _format_raw_error(raw_error)
             payload_superseded = bool(
@@ -1988,6 +2099,7 @@ class AgyCliProvider(AgentCliProvider):
                     )
                 else:
                     detail = _extract_error_excerpt(primary_to, 800)
+                detail = _append_active_meta_summary(detail, agy_err_meta)
                 reason_tag = finished_reason or agy_err_reason or "deadline_exceeded"
                 err_msg = (
                     f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
@@ -2024,6 +2136,7 @@ class AgyCliProvider(AgentCliProvider):
                 )
             else:
                 detail = _extract_error_excerpt(primary, 800)
+            detail = _append_active_meta_summary(detail, agy_err_meta)
             err_msg = f"agy failed (status={status}, exit={returncode}): {detail}"
             classify_text = "\n".join(
                 part

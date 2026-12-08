@@ -7199,3 +7199,292 @@ def test_r6_p1_colab_unassign_404_proxy_url_and_quoted_scoped_secret_redaction()
         red_q = _redact_colab_secrets(q_raw)
         assert red_q == q_exp, f"{q_raw!r} -> {red_q!r}"
         assert _redact_colab_secrets(red_q) == red_q
+
+
+def test_r7_p1_colab_redaction_brace_unassign_and_proxy_url_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 8 regressions for `R7-P1-1`..`R7-P1-5` in `colab_cli_sandbox.py`."""
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _is_session_already_gone,
+        _redact_colab_secrets,
+        _redact_proxy_url,
+        build_colab_cli_env,
+    )
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    # R7-P1-1: Truncated double/triple-encoded JSON secrets redact cleanly, stay valid JSON,
+    # remain idempotent, and do not catastrophically backtrack on 500+ backslashes.
+    trunc_dbl = json.dumps({"body": '{"access_token":"ya29.EXAMPLE_ONLY', "status": 500})
+    red_td = _redact_colab_secrets(trunc_dbl)
+    assert "ya29.EXAMPLE_ONLY" not in red_td
+    assert json.loads(red_td) == {"body": '{"access_token":"[REDACTED]', "status": 500}
+    assert _redact_colab_secrets(red_td) == red_td
+
+    trunc_trp = json.dumps(trunc_dbl)
+    red_tt = _redact_colab_secrets(trunc_trp)
+    assert "ya29.EXAMPLE_ONLY" not in red_tt
+    assert json.loads(json.loads(red_tt)) == {
+        "body": '{"access_token":"[REDACTED]',
+        "status": 500,
+    }
+    assert _redact_colab_secrets(red_tt) == red_tt
+
+    for raw_inner in (
+        '{"access_token":"ya29.SEC\\',
+        '{"access_token":"ya29.SEC\\\\',
+        '{"access_token":"ya29.SEC\\"mid',
+        '{"access_token":"ya29.SEC\\\\\\"mid',
+    ):
+        d1 = json.dumps({"body": raw_inner, "status": 500})
+        rd1 = _redact_colab_secrets(d1)
+        assert "SEC" not in rd1
+        assert json.loads(rd1)["status"] == 500
+        assert _redact_colab_secrets(rd1) == rd1
+
+        d2 = json.dumps(d1)
+        rd2 = _redact_colab_secrets(d2)
+        assert "SEC" not in rd2
+        assert json.loads(json.loads(rd2))["status"] == 500
+        assert _redact_colab_secrets(rd2) == rd2
+
+    for val in ("ya29.SEC", 'a"b', "a\\", "a\\\\", 'a\\"b'):
+        for depth in (1, 2, 3):
+            enc = json.dumps({"access_token": val, "keep": "ok"})
+            for _ in range(depth - 1):
+                enc = json.dumps(enc)
+            red = _redact_colab_secrets(enc)
+            assert _redact_colab_secrets(red) == red
+            dec = red
+            for _ in range(depth):
+                dec = json.loads(dec)
+            assert dec == {"access_token": "[REDACTED]", "keep": "ok"}
+
+    for bs_count in (500, 501, 502, 503, 507):
+        for prefix, suffix in (
+            (r'\"access_token\":\"a', '"'),
+            (r'\"access_token\":\"a', r'\"'),
+            (r'\"access_token\":\"a', "x"),
+            (r'\\\"access_token\\\":\\\"a', '"'),
+            (r'\\\"access_token\\\":\\\"a', r'\"'),
+            (r'\\\"access_token\\\":\\\"a', r'\\\"'),
+            (r'\\\"access_token\\\":\\\"a', "x"),
+        ):
+            payload = prefix + ("\\" * bs_count) + suffix
+            t0 = time.perf_counter()
+            out = _redact_colab_secrets(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 5.0, f"Slow regex ({elapsed_ms:.2f}ms) on {bs_count} backslashes"
+            assert "[REDACTED]" in out
+
+    # R7-P1-2: Quoted secret key with unquoted value redacts cleanly and idempotently.
+    for raw_k, exp_k in (
+        ('"client_secret": SECRET123', '"client_secret": [REDACTED]'),
+        (
+            "'X-Colab-Runtime-Proxy-Token': RP_SECRET_999",
+            "'X-Colab-Runtime-Proxy-Token': [REDACTED]",
+        ),
+        ('"access_token": SECRET_VAL', '"access_token": [REDACTED]'),
+        (r'\"refresh_token\": 1//ABC_SECRET', r'\"refresh_token\": [REDACTED]'),
+    ):
+        red_k = _redact_colab_secrets(raw_k)
+        assert red_k == exp_k, f"{raw_k!r} -> {red_k!r}"
+        assert _redact_colab_secrets(red_k) == red_k
+
+    # R7-P1-3: Unclosed runtimeProxyInfo/connectionInfo preserves following ML `token:` metrics;
+    # triple-encoded truncation preserves valid double-encoded JSON; multiline objects still redact.
+    for unclosed_raw in (
+        json.dumps({"runtimeProxyInfo": {"token": "SAMPLE_ONLY"}})[:-2]
+        + "\ncondition=baseline token: 256\nloss: 0.32",
+        json.dumps({"runtimeProxyInfo": {"token": "SAMPLE_ONLY"}})[:-3]
+        + "\ncondition=baseline token: 256\nloss: 0.32",
+        json.dumps({"connectionInfo": {"token": "SAMPLE_ONLY"}})[:-2]
+        + "\r\n\r\ncondition=baseline token: 256\r\nloss: 0.32",
+        "{'runtimeProxyInfo': {'token': 'SAMPLE_ONLY'\ncondition=baseline token: 256\nloss: 0.32",
+    ):
+        red_u = _redact_colab_secrets(unclosed_raw)
+        assert "SAMPLE_ONLY" not in red_u
+        assert parse_metrics(red_u) == {
+            "baseline/token": 256.0,
+            "token": 256.0,
+            "loss": 0.32,
+        }
+
+    multiline_valid = json.dumps(
+        {
+            "runtimeProxyInfo": {
+                "url": "https://x.colab.dev",
+                "ports": [8080, 8081],
+                "token": "ML_SECRET",
+            },
+            "metrics": {"token": 256},
+        },
+        indent=2,
+    )
+    red_ml = _redact_colab_secrets(multiline_valid)
+    assert json.loads(red_ml)["runtimeProxyInfo"]["token"] == "[REDACTED]"
+    assert json.loads(red_ml)["metrics"]["token"] == 256
+
+    trp_rt_trunc = json.dumps(
+        json.dumps({"body": '{"runtimeProxyInfo":{"token":"SAMPLE_SECRET', "status": 500})
+    )
+    red_trp_rt = _redact_colab_secrets(trp_rt_trunc)
+    assert "SAMPLE_SECRET" not in red_trp_rt
+    assert json.loads(json.loads(red_trp_rt)) == {
+        "body": '{"runtimeProxyInfo":{"token":"[REDACTED]',
+        "status": 500,
+    }
+    assert _redact_colab_secrets(red_trp_rt) == red_trp_rt
+
+    # R7-P1-4: Valid session names containing transport tokens do not falsely veto already-gone,
+    # while a session named `timeout` hitting a real transport error still returns False.
+    for sname in ("timeout-study", "rc-socks-exp", "sslerror-run", "timeout"):
+        gone_out = (
+            f"[colab] Stopping session '{sname}'...\n"
+            "Error: failed to issue request GET https://colab.research.google.com/tun/m/unassign/m-s-example: Not Found"
+        )
+        assert _is_session_already_gone(sname, gone_out.lower()) is True, sname
+        assert _is_session_already_gone(sname, gone_out) is True, sname
+
+    for real_transport_err in (
+        "[colab] Stopping session 'timeout'...\nHTTPSConnectionPool: ReadTimeoutError url: /tun/m/unassign/m-s-example: Not Found",
+        "[colab] Stopping session 'timeout'...\nProxyError('Unable to connect to proxy') url: /tun/m/unassign/m-s-example: Not Found",
+        "[colab] Stopping session 'timeout'...\nOSError('timeout') url: /tun/m/unassign/m-s-example: Not Found",
+        "[colab] Stopping session '404-not-found'...\nError stopping session '404-not-found' url: /tun/m/unassign/m-s-example",
+    ):
+        sname = real_transport_err.split("'")[1]
+        assert _is_session_already_gone(sname, real_transport_err.lower()) is False, (
+            sname,
+            real_transport_err,
+        )
+
+    # R7-P1-5: All 5 malformed/non-standard proxy URL leak shapes redact completely while
+    # preserving benign query-email URLs and idempotency.
+    proxy_cases = [
+        ("http://user:EXAMPLE/SEC@proxy", "http://[REDACTED]@proxy"),
+        ("//user:EXAMPLE/SEC@proxy", "//[REDACTED]@proxy"),
+        ("user:EXAMPLE/SEC@proxy", "[REDACTED]@proxy"),
+        (
+            "http://CORP/alice:EXAMPLE_SEC@proxy.corp.com:8080",
+            "http://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "socks5://CORP/alice:EXAMPLE_SEC@proxy.corp.com:8080",
+            "socks5://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "http://CORP/alice:EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com:8080",
+            "http://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "https://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com:8080",
+            "https://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "http://alice.smith:1234?EXAMPLE_SEC@proxy.corp.com:8080",
+            "http://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "http://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://user:p@a.b/EXAMPLE_SEC@proxy.corp.com:8080",
+            "http://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "http://user:p@a.b/EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://user:p@a.b/EXAMPLE_SEC@proxy.corp.com:8080/path?email=alice@example.com",
+            "http://[REDACTED]@proxy.corp.com:8080/path?email=alice@example.com",
+        ),
+        (
+            "http://user:1234/EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://user:p/a@b@proxy.example:3128/path?email=alice@example.com",
+            "http://[REDACTED]@proxy.example:3128/path?email=alice@example.com",
+        ),
+        (
+            "http://user:p@a.b/path?email=alice@example.com",
+            "http://[REDACTED]@a.b/path?email=alice@example.com",
+        ),
+        (
+            "http://myproxy:3128/path?email=alice@example.com",
+            "http://myproxy:3128/path?email=alice@example.com",
+        ),
+        (
+            "https://proxy.example:3128/path?email=alice@example.com",
+            "https://proxy.example:3128/path?email=alice@example.com",
+        ),
+        (
+            "http://proxy/path?email=alice@example.com",
+            "http://proxy/path?email=alice@example.com",
+        ),
+        (
+            "http://proxy.corp.com/path?email=alice@example.com",
+            "http://proxy.corp.com/path?email=alice@example.com",
+        ),
+        (
+            "http://myproxy:3128/path?a=1&email=alice@example.com",
+            "http://myproxy:3128/path?a=1&email=alice@example.com",
+        ),
+        (
+            "http://[REDACTED]@proxy.corp.com/path?email=alice@example.com",
+            "http://[REDACTED]@proxy.corp.com/path?email=alice@example.com",
+        ),
+        (
+            "http://[REDACTED]@proxy.example:3128/path?email=alice@example.com",
+            "http://[REDACTED]@proxy.example:3128/path?email=alice@example.com",
+        ),
+    ]
+    for raw_p, exp_p in proxy_cases:
+        red_p = _redact_proxy_url(raw_p)
+        assert red_p == exp_p, f"{raw_p!r} -> {red_p!r} (expected {exp_p!r})"
+        assert _redact_proxy_url(red_p) == red_p, f"Not idempotent: {red_p!r}"
+
+    # Verify check_colab_available / build_colab_cli_env never leak credentials for all 5 shapes
+    fake_bin = tmp_path / "fake_colab_r7_p1_5"
+    fake_bin.write_text("#!/bin/sh\necho '0 active sessions'\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    for k in (
+        "COLAB_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    for leak_proxy in (
+        "http://user:EXAMPLE/SEC@proxy",
+        "//user:EXAMPLE/SEC@proxy",
+        "user:EXAMPLE/SEC@proxy",
+        "http://CORP/alice:EXAMPLE_SEC@proxy.corp.com:8080",
+        "socks5://CORP/alice:EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com:8080",
+        "https://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://user:p@a.b/EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://user:1234/EXAMPLE_SEC@proxy.corp.com",
+    ):
+        cfg = ColabCliConfig(
+            colab_binary=str(fake_bin), proxy_url=leak_proxy, auto_proxy=False
+        )
+        ok_p, detail_p = ColabCliSandbox.check_colab_available(cfg)
+        assert "EXAMPLE" not in detail_p and "SEC" not in detail_p, (
+            leak_proxy,
+            ok_p,
+            detail_p,
+        )
+        if not ok_p:
+            with pytest.raises(ValueError) as exc_p:
+                build_colab_cli_env(cfg)
+            assert "EXAMPLE" not in str(exc_p.value) and "SEC" not in str(exc_p.value)

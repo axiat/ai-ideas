@@ -313,6 +313,16 @@ _HOSTPORT_RE = re.compile(
 _DOTTED_HOSTPORT_RE = re.compile(
     r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost):[0-9]{1,5}$"
 )
+_HOST_WITH_PORT_RE = re.compile(
+    r"^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$"
+)
+_SINGLE_LABEL_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
+_QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
+_DICT_CONT_PRIMITIVE_RE = re.compile(
+    r"(?:true|false|null|True|False|None|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*(?:[,}\]]|\r?$))"
+)
 _EMAIL_LIKE_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 _NEXT_URI_COMMA_LA = rf"(?!,{_ANY_URI_SCHEME}://)"
 _PROXY_CRED_RE = re.compile(
@@ -442,14 +452,14 @@ def _build_keyed_secret_re(
     )
     return re.compile(
         rf'((?<![A-Za-z0-9_-])(?:{key_alt})\\{{2,}}"\s*[:=]\s*\\{{2,}}")'
-        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\{8}|\\{7}"|\\(?![\\"\r\n])|\\\\(?!\\*"))+(?=\\{2,}"|$|\r|\n)'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{8})*+\\{7}"|(?:\\{8})++(?=\\{3}")|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\*"|$|\r|\n)'
         rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\")?\s*[:=]\s*\\")'
-        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?!\\?")|\\(?![\\"\r\n]))+(?=\\"|$|\r|\n)'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{4})*+\\{3}"|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\"|"|$|\r|\n)'
         rf'|((?<![A-Za-z0-9_-])(?:{key_alt})["\']?\s*[:=]\s*")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?="|$|\r|\n)'
         rf"|((?<![A-Za-z0-9_-])(?:{key_alt})[\"']?\s*[:=]\s*')"
         r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?='|$|\r|\n)"
-        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})\s*[:=]\s*(?!["\']|\\+")'
+        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\+"|["\'])?\s*[:=]\s*(?!["\']|\\+")'
         rf"{extra_unquoted})"
         r"(?!\[REDACTED\])(?:[^&\s\"'\\<>)}\],;]|\\+/)+",
         re.IGNORECASE,
@@ -616,6 +626,29 @@ def _replace_colab_secret(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
+def _next_nonblank_continues_dict(text: str, nl_idx: int, brace_pos: int) -> bool:
+    """Return True iff the next non-blank line after *nl_idx* can continue a JSON/Python dict literal."""
+    n = len(text)
+    j = nl_idx + 1
+    while j < n and text[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return False
+    nxt = text[j]
+    if nxt in ('"', "'", "}", "]", ","):
+        return True
+    p = nl_idx - 1
+    while p >= brace_pos and text[p] in " \t\r":
+        p -= 1
+    prev_ch = text[p] if p >= brace_pos else ""
+    if prev_ch in (":", "[", ","):
+        if nxt in ("{", "["):
+            return True
+        if _DICT_CONT_PRIMITIVE_RE.match(text, j) is not None:
+            return True
+    return False
+
+
 def _find_balanced_brace_end(
     text: str, brace_pos: int, *, quote_delim: str = ""
 ) -> int:
@@ -639,7 +672,14 @@ def _find_balanced_brace_end(
                     if rem == k:
                         in_str = not in_str
                     elif k > 0 and rem != mod - 1:
-                        # Outer-level quote ended a truncated embedded JSON string.
+                        # Outer-level quote ended a truncated embedded JSON string;
+                        # leave the outer delimiter's escape backslashes outside the slice.
+                        return idx - rem
+                    continue
+                if ch in ("\n", "\r"):
+                    if in_str or k > 0:
+                        return idx
+                    if not _next_nonblank_continues_dict(text, idx, brace_pos):
                         return idx
                     continue
                 if in_str:
@@ -655,6 +695,13 @@ def _find_balanced_brace_end(
     esc = False
     for idx in range(brace_pos, n):
         ch = text[idx]
+        if ch in ("\n", "\r"):
+            if in_quote is not None or not _next_nonblank_continues_dict(
+                text, idx, brace_pos
+            ):
+                return idx
+            esc = False
+            continue
         if in_quote is not None:
             if esc:
                 esc = False
@@ -715,6 +762,16 @@ def _redact_scoped_colab_tokens(text: str) -> str:
     return "".join(pieces)
 
 
+def _cand_host_after_at(rest: str, at_pos: int) -> str:
+    after_at = rest[at_pos + 1 :]
+    host_end = len(after_at)
+    for delim in ("/", "?", "#"):
+        d_idx = after_at.find(delim)
+        if d_idx != -1 and d_idx < host_end:
+            host_end = d_idx
+    return after_at[:host_end]
+
+
 def _redact_proxy_url(url: str | None) -> str:
     """Redact credentials from a structured single proxy URL (with scheme, protocol-relative, or scheme-less)."""
     raw = (url or "").strip()
@@ -739,37 +796,55 @@ def _redact_proxy_url(url: str | None) -> str:
     if "@" in authority:
         userinfo, _sep, hostport = authority.rpartition("@")
         if userinfo and userinfo != "[REDACTED]":
+            if ":" not in hostport and "@" in rest[auth_end:]:
+                tail_ats = [
+                    idx for idx in range(auth_end, len(rest)) if rest[idx] == "@"
+                ]
+                for at_pos in reversed(tail_ats):
+                    if ":" in rest[:at_pos] and _HOST_WITH_PORT_RE.match(
+                        _cand_host_after_at(rest, at_pos)
+                    ):
+                        rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+                        return _redact_colab_secrets(rebuilt)
+                for at_pos in reversed(tail_ats):
+                    cand_userinfo = rest[:at_pos]
+                    if ":" not in cand_userinfo or _QUERY_PARAM_BEFORE_AT_RE.search(
+                        cand_userinfo
+                    ):
+                        continue
+                    cand_host = _cand_host_after_at(rest, at_pos)
+                    if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(
+                        cand_host
+                    ):
+                        rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+                        return _redact_colab_secrets(rebuilt)
             rebuilt = f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
             return _redact_colab_secrets(rebuilt)
-    elif (
-        "@" in rest
-        and ":" in authority
-        and not (_HOST_LIKE_RE.match(authority) or _DOTTED_HOSTPORT_RE.match(authority))
-    ):
-        # Fallback for unescaped `/`, `?`, or `#` inside proxy password before `@host[:port]`.
-        is_single_hostport = bool(_HOSTPORT_RE.match(authority))
-        scan = 0
-        while True:
-            at_pos = rest.find("@", scan)
-            if at_pos == -1:
-                break
-            after_at = rest[at_pos + 1 :]
-            host_end = len(after_at)
-            for delim in ("/", "?", "#"):
-                d_idx = after_at.find(delim)
-                if d_idx != -1 and d_idx < host_end:
-                    host_end = d_idx
-            cand_host = after_at[:host_end]
+    elif "@" in rest:
+        # Two-pass fallback for unescaped `/`, `?`, or `#` inside proxy userinfo before `@host[:port]`.
+        at_positions = [idx for idx, ch in enumerate(rest) if ch == "@"]
+        # Pass 1: scan right-to-left for an explicit `@host:port` so trailing query emails are skipped.
+        for at_pos in reversed(at_positions):
             userinfo = rest[:at_pos]
-            if (
-                userinfo
-                and userinfo != "[REDACTED]"
-                and (_HOST_LIKE_RE.match(cand_host) or _HOSTPORT_RE.match(cand_host))
-                and (not is_single_hostport or ":" in cand_host)
-            ):
+            if not userinfo or userinfo == "[REDACTED]" or ":" not in userinfo:
+                continue
+            if _HOST_WITH_PORT_RE.match(_cand_host_after_at(rest, at_pos)):
                 rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
                 return _redact_colab_secrets(rebuilt)
-            scan = at_pos + 1
+        # Pass 2: portless `@host` (dotted or single-label) excluding query parameter values (`?email=a@b`).
+        for at_pos in reversed(at_positions):
+            userinfo = rest[:at_pos]
+            if (
+                not userinfo
+                or userinfo == "[REDACTED]"
+                or ":" not in userinfo
+                or _QUERY_PARAM_BEFORE_AT_RE.search(userinfo)
+            ):
+                continue
+            cand_host = _cand_host_after_at(rest, at_pos)
+            if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(cand_host):
+                rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+                return _redact_colab_secrets(rebuilt)
     return _redact_colab_secrets(raw)
 
 
@@ -790,23 +865,40 @@ def _is_friendly_name_not_found(sess_name: str, diag_lower: str) -> bool:
     return f"session '{sess_name.lower()}' not found" in diag_lower
 
 
+def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
+    """Mask structured session-name and `/unassign/<ep>` occurrences before transport-error matching."""
+    masked = low
+    sess_low = (sess_name or "").strip().lower()
+    if sess_low:
+        esc = re.escape(sess_low)
+        masked = re.sub(
+            rf"(?m)^(?:\[colab\]\s*)?stopping session '{esc}'\.\.\.",
+            "stopping session '<session>'...",
+            masked,
+        )
+        masked = re.sub(rf"(?<!\()'{esc}'", "'<session>'", masked)
+        masked = masked.replace(f"[{sess_low}]", "[<session>]")
+    return re.sub(r"/unassign/[^\s:'\"(),]+", "/unassign/_ep_", masked)
+
+
 def _is_session_already_gone(sess_name: str, diag_lower: str) -> bool:
     low = (diag_lower or "").lower()
     if f"session '{sess_name.lower()}' not found" in low:
         return True
     if any(tok in low for tok in _SESSION_ALREADY_GONE_TOKENS):
         return True
-    if (
-        "/unassign/" in low
-        and not any(tok in low for tok in _UNASSIGN_TRANSPORT_ERR_TOKENS)
-        and _NON_404_HTTP_ERR_RE.search(low) is None
-    ):
-        return (
-            ": not found" in low
-            or "404 client error" in low
-            or "404 not found" in low
-            or _HTTP_404_STATUS_RE.search(low) is not None
-        )
+    if "/unassign/" in low:
+        masked = _mask_unassign_session_refs(sess_name, low)
+        if (
+            not any(tok in masked for tok in _UNASSIGN_TRANSPORT_ERR_TOKENS)
+            and _NON_404_HTTP_ERR_RE.search(masked) is None
+        ):
+            return (
+                ": not found" in masked
+                or "404 client error" in masked
+                or "404 not found" in masked
+                or _HTTP_404_STATUS_RE.search(masked) is not None
+            )
     return False
 
 
