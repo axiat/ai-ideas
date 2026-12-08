@@ -1614,26 +1614,48 @@ def _extract_stdout_error_meta(
     return merged
 
 
+def _find_last_error_result_payload_in_tokens(
+    text: str,
+    tokens: list[tuple[str, int, int, str, dict[str, Any] | None]],
+    *,
+    prefer_stream_result: bool = False,
+) -> tuple[int, int, int, dict[str, Any], dict[str, Any]] | None:
+    """Locate `(tok_idx, start, end, err_meta, diag_obj)` for the last active error result JSON token."""
+    passes = (True, False) if prefer_stream_result else (False,)
+    for stream_only in passes:
+        for idx in range(len(tokens) - 1, -1, -1):
+            kind, start, end, _raw, obj = tokens[idx]
+            if kind != "json" or not isinstance(obj, dict):
+                continue
+            if stream_only and obj.get("event") != "result":
+                continue
+            is_error_event = (
+                str(obj.get("event") or obj.get("type") or "").strip().lower() == "error"
+            )
+            if is_error_event or not _same_line_prefix_is_clean(text, start, tokens[:idx]):
+                continue
+            err_meta, _diag, diag_obj = _extract_error_result_payload_diag(obj)
+            if isinstance(err_meta, dict) and not _is_warning_only_err_meta(err_meta):
+                return idx, start, end, err_meta, diag_obj
+    return None
+
+
 def _find_last_error_result_payload(
     text: str,
+    *,
+    prefer_stream_result: bool = False,
 ) -> tuple[int, int, dict[str, Any], dict[str, Any]] | None:
     """Locate the last clean-prefixed non-log error result JSON token in *text*."""
     if not text:
         return None
     tokens = _scan_agy_stdout(text)
-    for idx in range(len(tokens) - 1, -1, -1):
-        kind, start, end, _raw, obj = tokens[idx]
-        if kind != "json" or not isinstance(obj, dict):
-            continue
-        is_error_event = (
-            str(obj.get("event") or obj.get("type") or "").strip().lower() == "error"
-        )
-        if is_error_event or not _same_line_prefix_is_clean(text, start, tokens[:idx]):
-            continue
-        err_meta, _diag, diag_obj = _extract_error_result_payload_diag(obj)
-        if isinstance(err_meta, dict) and not _is_warning_only_err_meta(err_meta):
-            return start, end, err_meta, diag_obj
-    return None
+    found = _find_last_error_result_payload_in_tokens(
+        text, tokens, prefer_stream_result=prefer_stream_result
+    )
+    if found is None:
+        return None
+    _idx, start, end, err_meta, diag_obj = found
+    return start, end, err_meta, diag_obj
 
 
 def _extract_outside_error_text(
@@ -1675,6 +1697,7 @@ def _extract_diagnostic_stdout(
     stream_json: bool,
     has_stderr: bool,
     active_meta: dict[str, Any] | None = None,
+    only_last_error_result: bool = False,
 ) -> str:
     """Extract allowlisted diagnostic stdout lines when `payload is None`.
 
@@ -1688,6 +1711,13 @@ def _extract_diagnostic_stdout(
     if not stdout_clean:
         return ""
     tokens = _scan_agy_stdout(stdout_clean)
+    active_err_res_idx: int | None = None
+    if only_last_error_result:
+        found = _find_last_error_result_payload_in_tokens(
+            stdout_clean, tokens, prefer_stream_result=stream_json
+        )
+        if found is not None:
+            active_err_res_idx = found[0]
     kept: list[str] = []
     cursor = 0
     for idx, (kind, start, end, raw, obj) in enumerate(tokens):
@@ -1719,7 +1749,7 @@ def _extract_diagnostic_stdout(
                     and _err_meta_identities_conflict(ev_meta, active_meta)
                 ):
                     kept.append(raw)
-            else:
+            elif active_err_res_idx is None or idx == active_err_res_idx:
                 err_res_meta, err_res_diag = _extract_error_result_payload(obj)
                 if err_res_diag and not (
                     active_meta is not None
@@ -2038,7 +2068,9 @@ class AgyCliProvider(AgentCliProvider):
             raw_stdout, require_stream_result=stream_json
         )
         if payload is None:
-            last_err_payload = _find_last_error_result_payload(raw_stdout)
+            last_err_payload = _find_last_error_result_payload(
+                raw_stdout, prefer_stream_result=stream_json
+            )
             if last_err_payload is not None:
                 err_start, err_end, err_payload_meta, err_payload_diag_obj = (
                     last_err_payload
@@ -2082,6 +2114,7 @@ class AgyCliProvider(AgentCliProvider):
                 stream_json=stream_json,
                 has_stderr=bool(stderr_diag),
                 active_meta=agy_err_meta,
+                only_last_error_result=last_err_payload is not None,
             )
             if stderr_diag and stdout_diag and stdout_diag not in stderr_diag:
                 if stderr_diag in stdout_diag:

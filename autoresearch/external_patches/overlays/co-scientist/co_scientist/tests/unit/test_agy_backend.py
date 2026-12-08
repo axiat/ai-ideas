@@ -3582,6 +3582,23 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 'AGY_ERROR: {"status":"ERROR","retryable":false}' + suffix,
                 "",
             ),
+            # Earlier transient/429 error payloads must not bleed into `stdout_diag`
+            # when superseded by a later generic or warning-only error payload.
+            (
+                '{"status":"ERROR","error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}\n'
+                '{"status":"ERROR","error":"generic failure"}' + suffix,
+                "",
+            ),
+            (
+                '{"status":"ERROR","error":"HTTP 503"}\n'
+                '{"status":"ERROR","error":"generic failure"}' + suffix,
+                "",
+            ),
+            (
+                '{"status":"ERROR","error":{"code":429}}\n'
+                '{"status":"ERROR","error":"WARNING: slow"}' + suffix,
+                "",
+            ),
         ):
             with pytest.raises(CliBackendError) as exc_r10_term:
                 provider.parse_outcome(
@@ -3596,16 +3613,59 @@ def test_r8_p1_agy_generic_wrapper_warning_payload_and_top_level_error_fields(
                 str(exc_r10_term.value),
             )
 
+        # Earlier `print_timeout` or `code: 429` error payloads must not bleed into `stdout_diag`
+        # to invert `is_print_timeout` or inflate backoff when a later error payload is active.
+        for multi_retry_out, multi_retry_err, want_bo in (
+            (
+                '{"status":"ERROR","error":"print_timeout"}\n'
+                '{"status":"ERROR","error":{"code":429}}' + suffix,
+                "",
+                30.0,
+            ),
+            (
+                '{"status":"ERROR","error":"print_timeout"}\n'
+                '{"status":"ERROR","error":"HTTP 503 Service Unavailable"}' + suffix,
+                "",
+                1.0,
+            ),
+            (
+                '{"status":"ERROR","error":{"code":429}}\n'
+                '{"status":"ERROR","error":"generic failure"}' + suffix,
+                'AGY_ERROR: {"status":"UNAVAILABLE"}\n',
+                1.0,
+            ),
+        ):
+            with pytest.raises(CliRetryableError) as exc_r10_multi:
+                provider.parse_outcome(
+                    stdout=multi_retry_out,
+                    stderr=multi_retry_err,
+                    returncode=1,
+                    capture_dir=cap_txt,
+                )
+            assert (
+                backoff_seconds(
+                    1, str(exc_r10_multi.value), CliRetryPolicy(), jitter=1
+                )
+                == want_bo
+            ), (multi_retry_out, multi_retry_err, str(exc_r10_multi.value))
+
     # Stream-json parity when trailing same-line prose forces `payload is None`.
     for stream_suffix in ("", " trailing cleanup prose\n"):
-        with pytest.raises(CliRetryableError):
+        with pytest.raises(CliRetryableError) as exc_r10_stream_retry:
             provider.parse_outcome(
-                stdout='{"event":"result","result":{"status":"ERROR","error":{"code":429}}}'
+                stdout='{"status":"ERROR","error":"print_timeout"}\n'
+                '{"event":"result","result":{"status":"ERROR","error":{"code":429}}}'
                 + stream_suffix,
                 stderr='AGY_ERROR: {"status":"ERROR","retryable":false}\n',
                 returncode=1,
                 capture_dir=cap_stream,
             )
+        assert (
+            backoff_seconds(
+                1, str(exc_r10_stream_retry.value), CliRetryPolicy(), jitter=1
+            )
+            == 30.0
+        )
         with pytest.raises(CliBackendError) as exc_r10_stream_term:
             provider.parse_outcome(
                 stdout='{"event":"result","result":{"status":"ERROR","error":{"code":400,"status":"INVALID_ARGUMENT"}}}'

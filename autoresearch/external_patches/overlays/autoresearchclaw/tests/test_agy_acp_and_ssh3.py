@@ -8429,6 +8429,56 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
             ("user:", "p@a", "a.b:12", "secret", "1234"),
             "[REDACTED]@proxy.example:65536",
         ),
+        (
+            "http://user@example.org:123456\n7890@proxy.example",
+            ("user@example.org", "123456", "7890"),
+            "[REDACTED]@proxy.example",
+        ),
+        (
+            "http://user:abc\nfoo=bar@proxy.corp.local",
+            ("user:", "abc", "foo=bar"),
+            "[REDACTED]@proxy.corp.local",
+        ),
+        (
+            "Failed to parse: http://user:my foo=bar@proxy.corp.local",
+            ("user:", "foo=bar"),
+            "[REDACTED]@proxy.corp.local",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user@example.org:my abc=123 secret_tok@proxy.corp.local:65536",
+            ("user@example.org", "abc=123", "secret_tok"),
+            "[REDACTED]@proxy.corp.local:65536",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss abc=123 secret_tok@proxy.corp.local:65536",
+            ("user:", "p@ss", "abc=123", "secret_tok"),
+            "[REDACTED]@proxy.corp.local:65536",
+        ),
+        (
+            "InvalidURL: Failed to parse: http://user:p@ss delta=fox secret_tok@proxy:65536",
+            ("user:", "p@ss", "delta=fox", "secret_tok"),
+            "[REDACTED]@proxy:65536",
+        ),
+        (
+            "InvalidURL: Failed to parse: \nhttp://user@example.org:m\ny abc=123 \nsecret_tok@proxy.corp.loc\nal:65536",
+            ("user@example.org", "abc=123", "secret_tok"),
+            "[REDACTED]@proxy.corp.local:65536",
+        ),
+        (
+            "http://user:p@ss\ntok@proxy.cor\np.loc\nal:65536",
+            ("user:", "p@ss", "tok"),
+            "[REDACTED]@proxy.corp.local:65536",
+        ),
+        (
+            "http://user@example.org:secret\npass@[::1]",
+            ("user@example.org", "secret", "pass"),
+            "[REDACTED]@[::1]",
+        ),
+        (
+            "http://user:abc\nfoo=bar@[::1]",
+            ("user:", "abc", "foo=bar"),
+            "[REDACTED]@[::1]",
+        ),
     )
     for raw_p1, secret_toks, expected_marker in r10_p1_1_cases:
         red_p1 = _redact_colab_secrets(raw_p1)
@@ -8442,13 +8492,26 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
         "TensorBoard: http://localhost:6006/\ncondition=bert@main accuracy: 0.81\n",
         "TensorBoard: http://localhost:6006/\nrecall@10:0.81\n",
         "TensorBoard: http://localhost:6006/\nval_loss=0.42@epoch3\n",
+        "http://localhost:6006/\nmetric=foo@step:10",
+        "http://localhost:6006\nmetric=foo@step:10",
+        "http://proxy.corp.local:8080\nmetric=foo@step:10",
+        "http://example.com\nmetric=foo@step:10",
+        "https://api.example.com:8443/v1/users?target=alice@host:8080",
         "http://proxy.corp.local:8080\nalice@example.com",
         "Failed to parse: http://proxy.corp.local:8080\nalice@example.com",
         "http://proxy:8080\nalice@example.com",
         "http://proxy:8080\nrecall@10:0.81",
         "Failed to parse: http://localhost:6006/\nauthor=alice@example.com\n",
+        "http://user:abc\ncondition=bert@main",
+        "http://proxy.corp.local:8080\nfoo@[::1]",
     ):
         assert _redact_colab_secrets(untouched_p1) == untouched_p1
+    assert (
+        _redact_colab_secrets(
+            "http://user:pass@proxy.corp.local:8080\nkey=val\nfoo@bar:8080"
+        )
+        == "http://[REDACTED]@proxy.corp.local:8080\nkey=val\nfoo@bar:8080"
+    )
     mixed_p1 = (
         "InvalidURL: Failed to parse: http://user:1234 pass@proxy:80800\n"
         "condition=bert@main accuracy: 0.81\n"
@@ -8483,12 +8546,40 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
             "Failed to parse: http://user:1234 pass@proxy.corp.local:80800).",
             ("user:", "1234", "pass"),
         ),
+        (
+            json.dumps(
+                {"err": "Failed to parse: http://user:1234 pass@proxy.corp.local:80800"}
+            ),
+            ("user:", "1234", "pass"),
+        ),
+        (
+            repr(["Failed to parse: http://user:1234 pass@proxy.corp.local:80800"]),
+            ("user:", "1234", "pass"),
+        ),
+        (
+            json.dumps(
+                'Failed to parse: "http://user:1234 pass@proxy.corp.local:80800"'
+            ),
+            ("user:", "1234", "pass"),
+        ),
+        (
+            'InvalidURL(LocationParseError("Failed to parse: http://user:1234 pass@proxy.corp.local:80800\\""))',
+            ("user:", "1234", "pass"),
+        ),
+        (
+            'InvalidURL(LocationParseError("Failed to parse: Failed to parse: http://user:a\'b pass@proxy.corp.local:80800"))',
+            ("user:", "a'b", "pass"),
+        ),
     ):
         red_p2 = _redact_colab_secrets(raw_p2)
         for tok in secret_toks:
             assert tok not in red_p2, (raw_p2, tok, red_p2)
         assert "[REDACTED]@proxy.corp.local:80800" in red_p2, (raw_p2, red_p2)
         assert _redact_colab_secrets(red_p2) == red_p2
+    assert (
+        _redact_colab_secrets(repr(["Failed to parse: http://user:1234 pass@[::1]"]))
+        == "['Failed to parse: http://[REDACTED]@[::1]']"
+    )
 
     # R10-P1-3: `urllib3 2.8.0` sibling `LocationParseError` templates (raw, `repr`, and Rich-wrapped).
     for live_u3_url, secret_toks in (
@@ -8509,6 +8600,7 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
             repr(exc_u3.value),
             f"InvalidURL: {ie_u3}",
             repr(ie_u3),
+            json.dumps(f"InvalidURL: {ie_u3}"),
         ]
         for width in (40, 60, 80):
             buf = io.StringIO()
@@ -8522,6 +8614,11 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
                 assert tok not in red_u3, (live_u3_url, raw_u3, red_u3)
             assert "[REDACTED]" in red_u3, (live_u3_url, raw_u3, red_u3)
             assert _redact_colab_secrets(red_u3) == red_u3
+    json_port_cast = json.dumps(
+        "Port could not be cast to integer value as \"secret'pw\""
+    )
+    red_port_cast = _redact_colab_secrets(json_port_cast)
+    assert "secret" not in red_port_cast and "[REDACTED]" in red_port_cast
 
     # R10-P1-4: Forced ANSI env vars suppressed in `build_colab_cli_env`, and CSI/OSC-8 ANSI stripped
     # before redaction and `_is_session_already_gone`.
@@ -8607,6 +8704,10 @@ def test_r10_p1_colab_proxy_wrap_nested_repr_urllib3_templates_and_ansi_hardenin
             (
                 "http://" + ("a" * 67) + ":123456789secret_pw@proxy:80800",
                 ("aaaa", "123456789secret_pw"),
+            ),
+            (
+                "http://user@example.org:my abc=123 secret_tok@proxy.corp.local:65536",
+                ("user@example.org", "abc=123", "secret_tok"),
             ),
         ):
             for color_key, color_val in (
