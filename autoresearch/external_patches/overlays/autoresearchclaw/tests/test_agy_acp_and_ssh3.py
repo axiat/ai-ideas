@@ -7488,3 +7488,115 @@ def test_r7_p1_colab_redaction_brace_unassign_and_proxy_url_hardening(
             with pytest.raises(ValueError) as exc_p:
                 build_colab_cli_env(cfg)
             assert "EXAMPLE" not in str(exc_p.value) and "SEC" not in str(exc_p.value)
+
+    # Additional Round 8 hardening regressions:
+    # (a) Single-encoded truncated trailing backslash & 4-level JSON encoding
+    for trunc_single, sec_tok in (
+        ('{"access_token":"ya29.SEC\\', "ya29.SEC"),
+        ('{"access_token":"ya29.SEC\\\n', "ya29.SEC"),
+        ("{'access_token':'ya29.SEC\\", "ya29.SEC"),
+        ('{"runtimeProxyInfo":{"token":"SAMPLE_SEC\\', "SAMPLE_SEC"),
+    ):
+        red_ts = _redact_colab_secrets(trunc_single)
+        assert sec_tok not in red_ts, (trunc_single, red_ts)
+        assert _redact_colab_secrets(red_ts) == red_ts
+
+    enc4 = json.dumps(
+        json.dumps(json.dumps(json.dumps({"access_token": "ya29.SEC4", "keep": "ok"})))
+    )
+    red4 = _redact_colab_secrets(enc4)
+    assert "ya29.SEC4" not in red4
+    assert json.loads(json.loads(json.loads(json.loads(red4)))) == {
+        "access_token": "[REDACTED]",
+        "keep": "ok",
+    }
+    assert _redact_colab_secrets(red4) == red4
+
+    # (b) Unclosed `runtimeProxyInfo` ending in `,` must not corrupt a following JSON metric line
+    # while preserving valid multiline lists-of-dicts inside `runtimeProxyInfo`.
+    unclosed_json_metric = (
+        '{"runtimeProxyInfo": {"token": "SAMPLE_ONLY",\n'
+        '{"event": "metric", "token": 256}\n'
+    )
+    assert _redact_colab_secrets(unclosed_json_metric) == (
+        '{"runtimeProxyInfo": {"token": "[REDACTED]",\n'
+        '{"event": "metric", "token": 256}\n'
+    )
+    multiline_arr_info = (
+        '{\n  "runtimeProxyInfo": {\n    "endpoints": [\n'
+        '      {"url": "a"},\n      {"url": "b"}\n    ],\n'
+        '    "token": "SAMPLE_ARR_SECRET"\n  }\n}\ncondition=baseline token: 256\n'
+    )
+    red_arr_info = _redact_colab_secrets(multiline_arr_info)
+    assert "SAMPLE_ARR_SECRET" not in red_arr_info
+    assert "token: 256" in red_arr_info
+
+    # (c) Literal `'timeout'` session name must NOT mask real errno/kwarg/dict transport timeouts
+    for real_errno_err in (
+        "[colab] Stopping session 'timeout'...\nError: OSError(110, 'timeout') on /tun/m/unassign/m-s-abc: Not Found",
+        "[colab] Stopping session 'timeout'...\nError: /tun/m/unassign/m-s-abc: Not Found (reason='timeout')",
+        "[colab] Stopping session 'timeout'...\nError: {'error': 'timeout'} /tun/m/unassign/m-s-abc: Not Found",
+    ):
+        assert _is_session_already_gone("timeout", real_errno_err.lower()) is False
+    assert (
+        _is_session_already_gone(
+            "timeout",
+            "Session 'timeout' failed on /tun/m/unassign/m-s-abc: 404 Not Found",
+        )
+        is True
+    )
+
+    # (d) Malformed proxy URLs echoed in failing `colab` CLI stderr + query/frag edge cases
+    for raw_extra, exp_extra in (
+        (
+            "http://user:p?email=EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://user:p/a?k=EXAMPLE_SEC@proxy.corp.com",
+            "http://[REDACTED]@proxy.corp.com",
+        ),
+        (
+            "http://user:p@a:b/EXAMPLE_SEC@proxy.corp.com:8080",
+            "http://[REDACTED]@proxy.corp.com:8080",
+        ),
+        (
+            "http://myproxy:3128/path?alice@example.com",
+            "http://myproxy:3128/path?alice@example.com",
+        ),
+        (
+            "http://myproxy:3128/path#alice@example.com",
+            "http://myproxy:3128/path#alice@example.com",
+        ),
+    ):
+        red_e = _redact_proxy_url(raw_extra)
+        assert red_e == exp_extra, (raw_extra, red_e, exp_extra)
+        assert _redact_proxy_url(red_e) == red_e
+
+    fake_fail_bin = tmp_path / "fake_colab_r7_p1_5_fail"
+    fake_fail_bin.write_text(
+        '#!/bin/sh\necho "ProxyError: unable to connect to proxy $HTTPS_PROXY" >&2\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_fail_bin.chmod(0o755)
+    for leak_stderr_proxy in (
+        "http://CORP/alice:EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://alice.smith:1234/EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://user:p@a.b/EXAMPLE_SEC@proxy.corp.com:8080",
+        "http://user:1234/EXAMPLE_SEC@proxy.corp.com",
+    ):
+        cfg_fail = ColabCliConfig(
+            colab_binary=str(fake_fail_bin),
+            proxy_url=leak_stderr_proxy,
+            auto_proxy=False,
+        )
+        ok_f, detail_f = ColabCliSandbox.check_colab_available(cfg_fail)
+        assert ok_f is False
+        assert "EXAMPLE" not in detail_f and "SEC" not in detail_f, (
+            leak_stderr_proxy,
+            detail_f,
+        )
+    assert (
+        _redact_colab_secrets("ProxyError: http://user:EXAMPLE/SEC@proxy.")
+        == "ProxyError: http://[REDACTED]@proxy."
+    )

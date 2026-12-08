@@ -320,6 +320,13 @@ _SINGLE_LABEL_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
+_PROXY_SCHEME_URL_IN_TEXT_RE = re.compile(
+    r"(?:(?<=')|(?<![A-Za-z0-9+.'-]))"
+    r"(?:http|https|socks4|socks4a|socks5|socks5h)://"
+    r"[^\s'\"\\<>{}\[\],;()/?#]*+[/?#][^\s'\"\\<>{}\[\],;()@]*+@"
+    r"(?:[^\s'\"\\<>{}\[\],;()]|\[[0-9A-Fa-f:.]+\])++",
+    re.IGNORECASE,
+)
 _DICT_CONT_PRIMITIVE_RE = re.compile(
     r"(?:true|false|null|True|False|None|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=\s*(?:[,}\]]|\r?$))"
 )
@@ -451,14 +458,16 @@ def _build_keyed_secret_re(
         else ""
     )
     return re.compile(
-        rf'((?<![A-Za-z0-9_-])(?:{key_alt})\\{{2,}}"\s*[:=]\s*\\{{2,}}")'
+        rf'((?<![A-Za-z0-9_-])(?:{key_alt})\\{{7}}"\s*[:=]\s*\\{{7}}")'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{16})*+\\{15}"|(?:\\{16})++(?=\\{7}")|(?:\\{8})++(?=\\{3}")|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\*"|$|\r|\n)'
+        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})\\{{2,3}}"\s*[:=]\s*\\{{2,3}}")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{8})*+\\{7}"|(?:\\{8})++(?=\\{3}")|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\*"|$|\r|\n)'
         rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\")?\s*[:=]\s*\\")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{4})*+\\{3}"|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\"|"|$|\r|\n)'
         rf'|((?<![A-Za-z0-9_-])(?:{key_alt})["\']?\s*[:=]\s*")'
-        r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?="|$|\r|\n)'
+        r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\.|\\(?=$|\r|\n))++(?="|$|\r|\n)'
         rf"|((?<![A-Za-z0-9_-])(?:{key_alt})[\"']?\s*[:=]\s*')"
-        r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?='|$|\r|\n)"
+        r"(?!\[REDACTED\])(?:[^'\\\r\n]++|\\.|\\(?=$|\r|\n))++(?='|$|\r|\n)"
         rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\+"|["\'])?\s*[:=]\s*(?!["\']|\\+")'
         rf"{extra_unquoted})"
         r"(?!\[REDACTED\])(?:[^&\s\"'\\<>)}\],;]|\\+/)+",
@@ -615,18 +624,13 @@ def _replace_standalone_basic_token(match: re.Match[str]) -> str:
 
 
 def _replace_colab_secret(match: re.Match[str]) -> str:
-    prefix = (
-        match.group(1)
-        or match.group(2)
-        or match.group(3)
-        or match.group(4)
-        or match.group(5)
-        or ""
-    )
+    prefix = next((g for g in match.groups() if g), "")
     return f"{prefix}[REDACTED]"
 
 
-def _next_nonblank_continues_dict(text: str, nl_idx: int, brace_pos: int) -> bool:
+def _next_nonblank_continues_dict(
+    text: str, nl_idx: int, brace_pos: int, *, in_array: bool = False
+) -> bool:
     """Return True iff the next non-blank line after *nl_idx* can continue a JSON/Python dict literal."""
     n = len(text)
     j = nl_idx + 1
@@ -641,7 +645,7 @@ def _next_nonblank_continues_dict(text: str, nl_idx: int, brace_pos: int) -> boo
     while p >= brace_pos and text[p] in " \t\r":
         p -= 1
     prev_ch = text[p] if p >= brace_pos else ""
-    if prev_ch in (":", "[", ","):
+    if prev_ch == ":" or (in_array and prev_ch in ("[", ",")):
         if nxt in ("{", "["):
             return True
         if _DICT_CONT_PRIMITIVE_RE.match(text, j) is not None:
@@ -655,6 +659,7 @@ def _find_balanced_brace_end(
     """Return exclusive end index of `{...}` starting at *brace_pos*, tracking raw or multi-encoded JSON quotes."""
     n = len(text)
     depth = 0
+    bracket_depth = 0
     if quote_delim.endswith('"'):
         k = len(quote_delim) - 1
         if ((k + 1) & k) == 0:
@@ -679,12 +684,18 @@ def _find_balanced_brace_end(
                 if ch in ("\n", "\r"):
                     if in_str or k > 0:
                         return idx
-                    if not _next_nonblank_continues_dict(text, idx, brace_pos):
+                    if not _next_nonblank_continues_dict(
+                        text, idx, brace_pos, in_array=bracket_depth > 0
+                    ):
                         return idx
                     continue
                 if in_str:
                     continue
-                if ch == "{":
+                if ch == "[":
+                    bracket_depth += 1
+                elif ch == "]" and bracket_depth > 0:
+                    bracket_depth -= 1
+                elif ch == "{":
                     depth += 1
                 elif ch == "}":
                     depth -= 1
@@ -697,7 +708,7 @@ def _find_balanced_brace_end(
         ch = text[idx]
         if ch in ("\n", "\r"):
             if in_quote is not None or not _next_nonblank_continues_dict(
-                text, idx, brace_pos
+                text, idx, brace_pos, in_array=bracket_depth > 0
             ):
                 return idx
             esc = False
@@ -718,6 +729,10 @@ def _find_balanced_brace_end(
             continue
         if ch in ('"', "'"):
             in_quote = ch
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
         elif ch == "{":
             depth += 1
         elif ch == "}":
@@ -772,11 +787,24 @@ def _cand_host_after_at(rest: str, at_pos: int) -> str:
     return after_at[:host_end]
 
 
-def _redact_proxy_url(url: str | None) -> str:
-    """Redact credentials from a structured single proxy URL (with scheme, protocol-relative, or scheme-less)."""
-    raw = (url or "").strip()
-    if not raw:
-        return ""
+def _is_query_or_frag_email_userinfo(userinfo: str, authority: str) -> bool:
+    """Return True iff *userinfo* ends inside a benign query/fragment email after a valid host[:port]."""
+    if not (
+        _HOST_LIKE_RE.match(authority)
+        or _HOSTPORT_RE.match(authority)
+        or _SINGLE_LABEL_HOST_RE.match(authority)
+    ):
+        return False
+    if _QUERY_PARAM_BEFORE_AT_RE.search(userinfo):
+        return True
+    tail = userinfo[len(authority) :]
+    return tail.startswith("/") and ("?" in tail or "#" in tail)
+
+
+def _redact_proxy_url_core(raw: str) -> str:
+    """Redact credentials from a single proxy URL token without re-running full secret passes."""
+    if not raw or "@" not in raw:
+        return raw
     m_scheme = _SCHEME_PREFIX_RE.match(raw)
     if m_scheme is not None:
         auth_start = m_scheme.end()
@@ -796,7 +824,7 @@ def _redact_proxy_url(url: str | None) -> str:
     if "@" in authority:
         userinfo, _sep, hostport = authority.rpartition("@")
         if userinfo and userinfo != "[REDACTED]":
-            if ":" not in hostport and "@" in rest[auth_end:]:
+            if not _HOST_WITH_PORT_RE.match(hostport) and "@" in rest[auth_end:]:
                 tail_ats = [
                     idx for idx in range(auth_end, len(rest)) if rest[idx] == "@"
                 ]
@@ -804,22 +832,20 @@ def _redact_proxy_url(url: str | None) -> str:
                     if ":" in rest[:at_pos] and _HOST_WITH_PORT_RE.match(
                         _cand_host_after_at(rest, at_pos)
                     ):
-                        rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-                        return _redact_colab_secrets(rebuilt)
+                        return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
                 for at_pos in reversed(tail_ats):
                     cand_userinfo = rest[:at_pos]
-                    if ":" not in cand_userinfo or _QUERY_PARAM_BEFORE_AT_RE.search(
-                        cand_userinfo
-                    ):
+                    if ":" not in cand_userinfo:
+                        continue
+                    after_first_at = cand_userinfo[len(userinfo) + 1 :]
+                    if _is_query_or_frag_email_userinfo(after_first_at, hostport):
                         continue
                     cand_host = _cand_host_after_at(rest, at_pos)
                     if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(
                         cand_host
                     ):
-                        rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-                        return _redact_colab_secrets(rebuilt)
-            rebuilt = f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
-            return _redact_colab_secrets(rebuilt)
+                        return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+            return f"{raw[:auth_start]}[REDACTED]@{hostport}{rest[auth_end:]}"
     elif "@" in rest:
         # Two-pass fallback for unescaped `/`, `?`, or `#` inside proxy userinfo before `@host[:port]`.
         at_positions = [idx for idx, ch in enumerate(rest) if ch == "@"]
@@ -829,30 +855,50 @@ def _redact_proxy_url(url: str | None) -> str:
             if not userinfo or userinfo == "[REDACTED]" or ":" not in userinfo:
                 continue
             if _HOST_WITH_PORT_RE.match(_cand_host_after_at(rest, at_pos)):
-                rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-                return _redact_colab_secrets(rebuilt)
-        # Pass 2: portless `@host` (dotted or single-label) excluding query parameter values (`?email=a@b`).
+                return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+        # Pass 2: portless `@host` (dotted or single-label) excluding benign query/fragment emails.
         for at_pos in reversed(at_positions):
             userinfo = rest[:at_pos]
             if (
                 not userinfo
                 or userinfo == "[REDACTED]"
                 or ":" not in userinfo
-                or _QUERY_PARAM_BEFORE_AT_RE.search(userinfo)
+                or _is_query_or_frag_email_userinfo(userinfo, authority)
             ):
                 continue
             cand_host = _cand_host_after_at(rest, at_pos)
             if _HOST_LIKE_RE.match(cand_host) or _SINGLE_LABEL_HOST_RE.match(cand_host):
-                rebuilt = f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
-                return _redact_colab_secrets(rebuilt)
-    return _redact_colab_secrets(raw)
+                return f"{raw[:auth_start]}[REDACTED]{rest[at_pos:]}"
+    return raw
+
+
+def _replace_proxy_scheme_url_in_text(match: re.Match[str]) -> str:
+    token = match.group(0)
+    core = token.rstrip(".,:;!?")
+    trail = token[len(core) :]
+    if not core or "@" not in core:
+        return token
+    return _redact_proxy_url_core(core) + trail
+
+
+def _redact_proxy_url(url: str | None) -> str:
+    """Redact credentials from a structured single proxy URL (with scheme, protocol-relative, or scheme-less)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    return _redact_colab_secrets(_redact_proxy_url_core(raw))
 
 
 def _redact_colab_secrets(text: str | None) -> str:
     """Redact Colab runtime proxy tokens, OAuth/query tokens, auth headers, and proxy credentials."""
     if not text:
         return ""
-    redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, str(text))
+    redacted = str(text)
+    if "://" in redacted and "@" in redacted:
+        redacted = _PROXY_SCHEME_URL_IN_TEXT_RE.sub(
+            _replace_proxy_scheme_url_in_text, redacted
+        )
+    redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
@@ -876,7 +922,13 @@ def _mask_unassign_session_refs(sess_name: str, low: str) -> str:
             "stopping session '<session>'...",
             masked,
         )
-        masked = re.sub(rf"(?<!\()'{esc}'", "'<session>'", masked)
+        masked = re.sub(
+            rf"\b(stopping|stop|deleting|delete|removing|remove|unassigning|unassign|session)\s+'{esc}'",
+            r"\1 '<session>'",
+            masked,
+        )
+        if sess_low not in _UNASSIGN_TRANSPORT_ERR_TOKENS:
+            masked = re.sub(rf"(?<!\()'{esc}'", "'<session>'", masked)
         masked = masked.replace(f"[{sess_low}]", "[<session>]")
     return re.sub(r"/unassign/[^\s:'\"(),]+", "/unassign/_ep_", masked)
 

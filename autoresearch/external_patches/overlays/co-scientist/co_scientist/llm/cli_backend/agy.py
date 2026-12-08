@@ -178,12 +178,12 @@ _AGY_RESULT_PAYLOAD_KEYS: frozenset[str] = frozenset(
     }
 )
 _RATE_LIMIT_SIGNAL_RE = re.compile(
-    r"resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"resource_exhausted|rate[\s_]?limit|usage limit|quota[\s_]?exceeded|"
     r"too many requests|overloaded|(?<![\w.,])(?:429|529)(?!\w)",
     re.I,
 )
 _NON_PREFIX_STDERR_SIGNAL_RE = re.compile(
-    r"resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"resource_exhausted|rate[\s_]?limit|usage limit|quota[\s_]?exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
     r"internal server error|connection error|network error|socket hang up|"
     r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)|"
@@ -193,7 +193,7 @@ _NON_PREFIX_STDERR_SIGNAL_RE = re.compile(
     re.I,
 )
 _STDERR_SIGNAL_RE = re.compile(
-    r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota exceeded|"
+    r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota[\s_]?exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
     r"internal server error|connection error|network error|socket hang up|"
     r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)",
@@ -257,12 +257,12 @@ def _append_active_meta_summary(detail: str, meta: dict[str, Any] | None) -> str
     reason = meta.get("reason")
     if isinstance(reason, str):
         reason_s = reason.strip()
-        if (
-            reason_s
-            and _norm_err_identity(reason_s) in _TRANSIENT_ERR_REASONS
-            and reason_s.lower() not in detail.lower()
-        ):
-            parts.append(f"reason={reason_s}")
+        reason_norm = _norm_err_identity(reason_s)
+        if reason_s and reason_norm in _TRANSIENT_ERR_REASONS:
+            if reason_s.lower() not in detail.lower():
+                parts.append(f"reason={reason_s}")
+            if reason_norm == "quota_exceeded" and "quota exceeded" not in detail.lower():
+                parts.append("quota exceeded")
     if not parts:
         return detail
     return f"{detail} [{', '.join(parts)}]"
@@ -648,6 +648,12 @@ def _extract_agy_result_parts(
         if (
             obj.get("event") == "result"
             and isinstance(obj.get("result"), dict)
+            and "level" not in obj
+            and "severity" not in obj
+            and not (
+                ("level" in obj["result"] or "severity" in obj["result"])
+                and not _is_agy_result_payload(obj["result"])
+            )
             and _same_line_prefix_is_clean(stdout, start, tokens[:idx])
         ):
             trailing = tokens[idx + 1 :]
@@ -703,7 +709,11 @@ def _is_warning_string(text: str, *, depth: int = 0) -> bool:
     if not s:
         return False
     if _AGY_ERROR_PLAIN_WARNING_RE.match(s) or _PLAIN_WARNING_PREFIX_RE.match(s):
-        return _AGY_ERROR_LINE_RE.search(s, 1) is None
+        if _AGY_ERROR_PREFIX_RE.search(s, 1) is not None:
+            return not _has_actionable_agy_error(
+                _scan_agy_error_blocks(s, anchored=False), empty_output=False
+            )
+        return True
     if s.startswith("{"):
         try:
             parsed = json.loads(s)
@@ -740,6 +750,49 @@ def _is_warning_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
         or (isinstance(nv, str) and _is_warning_string(nv, depth=depth + 1))
         for nv in nested_non_empty
     )
+
+
+def _is_non_error_log_only_err_meta(meta: Any, *, depth: int = 0) -> bool:
+    """Return True iff *meta* is a non-error log dict (`trace`/`debug`/`info`/`warn`) or wraps only such logs."""
+    if depth > 4 or not isinstance(meta, dict):
+        return False
+    if _is_non_error_json_log(meta) or _is_warning_only_err_meta(meta, depth=depth):
+        return True
+    for k in _WARNING_FATAL_OUTER_KEYS:
+        v = meta.get(k)
+        if v is not None and (not isinstance(v, str) or v.strip() != ""):
+            return False
+    nested_non_empty: list[Any] = []
+    for nk in ("error", "detail"):
+        if nk not in meta:
+            continue
+        nv = meta.get(nk)
+        if nv is None or (isinstance(nv, str) and not nv.strip()):
+            continue
+        nested_non_empty.append(nv)
+    if not nested_non_empty:
+        return False
+    for nv in nested_non_empty:
+        if isinstance(nv, dict):
+            if not _is_non_error_log_only_err_meta(nv, depth=depth + 1):
+                return False
+        elif isinstance(nv, str):
+            s = nv.strip()
+            if _is_warning_string(s, depth=depth + 1):
+                continue
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError:
+                    return False
+                if isinstance(parsed, dict) and _is_non_error_log_only_err_meta(
+                    parsed, depth=depth + 1
+                ):
+                    continue
+            return False
+        else:
+            return False
+    return True
 
 
 def _norm_err_identity(val: Any) -> str:
@@ -808,6 +861,15 @@ def _err_meta_identities_conflict(
         and not _is_print_timeout_meta(base)
         and overlay.get("retryable") is True
         and not _is_terminal_client_err_identity(overlay)
+    ):
+        return True
+    if (
+        not same_object
+        and base.get("retryable") is False
+        and not _is_transient_err_identity(base)
+        and not _is_terminal_client_err_identity(base)
+        and _is_transient_err_identity(overlay)
+        and overlay.get("retryable") is not False
     ):
         return True
     return (
@@ -1172,12 +1234,7 @@ def _has_actionable_agy_error(
 def _extract_stream_error_event_meta(obj: dict[str, Any]) -> dict[str, Any] | None:
     """Normalize a `stream-json` `event`/`type == 'error'` object (including nested `error`/`detail`)."""
     ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
-    if ev != "error" or _is_warning_only_err_meta(obj):
-        return None
-    if any(
-        str(obj.get(k) or "").strip().lower() in ("trace", "debug", "info")
-        for k in ("level", "severity")
-    ):
+    if ev != "error" or _is_non_error_log_only_err_meta(obj):
         return None
     meta = _normalize_err_meta(obj)
     if meta is not None:

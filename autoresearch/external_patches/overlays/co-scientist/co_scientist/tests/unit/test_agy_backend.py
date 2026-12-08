@@ -2946,3 +2946,114 @@ def test_r7_p1_agy_cross_block_severity_excerpt_conflict_print_timeout_and_json_
             capture_dir=cap_txt,
         )
     assert not isinstance(err_r7_15_only.value, CliRetryableError)
+
+    # Additional Round 8 hardening regressions:
+    # (a) Cross-block stale `retryable:false` must not bleed onto later transient blocks omitting `status`
+    for cross_stderr in (
+        'AGY_ERROR: {"status":"ERROR","message":"invalid schema","retryable":false}\nAGY_ERROR: {"code":429}\n',
+        'AGY_ERROR: {"status":"ERROR","message":"invalid schema","retryable":false}\nAGY_ERROR: {"reason":"rate_limit"}\n',
+        'AGY_ERROR: {"message":"invalid schema","retryable":false}\nAGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429}\n',
+        'AGY_ERROR: {"status":"ERROR","message":"invalid schema","retryable":false}\nAGY_ERROR: HTTP 429 Too Many Requests\n',
+    ):
+        with pytest.raises(CliRetryableError) as err_r8_cross:
+            provider.parse_outcome(
+                stdout="", stderr=cross_stderr, returncode=1, capture_dir=cap_txt
+            )
+        assert (
+            backoff_seconds(1, str(err_r8_cross.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), cross_stderr
+
+    # (b) `stream-json` `event:"result"` with `severity`/`level` non-result dicts and nested INFO/DEBUG
+    # inside `type:"error"` must not resurrect HTTP 503 or wipe exit-0 SUCCESS.
+    for cap_nr, stdout_nr in (
+        (
+            cap_stream,
+            '{"event":"result","result":{"severity":"WARNING","error":"HTTP 503"}}\n',
+        ),
+        (
+            cap_stream,
+            '{"type":"error","error":{"severity":"INFO","message":"HTTP 503"}}\n',
+        ),
+        (
+            cap_stream,
+            '{"type":"error","detail":"{\\"severity\\":\\"INFO\\",\\"message\\":\\"HTTP 503\\"}"}\n',
+        ),
+        (
+            cap_txt,
+            '{"status":"ERROR","message":"bad schema"}\n{"type":"error","error":{"level":"debug","message":"HTTP 503"}}\n',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as err_r8_nr:
+            provider.parse_outcome(
+                stdout=stdout_nr,
+                stderr="invalid argument: bad schema\n",
+                returncode=1,
+                capture_dir=cap_nr,
+            )
+        assert not isinstance(err_r8_nr.value, CliRetryableError), stdout_nr
+
+    for ok_stream_out in (
+        (
+            '{"event":"result","result":{"status":"SUCCESS","response":"real answer"}}\n'
+            '{"event":"result","result":{"severity":"WARNING","message":"telemetry"}}\n'
+        ),
+        (
+            '{"event":"result","result":{"status":"SUCCESS","response":"real answer"}}\n'
+            '{"level":"info","event":"result","result":{"error":"HTTP 503"}}\n'
+        ),
+    ):
+        ok_r8_st = provider.parse_outcome(
+            stdout=ok_stream_out, stderr="", returncode=0, capture_dir=cap_stream
+        )
+        assert ok_r8_st.text == "real answer"
+
+    # (c) Multiline/inline `WARNING:` string carrying embedded `[cli] AGY_ERROR:` / `; AGY_ERROR:` must fail
+    for warn_emb in (
+        'WARNING: slow\n[cli] AGY_ERROR: {"code": 401}',
+        'WARNING: slow; AGY_ERROR: {"code": 401}',
+    ):
+        with pytest.raises(CliBackendError) as err_r8_we:
+            provider.parse_outcome(
+                stdout=json.dumps(
+                    {"status": "SUCCESS", "response": "done", "error": warn_emb}
+                ),
+                stderr="",
+                returncode=0,
+                capture_dir=cap_txt,
+            )
+        assert not isinstance(err_r8_we.value, CliRetryableError), warn_emb
+    ok_r8_two_warn = provider.parse_outcome(
+        stdout=json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "done",
+                "error": "AGY_ERROR: WARNING: a\nAGY_ERROR: WARNING: b",
+            }
+        ),
+        stderr="",
+        returncode=0,
+        capture_dir=cap_txt,
+    )
+    assert ok_r8_two_warn.text == "done"
+
+    # (d) `reason="quota_exceeded"` (underscore) keeps 30.0s rate-limit backoff across all 3 failure branches
+    long_qe_stderr = "AGY_ERROR: " + json.dumps(
+        {"message": "x" * 500, "reason": "quota_exceeded"}
+    )
+    for stdout_qe in (
+        'AGY_ERROR: DEADLINE_EXCEEDED\n{"status":"ERROR","finished_reason":"deadline_exceeded"}',
+        '{"status":"ERROR","error":"upstream failure"}',
+        "some non-json stdout\n",
+    ):
+        with pytest.raises(CliRetryableError) as err_r8_qe:
+            provider.parse_outcome(
+                stdout=stdout_qe,
+                stderr=long_qe_stderr,
+                returncode=1,
+                capture_dir=cap_txt,
+            )
+        assert (
+            backoff_seconds(1, str(err_r8_qe.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), (stdout_qe, str(err_r8_qe.value))
