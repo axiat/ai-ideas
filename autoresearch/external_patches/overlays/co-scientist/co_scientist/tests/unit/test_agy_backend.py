@@ -7485,6 +7485,28 @@ def test_round21_remediation_and_scaling_gates(tmp_path: Path) -> None:
                 ('{"x\n' * n) + "print_timeout"
             ),
         ),
+        (
+            "A11_nested_eof_brace",
+            500,
+            2000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                "log " + '{"a": ' * n + "1", anchored=False
+            ),
+        ),
+        (
+            "A11_nested_eof_arr",
+            500,
+            2000,
+            lambda n: agy_mod._scan_agy_tokens("log " + "[ " * n + "1"),
+        ),
+        (
+            "P0A1_line1_nested_openers",
+            500,
+            2000,
+            lambda n: agy_mod._scan_agy_stdout(
+                '{"cut": 1 bad, ' + "[" * n + "\n" + ex_ev + "\n" + "]" * n
+            ),
+        ),
     ]
     for lbl, n1, n2, fn in r21_scaling:
         t1 = _min_ms_r21(fn, n1)
@@ -7493,3 +7515,71 @@ def test_round21_remediation_and_scaling_gates(tmp_path: Path) -> None:
         assert ratio < 5.5, (
             f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms) ratio={ratio:.2f}x"
         )
+
+    # Review follow-up regressions:
+    # 1. R20-P0-A1 line-1 mid-line `[`/`{` openers after syntax errors must defer & discard nested EX.
+    for bad_l1 in (
+        '{"cut": 1 bad, Request body: [\n' + ex_ev + "\n]",
+        '["cut" bad, Request body: [\n' + ex_ev + "\n]",
+        '{"cut": 1 bad, Request body: {\n"k":\n' + ex_ev + "\n}",
+        '["cut" bad, Request body: {\n"k":\n' + ex_ev + "\n}",
+    ):
+        with pytest.raises(CliBackendError) as exc_l1:
+            _p(bad_l1, stream=True)
+        assert not isinstance(exc_l1.value, CliRetryableError), bad_l1
+        assert "example" not in str(exc_l1.value)
+    assert _p('{"cut": 1 bad, Request body: [\n' + ex_ev, stream=True).text == "example"
+    assert _p('{"cut": "[\n' + ex_ev, stream=True).text == "example"
+    assert (
+        _p('{"cut": 1 bad, Request body: [\n' + ex_ev + "\n]\n" + e_ok, stream=True).text
+        == "ok"
+    )
+
+    # 2. _LinearContainerGuard EOF IndexError + RecursionError straddle.
+    assert _p(s_ok, "log " + '{"a": ' * 6 + "1").text == "ok"
+    assert (
+        _p(s_ok, "log " + '{"a": ' * 6 + '{"note":\n"AGY_ERROR: HTTP 429"}').text
+        == "ok"
+    )
+    assert (
+        _p(
+            s_ok,
+            "log " + '{"a":' * 2500 + " " * 3880 + '{"note":\n"AGY_ERROR: HTTP 429"}',
+        ).text
+        == "ok"
+    )
+    with pytest.raises(CliBackendError) as exc_eof_arr1:
+        _p("log " + "[ " * 6 + "1", "", 1)
+    assert not isinstance(exc_eof_arr1.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_eof_arr2:
+        _p("", "log " + "[ " * 6 + "1", 1)
+    assert not isinstance(exc_eof_arr2.value, CliRetryableError)
+
+    # 3. R20-P1-A8 truncated array tail under non-diagnostic key `meta` strips `response`.
+    for bad_meta_arr in (
+        'AGY_ERROR: {"meta":[{"response":"HTTP 429"},',
+        'AGY_ERROR: {"msg":"ok","meta":[{"response":"HTTP 429"},',
+        'AGY_ERROR: {"meta":[[{"response":"HTTP 429",',
+        'AGY_ERROR: {"meta":{"inner":[{"response":"HTTP 429"},',
+    ):
+        with pytest.raises(CliBackendError) as exc_ma:
+            _p("", bad_meta_arr, 1)
+        assert not isinstance(exc_ma.value, CliRetryableError), bad_meta_arr
+        assert "HTTP 429" not in str(exc_ma.value)
+
+    # 4. R20-P1-A10 `AGY_ERROR: {"response":"cut\ntransport: print_timeout` preserves next-line signal.
+    with pytest.raises(CliBackendError) as exc_a10_ae:
+        _p(r_429, 'AGY_ERROR: {"response":"cut\ntransport: print_timeout', 1)
+    assert not isinstance(exc_a10_ae.value, CliRetryableError)
+    assert "print_timeout" in str(exc_a10_ae.value)
+
+    # 5. 5000-digit integer ValueError (sys.int_max_str_digits) never escapes raw_decode sites.
+    huge_digits = "9" * 5000
+    for huge_so, huge_se, huge_rc in (
+        ('{"cut": 1\n{"a": ' + huge_digits + "}", "", 1),
+        ('["cut"\n{"a": ' + huge_digits + "}", "", 1),
+        (s_ok, 'AGY_ERROR: {"detail":[' + huge_digits + ',"print_timeout', 0),
+    ):
+        with pytest.raises(CliBackendError) as exc_huge:
+            _p(huge_so, huge_se, huge_rc)
+        assert not isinstance(exc_huge.value, CliRetryableError)

@@ -14969,6 +14969,16 @@ def test_r21_colab_remediation_and_scaling_gates(
         + "&".join(f"mirror=https://m{i}.example/p" for i in range(4096))
         + "\nhelp: contact@example.org"
     )
+    b9_at_l1_256 = (
+        "https://catalog.example/list?"
+        + "&".join(f"mirror=https://m{i}.example/p" for i in range(256))
+        + "&email=contact@example.org\nhelp: ok"
+    )
+    b9_at_l1_1024 = (
+        "https://catalog.example/list?"
+        + "&".join(f"mirror=https://m{i}.example/p" for i in range(1024))
+        + "&email=contact@example.org\nhelp: ok"
+    )
     for lbl_s21, n1_s, n2_s, fn_s21 in (
         (
             "R21_B8_long_folded_jwt",
@@ -14987,6 +14997,14 @@ def test_r21_colab_remediation_and_scaling_gates(
             1024,
             4096,
             lambda n: _redact_colab_secrets(b9_in_1024 if n == 1024 else b9_in_4096),
+        ),
+        (
+            "R21_B9b_wrapped_proxy_at_line1",
+            256,
+            1024,
+            lambda n: _redact_colab_secrets(
+                b9_at_l1_256 if n == 256 else b9_at_l1_1024
+            ),
         ),
         (
             "R21_B10_failed_parse_long_prefix",
@@ -15026,3 +15044,146 @@ def test_r21_colab_remediation_and_scaling_gates(
             f"{lbl_s21} scaling gate failed: n={n1_s} ({t1_s:.2f}ms) vs "
             f"n={n2_s} ({t4_s:.2f}ms), ratio={ratio_s:.2f}x"
         )
+
+    # ------------------------------------------------------------------
+    # Review follow-up regressions:
+    # ------------------------------------------------------------------
+    # 1. R20-P1-B9a IPv6 literal before `/user:pass@proxy` in backward scan.
+    red_b9_v6 = _redact_colab_secrets("http://[::1]/user:SECRET9A@proxy.example:8080")
+    assert "SECRET9A" not in red_b9_v6 and "[REDACTED]@proxy.example:8080" in red_b9_v6
+    red_b9_pfx = _redact_colab_secrets(
+        "prefix[http://user:SECRET9A/p@proxy.example:8080]"
+    )
+    assert "SECRET9A" not in red_b9_pfx and red_b9_pfx.startswith("prefix[")
+
+    # 2. R20-P1-B9b wrapped secret at tail of 20-mirror line when `@` is on line 1.
+    raw_b9_wrap_l1 = (
+        "https://cat.example/?"
+        + "&".join(f"m{i}=https://m{i}.example/p" for i in range(20))
+        + "&p=https://user:SECRET9B@proxy\n.example:8080"
+    )
+    assert "SECRET9B" not in _redact_colab_secrets(raw_b9_wrap_l1)
+
+    # 3. R20-P1-B11 fragment-wrapped continuations starting with `?` or `&`, preserving metrics.
+    for raw_b11_f in (
+        "https://app.example/#step\n?token=TOPSECRET1\nTOPSECRET2",
+        "https://app.example/cb#foo=bar\n&access_token=TOPSECRET1\nTOPSECRET2",
+    ):
+        red_b11_f = _redact_colab_secrets(raw_b11_f)
+        assert "TOPSECRET1" not in red_b11_f and "TOPSECRET2" not in red_b11_f, (
+            raw_b11_f,
+            red_b11_f,
+        )
+    assert "val_loss=0.42" in _redact_colab_secrets(
+        "https://app.example/docs#section\nval_loss=0.42"
+    )
+    assert "val_loss=0.42" in _redact_colab_secrets("/cb#section=foo\nval_loss=0.42")
+
+    # 4. R20-P1-B3 borderless SIMPLE/HORIZONTALS with CJK (display width != len), 1x/2x JSON, and rstrip.
+    for style_nm, bx_r in (
+        ("SIMPLE", rich_box.SIMPLE),
+        ("HORIZONTALS", rich_box.HORIZONTALS),
+    ):
+        t_cjk = Table(width=40, box=bx_r)
+        t_cjk.add_column("A", width=23)
+        t_cjk.add_column("B")
+        t_cjk.add_row("Authorization: Bearer 12345678901234567890", "中文peer1 peer2")
+        raw_cjk = _render_r21(t_cjk, 40)
+        red_cjk = _redact_colab_secrets(raw_cjk)
+        assert "12345678901234567890" not in red_cjk and "peer2" in red_cjk, (
+            style_nm,
+            red_cjk,
+        )
+        assert "12345678901234567890" not in _redact_colab_secrets(
+            json.dumps({"out": raw_cjk})
+        )
+        assert "12345678901234567890" not in _redact_colab_secrets(
+            json.dumps({"out": json.dumps(raw_cjk)})
+        )
+        t_rs = Table(width=40, box=bx_r)
+        t_rs.add_column("A", width=23)
+        t_rs.add_column("B")
+        t_rs.add_row(
+            "Authorization: Bearer 12345678901234567890", "longpeer1 longpeer2"
+        )
+        raw_rs = "\n".join(ln.rstrip() for ln in _render_r21(t_rs, 40).splitlines())
+        red_rs = _redact_colab_secrets(raw_rs)
+        assert "12345678901234567890" not in red_rs and "longpeer2" in red_rs, (
+            style_nm,
+            red_rs,
+        )
+
+    # 5. R20-P1-B6 BaseException cleanup preserves pre_state_eps when `colab sessions` fails (`pre_entries is None`).
+    sf_b6_be = tp_r21 / "r21_b6_baseexc.json"
+    sf_b6_be.write_text(json.dumps({"peer": {"endpoint": "ep-B"}}), encoding="utf-8")
+    sb_b6_be = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b6_be),
+            session_name="",
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b6_be",
+    )
+
+    def _run_b6_be(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(sub_args, 1, "", "network error")
+        if sub_args and sub_args[0] == "new":
+            s_arg = sub_args[sub_args.index("-s") + 1]
+            sf_b6_be.write_text(
+                json.dumps(
+                    {"peer": {"endpoint": "ep-B"}, s_arg: {"endpoint": "ep-B"}}
+                ),
+                encoding="utf-8",
+            )
+            raise KeyboardInterrupt("aborted")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b6_be._run_colab = _run_b6_be  # type: ignore[method-assign]
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            sb_b6_be._ensure_session()
+        assert sb_b6_be._pending_stop_sessions == []
+        assert sb_b6_be._session_endpoints == {}
+    finally:
+        sb_b6_be._finalizer.detach()
+
+    # 6. R20-P1-B7 chunked >12 MiB `_upload_file` aborts before chunk 2 and `_cleanup_remote_parts` on rebind.
+    sf_b7_ch = tp_r21 / "r21_b7_chunk.json"
+    sf_b7_ch.write_text(json.dumps({"trial": {"endpoint": "ep-A"}}), encoding="utf-8")
+    sb_b7_ch = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b7_ch),
+            session_name="trial",
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b7_ch",
+    )
+    sb_b7_ch._active_session = "trial"
+    sb_b7_ch._owns_session = True
+    sb_b7_ch._session_endpoints["trial"] = "ep-A"
+    sb_b7_ch._record_bootstrap_ep_in_file("trial", True)
+    big_bin = tp_r21 / "r21_b7_big.bin"
+    big_bin.write_bytes(b"x" * (13 * 1024 * 1024))
+    chunk_calls: list[list[str]] = []
+
+    def _run_b7_ch(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        chunk_calls.append(list(sub_args))
+        if sub_args and sub_args[0] == "upload":
+            sf_b7_ch.write_text(
+                json.dumps({"trial": {"endpoint": "ep-B"}}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+        return subprocess.CompletedProcess(sub_args, 0, "__RC_SKIP_UPLOAD__:0\n", "")
+
+    sb_b7_ch._run_colab = _run_b7_ch  # type: ignore[method-assign]
+    try:
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b7_ch._upload_file("trial", big_bin, "/content/big.bin")
+        assert [c[0] for c in chunk_calls] == ["upload"]
+    finally:
+        sb_b7_ch._finalizer.detach()

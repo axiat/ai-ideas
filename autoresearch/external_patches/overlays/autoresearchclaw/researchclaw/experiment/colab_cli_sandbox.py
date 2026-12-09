@@ -1802,14 +1802,9 @@ def _scan_wrapped_query_url_secret_spans(
                     state = "fragment_key"
             i += 1
 
-        if i >= scan_limit or state == "fragment_val":
+        if i >= scan_limit:
             _flush_secret()
             return secret_spans, i
-        if state == "fragment_key":
-            cur_fk_eol = "".join(partial_key).lower()
-            if cur_fk_eol and cur_fk_eol not in _WRAPPED_QUERY_SECRET_KEY_PREFIXES:
-                _flush_secret()
-                return secret_spans, i
         use_escaped = esc_nl > 0
         if use_escaped:
             if expected_bs == 0:
@@ -1927,15 +1922,22 @@ def _scan_wrapped_query_url_secret_spans(
         ):
             _flush_secret()
             return secret_spans, i
-        if state == "fragment_key":
+        if state == "fragment_val":
+            if not next_tok.startswith(("&", "?", "#")):
+                _flush_secret()
+                return secret_spans, i
+        elif state == "fragment_key":
             cur_fk = "".join(partial_key).lower()
-            if "=" in next_tok:
+            if next_tok.startswith(("?", "&", "#")):
+                pass
+            elif cur_fk and cur_fk not in _WRAPPED_QUERY_SECRET_KEY_PREFIXES:
+                _flush_secret()
+                return secret_spans, i
+            elif "=" in next_tok:
                 cand_fk = cur_fk + next_tok.partition("=")[0].lower()
                 if cand_fk not in _WRAPPED_QUERY_SECRET_KEYS:
                     _flush_secret()
                     return secret_spans, i
-            elif next_tok.startswith("?"):
-                pass
             elif (cur_fk + next_tok.lower()) not in _WRAPPED_QUERY_SECRET_KEY_PREFIXES:
                 _flush_secret()
                 return secret_spans, i
@@ -4435,6 +4437,120 @@ _RICH_HRULE_CHARS: frozenset[str] = frozenset("─━═")
 _RICH_HRULE_ESC_HEX: frozenset[str] = frozenset({"2500", "2501", "2550"})
 
 
+def _rich_char_display_width(ch: str) -> int:
+    """Return terminal display width of a single Unicode codepoint matching `_rich_display_width`."""
+    oc = ord(ch)
+    if oc < 128:
+        return 1
+    if ch == "\u00ad":
+        return 1
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _map_rich_line_display_cols(
+    text: str, start: int, end: int, *, escape_level: int = 0
+) -> tuple[int, list[tuple[int, int, int, int, bool]]]:
+    """Map raw or JSON-escaped Rich line `text[start:end]` to `(disp_width, [(c0, c1, s, e, is_ws)])`."""
+    e = end - 1 if end > start and text[end - 1] == "\r" else end
+    tokens: list[tuple[int, int, int, int, bool]] = []
+    col = 0
+    i = start
+    has_esc = escape_level > 0 and "\\" in text[start:e]
+    while i < e:
+        tok_s = i
+        ch = text[i]
+        if has_esc and ch == "\\":
+            bs = 1
+            if escape_level >= 2 and i + 1 < e and text[i + 1] == "\\":
+                bs = 2
+            esc_pos = i + bs
+            if esc_pos < e:
+                nxt = text[esc_pos]
+                if nxt in ("u", "U"):
+                    hx_len = 4 if nxt == "u" else 8
+                    if esc_pos + 1 + hx_len <= e:
+                        cp = _parse_strict_hex(
+                            text[esc_pos + 1 : esc_pos + 1 + hx_len], hx_len
+                        )
+                        if cp is not None and 0 <= cp <= 0x10FFFF:
+                            tok_e = esc_pos + 1 + hx_len
+                            if 0xD800 <= cp <= 0xDBFF and nxt == "u":
+                                bs_pfx = "\\" * bs + "u"
+                                if (
+                                    tok_e + len(bs_pfx) + 4 <= e
+                                    and text[tok_e : tok_e + len(bs_pfx)] == bs_pfx
+                                ):
+                                    lo = _parse_strict_hex(
+                                        text[
+                                            tok_e + len(bs_pfx) : tok_e
+                                            + len(bs_pfx)
+                                            + 4
+                                        ],
+                                        4,
+                                    )
+                                    if lo is not None and 0xDC00 <= lo <= 0xDFFF:
+                                        cp = (
+                                            0x10000
+                                            + ((cp - 0xD800) << 10)
+                                            + (lo - 0xDC00)
+                                        )
+                                        tok_e += len(bs_pfx) + 4
+                            dec_ch = chr(cp)
+                            w = _rich_char_display_width(dec_ch)
+                            is_ws = dec_ch in (" ", "\t")
+                            if w > 0:
+                                tokens.append((col, col + w, tok_s, tok_e, is_ws))
+                                col += w
+                            elif tokens:
+                                p0, p1, ps, _pe, pws = tokens[-1]
+                                tokens[-1] = (p0, p1, ps, tok_e, pws)
+                            i = tok_e
+                            continue
+                elif nxt in _RICH_JSON_SIMPLE_ESC:
+                    dec_ch = _RICH_JSON_SIMPLE_ESC[nxt]
+                    tok_e = esc_pos + 1
+                    is_ws = dec_ch in (" ", "\t")
+                    tokens.append((col, col + 1, tok_s, tok_e, is_ws))
+                    col += 1
+                    i = tok_e
+                    continue
+                elif escape_level >= 2 and bs == 2 and nxt == "\\":
+                    # Double-escaped quote `\\\"` or backslash `\\\\`
+                    if esc_pos + 1 < e and text[esc_pos + 1] in ('"', "\\"):
+                        tok_e = esc_pos + 2
+                    else:
+                        tok_e = esc_pos + 1
+                    tokens.append((col, col + 1, tok_s, tok_e, False))
+                    col += 1
+                    i = tok_e
+                    continue
+        oc = ord(ch)
+        if oc < 128:
+            tokens.append((col, col + 1, tok_s, i + 1, ch in (" ", "\t")))
+            col += 1
+            i += 1
+            continue
+        if 0xD800 <= oc <= 0xDBFF and i + 1 < e:
+            lo_c = ord(text[i + 1])
+            if 0xDC00 <= lo_c <= 0xDFFF:
+                ch = chr(0x10000 + ((oc - 0xD800) << 10) + (lo_c - 0xDC00))
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+        w = _rich_char_display_width(ch)
+        if w > 0:
+            tokens.append((col, col + w, tok_s, i, False))
+            col += w
+        elif tokens:
+            p0, p1, ps, _pe, pws = tokens[-1]
+            tokens[-1] = (p0, p1, ps, i, pws)
+    return col, tokens
+
+
 def _is_rich_hrule_line(text: str, start: int, end: int, *, escape_level: int = 0) -> bool:
     """Return True iff `text[start:end]` is a standalone Rich horizontal rule (`─`/`━`/`═`, len >= 8)."""
     s = start
@@ -6356,7 +6472,7 @@ def _process_rich_row_sequence(
 
     # Borderless Rich tables (`SIMPLE`, `SIMPLE_HEAD`, `SIMPLE_HEAVY`, `HORIZONTALS`):
     # triggered strictly by a standalone horizontal rule (`─`/`━`/`═`, len >= 8) followed by
-    # equal-width space-aligned body rows separated by >= 2-space vertical gutters.
+    # display-width-aligned body rows separated by >= 2-column vertical whitespace gutters.
     n_seq = len(rows)
     ri = 0
     while ri < n_seq:
@@ -6368,6 +6484,7 @@ def _process_rich_row_sequence(
             text[rs:re_].rstrip("\r"), escape_level=escape_level, unescape_json=True
         )
         body_end_i = ri + 1
+        body_mapped: list[tuple[int, int, int, list[tuple[int, int, int, int, bool]]]] = []
         while body_end_i < n_seq:
             bs, be = rows[body_end_i]
             b_slice = text[bs:be].rstrip("\r")
@@ -6378,15 +6495,15 @@ def _process_rich_row_sequence(
                 is not None
             ):
                 break
-            b_w = _rich_display_width(
-                b_slice, escape_level=escape_level, unescape_json=True
+            b_w, b_toks = _map_rich_line_display_cols(
+                text, bs, be, escape_level=escape_level
             )
-            if abs(b_w - rule_w) > 2:
+            if b_w <= 0 or b_w > rule_w + 2:
                 break
+            body_mapped.append((bs, be, b_w, b_toks))
             body_end_i += 1
-        body_rows = rows[ri + 1 : body_end_i]
-        if len(body_rows) >= 2:
-            sample_rows: list[tuple[int, int]] = []
+        if len(body_mapped) >= 2:
+            sample_mapped: list[tuple[int, int, int, list[tuple[int, int, int, int, bool]]]] = []
             if ri > 0:
                 hs, he = rows[ri - 1]
                 h_slice = text[hs:he].rstrip("\r")
@@ -6395,74 +6512,77 @@ def _process_rich_row_sequence(
                     and not _is_rich_hrule_line(text, hs, he, escape_level=escape_level)
                     and _parse_rich_row_cells_any(text, hs, he, escape_level=escape_level)
                     is None
-                    and abs(
-                        _rich_display_width(
-                            h_slice, escape_level=escape_level, unescape_json=True
-                        )
-                        - rule_w
-                    )
-                    <= 2
                 ):
-                    sample_rows.append((hs, he))
-            sample_rows.extend(body_rows)
-            # Compute character-level vertical all-space gutters when all rows share uniform length
-            # (true for ASCII Rich `SIMPLE`/`HORIZONTALS` tables).
-            lens = [
-                (be - 1 if be > bs and text[be - 1] == "\r" else be) - bs
-                for bs, be in sample_rows
-            ]
-            if lens and min(lens) == max(lens) and lens[0] >= 8:
-                row_len = lens[0]
-                occupied = [False] * row_len
-                for bs, _be in sample_rows:
-                    for off in range(row_len):
-                        if text[bs + off] not in (" ", "\t"):
-                            occupied[off] = True
-                # Identify columns separated by interior gaps of >= 2 spaces.
+                    h_w, h_toks = _map_rich_line_display_cols(
+                        text, hs, he, escape_level=escape_level
+                    )
+                    if 0 < h_w <= rule_w + 2:
+                        sample_mapped.append((hs, he, h_w, h_toks))
+            sample_mapped.extend(body_mapped)
+            table_w = max(rule_w, max(r[2] for r in sample_mapped))
+            if table_w >= 8:
+                occupied = [False] * table_w
+                for _rs, _re, _rw, r_toks in sample_mapped:
+                    for c0, c1, _ts, _te, is_ws in r_toks:
+                        if not is_ws:
+                            lim = c1 if c1 < table_w else table_w
+                            for c_idx in range(c0, lim):
+                                occupied[c_idx] = True
+                # Identify columns separated by interior gaps of >= 2 display columns.
                 col_spans: list[tuple[int, int]] = []
                 off = 0
-                while off < row_len and not occupied[off]:
+                while off < table_w and not occupied[off]:
                     off += 1
-                while off < row_len:
+                while off < table_w:
                     c_start = off
-                    while off < row_len:
+                    while off < table_w:
                         if occupied[off]:
                             off += 1
                             continue
                         gap_start = off
-                        while off < row_len and not occupied[off]:
+                        while off < table_w and not occupied[off]:
                             off += 1
-                        if off >= row_len or (off - gap_start) >= 2:
+                        if off >= table_w or (off - gap_start) >= 2:
                             col_spans.append((c_start, gap_start))
                             break
                 if len(col_spans) >= 2:
-                    # Extend each column span to the midpoint/end of its trailing gutter so
-                    # `trail_ws` reflects actual inter-column padding for wrap detection.
                     padded_spans: list[tuple[int, int]] = []
-                    for ci, (cs_off, ce_off) in enumerate(col_spans):
-                        span_end = (
+                    for ci, (cs_col, _ce_col) in enumerate(col_spans):
+                        span_end_col = (
                             col_spans[ci + 1][0]
                             if ci + 1 < len(col_spans)
-                            else row_len
+                            else table_w
                         )
-                        padded_spans.append((cs_off, span_end))
+                        padded_spans.append((cs_col, span_end_col))
                     borderless_rows: list[list[tuple[int, int, str, int, int, int]]] = []
-                    for bs, _be in body_rows:
+                    for bs, _be, _bw, r_toks in body_mapped:
                         r_cells: list[tuple[int, int, str, int, int, int]] = []
-                        for cs_off, span_end in padded_spans:
-                            raw_cs = bs + cs_off
-                            raw_ce = bs + span_end
-                            cs = raw_cs
-                            ce = raw_ce
-                            while cs < ce and text[cs] in (" ", "\t"):
-                                cs += 1
-                            while ce > cs and text[ce - 1] in (" ", "\t"):
-                                ce -= 1
-                            c_txt = text[cs:ce]
-                            lead_ws = cs - raw_cs
-                            trail_ws = raw_ce - ce
-                            raw_w = raw_ce - raw_cs
-                            r_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
+                        t_idx = 0
+                        n_toks = len(r_toks)
+                        for cs_col, span_end_col in padded_spans:
+                            while t_idx < n_toks and r_toks[t_idx][1] <= cs_col:
+                                t_idx += 1
+                            first_nonws: tuple[int, int, int, int, bool] | None = None
+                            last_nonws: tuple[int, int, int, int, bool] | None = None
+                            k = t_idx
+                            while k < n_toks and r_toks[k][0] < span_end_col:
+                                tok = r_toks[k]
+                                if not tok[4]:
+                                    if first_nonws is None:
+                                        first_nonws = tok
+                                    last_nonws = tok
+                                k += 1
+                            t_idx = k
+                            raw_w = span_end_col - cs_col
+                            if first_nonws is None or last_nonws is None:
+                                r_cells.append((bs, bs, "", raw_w, raw_w, 0))
+                            else:
+                                cs = first_nonws[2]
+                                ce = last_nonws[3]
+                                c_txt = text[cs:ce]
+                                lead_ws = max(0, first_nonws[0] - cs_col)
+                                trail_ws = max(0, span_end_col - last_nonws[1])
+                                r_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
                         borderless_rows.append(r_cells)
                     block_rows = borderless_rows
                     block_cols = len(padded_spans)
@@ -7075,12 +7195,34 @@ def _process_wrapped_proxy_match(
         if scheme_sep != -1 and raw_seg.find("://", scheme_sep + 3) != -1:
             search_from = scheme_sep + 3
             seg_embed_probes += 1
-            if seg_embed_probes > 16 and seg_last_at < seg_off:
-                # Jump to the trailing embedded scheme near the line wrap to keep O(N) on long URL lists.
-                last_sep = raw_seg.rfind("://", search_from, raw_seg_len)
-                if last_sep != -1:
-                    search_from = max(search_from, last_sep - 12)
-            m_next = embed_re.search(raw_seg, search_from)
+            if seg_embed_probes > 8:
+                # Bound probes per segment to O(1) even when `@` appears on the same line:
+                # jump to the trailing embedded scheme(s) before `seg_last_at`, then (only if
+                # `later_has_at`) to the trailing embedded scheme(s) at EOL.
+                jump_from = -1
+                if seg_last_at >= search_from:
+                    sep_before_at = raw_seg.rfind("://", search_from, seg_last_at)
+                    if sep_before_at != -1:
+                        prev_sep_at = raw_seg.rfind("://", search_from, sep_before_at)
+                        target_sep = prev_sep_at if prev_sep_at != -1 else sep_before_at
+                        if target_sep - 12 > search_from:
+                            jump_from = target_sep - 12
+                elif later_has_at:
+                    last_sep = raw_seg.rfind("://", search_from, raw_seg_len)
+                    if last_sep != -1:
+                        prev_sep = raw_seg.rfind("://", search_from, last_sep)
+                        target_sep = prev_sep if prev_sep != -1 else last_sep
+                        if target_sep - 12 > search_from:
+                            jump_from = target_sep - 12
+                else:
+                    search_from = raw_seg_len
+                if jump_from != -1:
+                    search_from = jump_from
+            m_next = (
+                embed_re.search(raw_seg, search_from)
+                if search_from < raw_seg_len
+                else None
+            )
             if m_next is not None and m_next.start() > seg_off:
                 out.append(raw_seg[seg_off : m_next.start()])
                 seg_off = m_next.start()
@@ -7125,7 +7267,19 @@ def _redact_proxy_scheme_urls_in_text(text: str) -> str:
         tok_start = at_pos
         while tok_start > pos:
             ch = text[tok_start - 1]
-            if ch in _PROXY_TOKEN_DELIMS or ch in "[]":
+            if ch in _PROXY_TOKEN_DELIMS or ch == "[":
+                break
+            if ch == "]":
+                lb = text.rfind("[", max(pos, tok_start - 64), tok_start - 1)
+                if (
+                    lb != -1
+                    and lb + 1 < tok_start - 1
+                    and all(
+                        c in _IPV6_HOST_CHARS for c in text[lb + 1 : tok_start - 1]
+                    )
+                ):
+                    tok_start = lb
+                    continue
                 break
             if ch == "," and _ANY_URI_SCHEME_START_AT_RE.match(text, tok_start, at_pos):
                 break
@@ -7812,7 +7966,7 @@ def _read_state_file_json_dict(state_file: Path | None) -> dict[object, object] 
     target = _effective_state_file_path(state_file)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -9460,6 +9614,7 @@ class ColabCliSandbox:
         pre_entries: list[tuple[str, str, str]] | None,
         *,
         requested_hw: str = "",
+        pre_state_eps: set[str] | None = None,
     ) -> bool:
         """Reconcile a timed-out `colab new` safely without killing pre-existing or `[?]` VMs.
 
@@ -9477,6 +9632,7 @@ class ColabCliSandbox:
                 sess_name,
                 pre_entries,
                 requested_hw=requested_hw,
+                pre_state_eps=pre_state_eps,
             )
 
     def _reconcile_timed_out_allocation_unlocked(
@@ -9485,6 +9641,7 @@ class ColabCliSandbox:
         pre_entries: list[tuple[str, str, str]] | None,
         *,
         requested_hw: str = "",
+        pre_state_eps: set[str] | None = None,
     ) -> bool:
         pre_has_sess = bool(
             pre_entries is not None
@@ -9495,6 +9652,8 @@ class ColabCliSandbox:
             if pre_entries is not None
             else set()
         )
+        if pre_state_eps:
+            pre_eps.update(pre_state_eps)
         refuse_unverified_named = bool(
             pre_entries is None
             and sess_name == self.config.session_name
@@ -9948,6 +10107,7 @@ class ColabCliSandbox:
                     ):
                         pre_entries = list(attach_probe_entries)
                     pre_state_keys = _read_state_file_session_keys(self._state_file)
+                    pre_state_eps = _read_state_file_endpoints(self._state_file)
                     pre_eps: set[str] = (
                         {
                             ep
@@ -9957,7 +10117,7 @@ class ColabCliSandbox:
                         if pre_entries is not None
                         else set()
                     )
-                    pre_eps.update(_read_state_file_endpoints(self._state_file))
+                    pre_eps.update(pre_state_eps)
                     if (
                         pre_entries is not None
                         and any(
@@ -10001,6 +10161,7 @@ class ColabCliSandbox:
                                     sess_name,
                                     pre_entries,
                                     requested_hw=hw_val or "CPU",
+                                    pre_state_eps=pre_state_eps,
                                 )
                                 if not reusable:
                                     sess_name = self._fresh_session_name()
@@ -10095,6 +10256,7 @@ class ColabCliSandbox:
                                             sess_name,
                                             pre_entries,
                                             requested_hw=hw_val or "CPU",
+                                            pre_state_eps=pre_state_eps,
                                         )
                                         if not reusable:
                                             sess_name = self._fresh_session_name()
@@ -10108,11 +10270,6 @@ class ColabCliSandbox:
                                         sess_name in (name, ep)
                                         for name, ep, _hw in pre_entries
                                     )
-                                )
-                                pre_eps = (
-                                    {ep for _name, ep, _hw in pre_entries}
-                                    if pre_entries is not None
-                                    else set()
                                 )
                                 refuse_unverified_named = bool(
                                     pre_entries is None
@@ -10138,6 +10295,7 @@ class ColabCliSandbox:
                                             sess_name,
                                             pre_entries,
                                             requested_hw=hw_val or "CPU",
+                                            pre_state_eps=pre_state_eps,
                                         )
                                         reconcile_done = True
                                     except BaseException:

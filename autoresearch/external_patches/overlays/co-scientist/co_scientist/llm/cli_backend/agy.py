@@ -1049,11 +1049,37 @@ def _find_truncated_json_span_end(
 
     if not stop_on_valid_col0_json:
         _advance_outer_str_state(text[brace_pos:first_nl])
+    line1_start = text.rfind("\n", 0, brace_pos) + 1
     line_start = first_nl + 1
     # Linear O(N) delimiter stack tracking open multiline `{`/`[` containers so nested
     # recovery dicts inside valid enclosing objects/arrays are deferred and discarded when
     # the enclosing JSON container closes, while preserving unclosed line-2 recovery.
     delim_stack: list[tuple[str, tuple[int, int, bool, bool] | None]] = []
+    if brace_pos + 1 < first_nl:
+        line1_tail = text[brace_pos + 1 : first_nl]
+        if "{" in line1_tail or "}" in line1_tail or "[" in line1_tail or "]" in line1_tail:
+            l1_in_str = False
+            l1_esc = False
+            for off1, ch1 in enumerate(line1_tail):
+                if l1_in_str:
+                    if l1_esc:
+                        l1_esc = False
+                    elif ch1 == "\\":
+                        l1_esc = True
+                    elif ch1 == '"':
+                        l1_in_str = False
+                    continue
+                if ch1 == '"':
+                    l1_in_str = True
+                elif ch1 in ("{", "["):
+                    delim_stack.append(
+                        (ch1, (brace_pos + 1 + off1, line1_start, False, False))
+                    )
+                elif ch1 in ("]", "}") and delim_stack and (
+                    (ch1 == "]" and delim_stack[-1][0] == "[")
+                    or (ch1 == "}" and delim_stack[-1][0] == "{")
+                ):
+                    delim_stack.pop()
     deferred_return: int | None = None
     last_multiline_end = -1
     nested_multiline_probes = 0
@@ -1085,7 +1111,7 @@ def _find_truncated_json_span_end(
                     # Decode against `line` (no `\n`) so failed parses stay O(len(line)), never O(N).
                     try:
                         cand_obj, _cand_end = decoder.raw_decode(line, brace_off)
-                    except (json.JSONDecodeError, RecursionError):
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         cand_obj = None
                     if _is_acceptable_recovery_dict(cand_obj, is_col0):
                         if not delim_stack:
@@ -1201,8 +1227,34 @@ def _find_truncated_json_array_span_end(
     first_nl = text.find("\n", bracket_pos)
     if first_nl == -1:
         return n
+    line1_start = text.rfind("\n", 0, bracket_pos) + 1
     line_start = first_nl + 1
     delim_stack: list[tuple[str, tuple[int, int, bool] | None]] = []
+    if bracket_pos + 1 < first_nl:
+        line1_tail = text[bracket_pos + 1 : first_nl]
+        if "{" in line1_tail or "}" in line1_tail or "[" in line1_tail or "]" in line1_tail:
+            l1_in_str = False
+            l1_esc = False
+            for off1, ch1 in enumerate(line1_tail):
+                if l1_in_str:
+                    if l1_esc:
+                        l1_esc = False
+                    elif ch1 == "\\":
+                        l1_esc = True
+                    elif ch1 == '"':
+                        l1_in_str = False
+                    continue
+                if ch1 == '"':
+                    l1_in_str = True
+                elif ch1 in ("{", "["):
+                    delim_stack.append(
+                        (ch1, (bracket_pos + 1 + off1, line1_start, False))
+                    )
+                elif ch1 in ("]", "}") and delim_stack and (
+                    (ch1 == "]" and delim_stack[-1][0] == "[")
+                    or (ch1 == "}" and delim_stack[-1][0] == "{")
+                ):
+                    delim_stack.pop()
     deferred_return: int | None = None
     last_multiline_end = -1
     nested_multiline_probes = 0
@@ -1228,7 +1280,7 @@ def _find_truncated_json_array_span_end(
                 if is_cand:
                     try:
                         cand_obj, _cand_end = decoder.raw_decode(line, 0)
-                    except (json.JSONDecodeError, RecursionError):
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         cand_obj = None
                     if isinstance(cand_obj, dict):
                         if not delim_stack:
@@ -1533,7 +1585,8 @@ def _find_balanced_spans_in_window(
     stack: list[tuple[str, int]] = []
     in_str = False
     esc = False
-    for i in range(start, end):
+    eff_end = min(end, len(text))
+    for i in range(start, eff_end):
         ch = text[i]
         if in_str:
             if esc:
@@ -1591,7 +1644,7 @@ class _LinearContainerGuard:
         if self.overlap_fails < 4:
             return True, -1
         if self.balanced_spans is None or open_pos >= self.balanced_hi:
-            win_end = self.fail_hi
+            win_end = min(len(text), self.fail_hi)
             self.balanced_spans = _find_balanced_spans_in_window(
                 text, open_pos, win_end
             )
@@ -1603,16 +1656,23 @@ class _LinearContainerGuard:
         return True, close_end
 
     def record_failure(
-        self, text_len: int, open_pos: int, err_pos: int, *, used_map: bool
+        self,
+        text_len: int,
+        open_pos: int,
+        err_pos: int,
+        *,
+        used_map: bool,
+        mapped_end: int = -1,
     ) -> None:
-        eff_hi = (
-            min(text_len, open_pos + 16384)
-            if err_pos <= open_pos
-            else err_pos + 1
-        )
         if used_map:
-            self.map_fail_bytes -= max(1, eff_hi - open_pos)
+            span_bytes = (
+                mapped_end - open_pos
+                if mapped_end > open_pos
+                else max(1, min(text_len, err_pos + 1) - open_pos)
+            )
+            self.map_fail_bytes -= max(1, span_bytes)
             return
+        eff_hi = text_len if err_pos <= open_pos else min(text_len, err_pos + 1)
         if open_pos < self.fail_hi:
             self.overlap_fails += 1
         else:
@@ -1762,7 +1822,11 @@ def _scan_agy_tokens(
                         last_tok_end = arr_span_end
                         continue
                     bracket_guard.record_failure(
-                        n, bracket_pos, exc_arr_pos, used_map=(mapped_br_end != -1)
+                        n,
+                        bracket_pos,
+                        exc_arr_pos,
+                        used_map=(mapped_br_end != -1),
+                        mapped_end=mapped_br_end,
                     )
                     pos = bracket_pos + 1
                     continue
@@ -1899,6 +1963,7 @@ def _scan_agy_tokens(
                         brace_pos,
                         decode_err_pos,
                         used_map=(mapped_brace_end != -1),
+                        mapped_end=mapped_brace_end,
                     )
                 pos = brace_pos + 1
             continue
@@ -3171,7 +3236,11 @@ def _scan_agy_error_blocks(
                     )
                     if arr_err_eb is not None:
                         bracket_guard.record_failure(
-                            n, bracket_pos, arr_err_eb, used_map=(mapped_br_end != -1)
+                            n,
+                            bracket_pos,
+                            arr_err_eb,
+                            used_map=(mapped_br_end != -1),
+                            mapped_end=mapped_br_end,
                         )
                         pos = bracket_pos + 1
                         continue
@@ -3268,6 +3337,7 @@ def _scan_agy_error_blocks(
                             brace_pos,
                             err_b_pos,
                             used_map=(mapped_brace_end != -1),
+                            mapped_end=mapped_brace_end,
                         )
                     pos = brace_pos + 1
                 continue
@@ -4111,7 +4181,7 @@ def _truncated_array_has_signal(
             break
         try:
             elem, next_i = decoder.raw_decode(s, i)
-        except (json.JSONDecodeError, RecursionError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             rem = s[i:].strip()
             if rem.startswith("{"):
                 return _truncated_diag_has_signal(rem, signal, depth=depth + 1)
@@ -4948,6 +5018,67 @@ _SANITIZE_TRUNC_INTERESTING_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _sanitize_truncated_json_array_fragment(
+    arr_body: str, *, depth: int = 0
+) -> tuple[list[Any], bool]:
+    """Sanitize complete and trailing truncated elements of an unclosed `[...` JSON array."""
+    if depth > _MAX_DIAG_DEPTH or not arr_body:
+        return [], False
+    s = arr_body.lstrip()
+    if not s.startswith("["):
+        return [], False
+    decoder = json.JSONDecoder()
+    items: list[Any] = []
+    modified = False
+    i = 1
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in " \t\r\n,":
+            i += 1
+        if i >= n or s[i] == "]":
+            break
+        try:
+            elem, next_i = decoder.raw_decode(s, i)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            rem = s[i:].lstrip()
+            if rem.startswith("{"):
+                sub_s = _sanitize_truncated_json_fragment(
+                    rem, from_agy_error=False, depth=depth + 1
+                )
+                if sub_s == "":
+                    modified = True
+                elif sub_s is not None:
+                    with contextlib.suppress(
+                        json.JSONDecodeError, ValueError, RecursionError
+                    ):
+                        items.append(json.loads(sub_s))
+                    modified = True
+            elif rem.startswith("["):
+                sub_items, sub_mod = _sanitize_truncated_json_array_fragment(
+                    rem, depth=depth + 1
+                )
+                if sub_mod:
+                    modified = True
+                if sub_items:
+                    items.append(sub_items)
+            elif rem.startswith('"'):
+                cleaned_s = _sanitize_truncated_diag_str_tail(rem, depth=depth + 1)
+                if cleaned_s:
+                    items.append(cleaned_s)
+            break
+        san_e, saw_b_e, mod_e = _sanitize_diag_tree(
+            elem, depth=depth + 1, strip_response_keys=True
+        )
+        if mod_e or saw_b_e:
+            modified = True
+        if san_e is not None and (not isinstance(san_e, (dict, list)) or san_e):
+            items.append(san_e)
+        elif isinstance(elem, (dict, list)) and elem:
+            modified = True
+        i = next_i
+    return items, modified
+
+
 def _sanitize_truncated_json_fragment(
     body: str, *, from_agy_error: bool = False, depth: int = 0
 ) -> str | None:
@@ -4963,7 +5094,7 @@ def _sanitize_truncated_json_fragment(
     if (
         not _SANITIZE_TRUNC_INTERESTING_KEYS.intersection(rf)
         and not any(isinstance(v, (dict, list)) for v in rf.values())
-        and not (t_tail and t_tail.lstrip().startswith("{"))
+        and not (t_tail and t_tail.lstrip().startswith(("{", "[")))
     ):
         return None
     if _is_truncated_non_error_json_log(body) or _is_truncated_response_json(body):
@@ -5070,6 +5201,14 @@ def _sanitize_truncated_json_fragment(
                 ):
                     tail_san_val = json.loads(sub_s)
                 tail_mod = True
+        elif tail_l.startswith("["):
+            sub_arr, sub_arr_mod = _sanitize_truncated_json_array_fragment(
+                tail_l, depth=depth + 1
+            )
+            if sub_arr_mod:
+                tail_mod = True
+                if sub_arr:
+                    tail_san_val = sub_arr
 
     if has_root_resp:
         preserved: dict[str, Any] = {}
@@ -5270,7 +5409,11 @@ def _filter_active_agy_errors(
                     )
                     if arr_err_fa is not None:
                         bracket_guard.record_failure(
-                            n, bracket_pos, arr_err_fa, used_map=(mapped_br_end != -1)
+                            n,
+                            bracket_pos,
+                            arr_err_fa,
+                            used_map=(mapped_br_end != -1),
+                            mapped_end=mapped_br_end,
                         )
                         pos = bracket_pos + 1
                         continue
@@ -5350,6 +5493,7 @@ def _filter_active_agy_errors(
                         brace_pos,
                         decode_err_pos,
                         used_map=(mapped_brace_end != -1),
+                        mapped_end=mapped_brace_end,
                     )
                 if (
                     clean_trunc_prefix
@@ -5477,6 +5621,26 @@ def _filter_active_agy_errors(
             nl_e = text.find("\n", err_pos)
             cur_line_end = n if nl_e == -1 else nl_e
             cur_line_last_rbrace = text.rfind("}", cur_line_start, cur_line_end)
+        if parsed_dict is None and end_pos > cur_line_end:
+            ws_b = err_m.end()
+            while ws_b < end_pos and text[ws_b] in " \t":
+                ws_b += 1
+            if ws_b < cur_line_end and text[ws_b] == "{":
+                frag_cap, _frag_uncl = _scan_unclosed_frag_span(
+                    text, ws_b, first_line_end=cur_line_end, max_end=end_pos
+                )
+                if frag_cap < end_pos:
+                    end_pos = frag_cap
+                    raw_span = text[err_pos:end_pos]
+                    had_tws = (bool(raw_span) and raw_span[-1].isspace()) or (
+                        end_pos < n and text[end_pos].isspace()
+                    )
+                    raw = raw_span.strip() + (" " if had_tws else "")
+                    next_pos = (
+                        end_pos + 1
+                        if (end_pos < n and text[end_pos] == "\n")
+                        else end_pos
+                    )
         line_start = cur_line_start
         if dirty_trunc_line == line_start:
             err_prefix_clean = False
