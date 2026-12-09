@@ -14501,3 +14501,528 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
         assert t4_u3 / max(t1_u3, 0.5) < 5.5 and t4_u3 < 300.0, (
             f"{lbl_u3} scaling gate failed: n=500 ({t1_u3:.2f}ms) vs n=2000 ({t4_u3:.2f}ms)"
         )
+
+
+def test_r21_colab_remediation_and_scaling_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 21 regressions (`R20-P1-B1`..`R20-P1-B11`) and `N`-vs-`4N` scaling gates."""
+    import errno
+    import io
+    import os
+    import subprocess
+    import time
+
+    from rich import box as rich_box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment import colab_cli_sandbox as colab_mod
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _SessionLostDuringBootstrapError,
+        _classify_state_file_path,
+        _read_session_endpoint_from_state_file,
+        _redact_colab_secrets,
+        _state_file_confirmed_absent,
+        _stop_session_for_state,
+    )
+
+    def _render_r21(obj: object, width: int = 40) -> str:
+        buf = io.StringIO()
+        Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            no_color=True,
+        ).print(obj)
+        return buf.getvalue()
+
+    def _min_ms_r21(fn: object, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            fn(n)  # type: ignore[operator]
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    # ------------------------------------------------------------------
+    # R20-P1-B1: Malformed signed/spaced hex escapes (`\x-1`, `\u-001`, `\u 041`, `\U-0000001`)
+    #            never crash `chr()` / `int(..., 16)` across raw, 1x JSON, 2x JSON, and repr.
+    # ------------------------------------------------------------------
+    for raw_b1 in (
+        r"| \x-1 |" + "\n| ok |",
+        r'{"a": "| \\x-1 |\n| ok |"}',
+        r'{"a": "| \\u-001 |\n| ok |"}',
+        r'{"a": "| \\u 041 |\n| ok |"}',
+        r'{"a": "| \\u+041 |\n| ok |"}',
+        r'{"a": "| \\ud83d\\u-001 |\n| ok |"}',
+        r'{"a": "| \\U-0000001 |\n| ok |"}',
+        r'{"a": "| \\x+1 |\n| ok |"}',
+        repr({"msg": r"| \x-1 |" + "\n| Authorization: Bearer SECRET_B1 |"}),
+    ):
+        red_b1 = _redact_colab_secrets(raw_b1)
+        assert isinstance(red_b1, str)
+        assert "SECRET_B1" not in red_b1, (raw_b1, red_b1)
+        assert _redact_colab_secrets(red_b1) == red_b1
+
+    # ------------------------------------------------------------------
+    # R20-P1-B2: `Failed to parse:` same-line & newline continuation with earlier `@`.
+    # ------------------------------------------------------------------
+    for lbl_b2, raw_b2, leaks_b2 in (
+        (
+            "B2a",
+            "Failed to parse: http://user:p@ss Failed to parse: secret@proxy.example:8080",
+            ("p@ss", "secret"),
+        ),
+        (
+            "B2b",
+            "Failed to parse: http://alice@corp.com:p Failed to parse: secret@proxy.example:8080",
+            ("alice", "corp.com", "secret"),
+        ),
+        (
+            "B2c",
+            "Failed to parse: http://user:pass Failed to parse:\nsecret@proxy.example:8080",
+            ("pass", "secret"),
+        ),
+    ):
+        red_b2 = _redact_colab_secrets(raw_b2)
+        for lk in leaks_b2:
+            assert lk not in red_b2, (lbl_b2, lk, red_b2)
+        assert "@proxy.example:8080" in red_b2, (lbl_b2, red_b2)
+        assert _redact_colab_secrets(red_b2) == red_b2
+
+    # ------------------------------------------------------------------
+    # R20-P1-B3: All-digit wrapped Bearer token in col 0 never mistaken for traceback gutter
+    #            across HEAVY_HEAD, ROUNDED, SQUARE, SIMPLE, MINIMAL, DOUBLE_EDGE, HEAVY_EDGE.
+    # ------------------------------------------------------------------
+    for bx_name, bx in (
+        ("HEAVY_HEAD", rich_box.HEAVY_HEAD),
+        ("ROUNDED", rich_box.ROUNDED),
+        ("SQUARE", rich_box.SQUARE),
+        ("SIMPLE", rich_box.SIMPLE),
+        ("SIMPLE_HEAVY", rich_box.SIMPLE_HEAVY),
+        ("MINIMAL", rich_box.MINIMAL),
+        ("DOUBLE_EDGE", rich_box.DOUBLE_EDGE),
+        ("HEAVY_EDGE", rich_box.HEAVY_EDGE),
+    ):
+        t_b3 = Table(width=40, box=bx)
+        t_b3.add_column("A", width=23, overflow="fold")
+        t_b3.add_column("B", overflow="fold")
+        t_b3.add_row("Authorization: Bearer 12345678901234567890", "longpeer1 longpeer2")
+        raw_b3 = _render_r21(t_b3, 40)
+        for ser_lbl, ser_in in (("raw", raw_b3), ("json1x", json.dumps({"t": raw_b3}))):
+            red_b3 = _redact_colab_secrets(ser_in)
+            assert "12345678901234567890" not in red_b3, (bx_name, ser_lbl, red_b3)
+            assert _redact_colab_secrets(red_b3) == red_b3
+
+    # SIMPLE table with pure ML metrics remains untouched.
+    t_b3m = Table(width=40, box=rich_box.SIMPLE)
+    t_b3m.add_column("Metric", width=20)
+    t_b3m.add_column("Value")
+    t_b3m.add_row("val_loss", "0.42")
+    t_b3m.add_row("accuracy", "0.91")
+    raw_b3m = _render_r21(t_b3m, 40)
+    assert _redact_colab_secrets(raw_b3m) == raw_b3m
+
+    # ------------------------------------------------------------------
+    # R20-P1-B4: Centralized `os.stat()` classifier (`ENOENT` = absent; `ELOOP`/`ENOTDIR`/
+    #            `EACCES`/`EIO` = fail closed without uncaught OSError or losing pending retry)
+    #            and nested `sessions.json` (`sess_name == "sessions"`, scalar entries).
+    # ------------------------------------------------------------------
+    tp_r21 = tmp_path.resolve()
+    fake_bin = tp_r21 / "fake_colab_r21"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    sf_b4 = tp_r21 / "r21_b4_sessions.json"
+    sf_b4.write_text(
+        json.dumps({"sessions": {"sessions": {"endpoint": "ep-1"}}}), encoding="utf-8"
+    )
+    assert _classify_state_file_path(sf_b4) == "file"
+    assert _state_file_confirmed_absent(sf_b4, "sessions") is False
+    assert _read_session_endpoint_from_state_file(sf_b4, "sessions") == "ep-1"
+
+    sf_b4.write_text(json.dumps({"sessions": {"s1": "ep-1"}}), encoding="utf-8")
+    assert _state_file_confirmed_absent(sf_b4, "s1") is False
+    assert _read_session_endpoint_from_state_file(sf_b4, "s1") == "ep-1"
+
+    sf_b4.write_text(json.dumps({"sessions": {"s2": {"meta": 1}}}), encoding="utf-8")
+    assert _state_file_confirmed_absent(sf_b4, "s2") is False
+
+    sf_b4.write_text(json.dumps({"sessions": {}}), encoding="utf-8")
+    assert _state_file_confirmed_absent(sf_b4, "sessions") is True
+    assert _state_file_confirmed_absent(sf_b4, "s1") is True
+
+    assert _classify_state_file_path(tp_r21 / "nonexistent_r21.json") == "absent"
+
+    real_stat = os.stat
+    for err_no in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EIO):
+        sb_b4 = ColabCliSandbox(
+            ColabCliConfig(
+                colab_binary=str(fake_bin),
+                state_file=str(sf_b4),
+                session_name="",
+                keep_alive=False,
+                auto_proxy=False,
+            ),
+            tp_r21 / f"wd_r21_b4_{err_no}",
+        )
+        sb_b4._active_session = "rc-unit"
+        sb_b4._owns_session = True
+        stops_b4: list[list[str]] = []
+        sb_b4._run_colab = (  # type: ignore[method-assign]
+            lambda sub_args, _s=stops_b4, **_kw: (
+                _s.append(list(sub_args)),
+                subprocess.CompletedProcess(sub_args, 0, "", ""),
+            )[1]
+        )
+
+        def _fake_stat(p: object, *a: object, _eno: int = err_no, **kw: object) -> object:
+            if str(p) == str(sf_b4):
+                raise OSError(_eno, os.strerror(_eno))
+            return real_stat(p, *a, **kw)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as mp_b4:
+            mp_b4.setattr(os, "stat", _fake_stat)
+            assert _classify_state_file_path(sf_b4) == "unreadable"
+            sb_b4.close()
+            assert stops_b4 == [], (err_no, stops_b4)
+            assert sb_b4._pending_stop_sessions == ["rc-unit"], (
+                err_no,
+                sb_b4._pending_stop_sessions,
+            )
+            assert _stop_session_for_state(sb_b4._cleanup_state, "rc-unit") is False
+        sb_b4._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # R20-P1-B5: `_verify_bootstrap_session_binding` fails closed when state file is unlinked,
+    #            unreadable, or binds `sess_name` while `owned_ep` is unknown.
+    # ------------------------------------------------------------------
+    sf_b5 = tp_r21 / "r21_b5_sessions.json"
+    sb_b5 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b5),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b5",
+    )
+    try:
+        sb_b5._session_endpoints["trial"] = "ep-A"
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b5._verify_bootstrap_session_binding("trial", expected_in_file=True)
+
+        sb_b5._session_endpoints.clear()
+        sf_b5.write_text(json.dumps({"trial": {"endpoint": "ep-B"}}), encoding="utf-8")
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b5._verify_bootstrap_session_binding("trial", expected_in_file=True)
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b5._verify_bootstrap_session_binding("trial", expected_in_file=False)
+
+        with monkeypatch.context() as mp_b5:
+            mp_b5.setattr(
+                os,
+                "stat",
+                lambda p, *a, **kw: (
+                    (_ for _ in ()).throw(OSError(errno.EACCES, "denied"))
+                    if str(p) == str(sf_b5)
+                    else real_stat(p, *a, **kw)
+                ),
+            )
+            with pytest.raises(_SessionLostDuringBootstrapError):
+                sb_b5._verify_bootstrap_session_binding("trial", expected_in_file=False)
+    finally:
+        sb_b5._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # R20-P1-B6: `cp_new.returncode == 0` rejects any captured endpoint already in `pre_eps`
+    #            before setting `_owns_session=True` or recording `_session_endpoints`.
+    # ------------------------------------------------------------------
+    sf_b6 = tp_r21 / "r21_b6_sessions.json"
+    sf_b6.write_text(json.dumps({"peer": {"endpoint": "ep-B"}}), encoding="utf-8")
+    sb_b6 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b6),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b6",
+    )
+    stops_b6: list[list[str]] = []
+
+    def _run_b6(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                "[peer] ep-B | Hardware: A100 | Shape: STANDARD | Variant: GPU\n",
+                "",
+            )
+        if sub_args and sub_args[0] == "new":
+            sf_b6.write_text(
+                json.dumps({"peer": {"endpoint": "ep-B"}, "trial": {"endpoint": "ep-B"}}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+        if sub_args and sub_args[0] == "stop":
+            stops_b6.append(list(sub_args))
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b6._run_colab = _run_b6  # type: ignore[method-assign]
+    try:
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b6._ensure_session()
+        assert sb_b6._owns_session is False
+        assert sb_b6._active_session is None
+        assert "trial" not in sb_b6._session_endpoints
+        assert sb_b6._pending_stop_sessions == []
+        sb_b6.close()
+        assert stops_b6 == []
+    finally:
+        sb_b6._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # R20-P1-B7: (a) Warm reuse re-verifies shared-store binding and invalidates stale session;
+    #            (b) `_upload_file` transient `503` retry re-checks binding before retrying.
+    # ------------------------------------------------------------------
+    sf_b7a = tp_r21 / "r21_b7a_sessions.json"
+    sf_b7a.write_text(json.dumps({"trial": {"endpoint": "ep-B"}}), encoding="utf-8")
+    sb_b7a = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b7a),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b7a",
+    )
+    sb_b7a._active_session = "trial"
+    sb_b7a._owns_session = True
+    sb_b7a._session_setup_done = True
+    sb_b7a._session_endpoints["trial"] = "ep-A"
+    stops_b7a: list[list[str]] = []
+
+    def _run_b7a(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "stop":
+            stops_b7a.append(list(sub_args))
+            return subprocess.CompletedProcess(sub_args, 0, "stopped\n", "")
+        if sub_args and sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(
+                sub_args,
+                0,
+                "[trial] ep-B | Hardware: A100 | Shape: STANDARD | Variant: GPU\n",
+                "",
+            )
+        if sub_args and sub_args[0] == "new":
+            s_new = sub_args[sub_args.index("-s") + 1]
+            sf_b7a.write_text(
+                json.dumps({"trial": {"endpoint": "ep-B"}, s_new: {"endpoint": "ep-C"}}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b7a._run_colab = _run_b7a  # type: ignore[method-assign]
+    try:
+        rebound_new_s = sb_b7a._ensure_session()
+        assert rebound_new_s != "trial"
+        assert sb_b7a._session_endpoints.get(rebound_new_s) == "ep-C"
+        assert stops_b7a == [["stop", "-s", "ep-A"]], stops_b7a
+    finally:
+        sb_b7a._finalizer.detach()
+
+    sf_b7b = tp_r21 / "r21_b7b_sessions.json"
+    sf_b7b.write_text(json.dumps({"trial": {"endpoint": "ep-A"}}), encoding="utf-8")
+    sb_b7b = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b7b),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tp_r21 / "wd_r21_b7b",
+    )
+    sb_b7b._session_endpoints["trial"] = "ep-A"
+    sb_b7b._record_bootstrap_ep_in_file("trial", True)
+    up_src = tp_r21 / "r21_b7b_payload.bin"
+    up_src.write_bytes(b"payload-bytes")
+    up_calls_b7b: list[list[str]] = []
+
+    def _run_b7b(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        up_calls_b7b.append(list(sub_args))
+        if len(up_calls_b7b) == 1:
+            sf_b7b.write_text(
+                json.dumps({"trial": {"endpoint": "ep-B"}}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(
+                sub_args, 1, "", "HTTP 503 Service Unavailable"
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b7b._run_colab = _run_b7b  # type: ignore[method-assign]
+    try:
+        with monkeypatch.context() as mp_b7b:
+            mp_b7b.setattr(colab_mod, "_UPLOAD_RETRY_BACKOFF_SEC", (0.0,))
+            with pytest.raises(_SessionLostDuringBootstrapError):
+                sb_b7b._upload_file("trial", up_src, "/content/r21_b7b_payload.bin")
+        assert len(up_calls_b7b) == 1, up_calls_b7b
+    finally:
+        sb_b7b._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # R20-P1-B8: Long folded 2601-char JWT in `Table(width=80)` redacts completely (>33 lines)
+    #            while preserving neighbor metric `val_loss: 0.42`.
+    # ------------------------------------------------------------------
+    jwt_b8 = "eyJ" + ("A" * 2595) + "TAILXYZ"
+    t_b8 = Table(width=80)
+    t_b8.add_column("Header", width=55, overflow="fold")
+    t_b8.add_column("Metric", width=18, overflow="fold")
+    t_b8.add_row(f"Authorization: Bearer {jwt_b8}", "val_loss: 0.42")
+    raw_b8 = _render_r21(t_b8, 80)
+    red_b8 = _redact_colab_secrets(raw_b8)
+    assert "TAILXYZ" not in red_b8 and "AAAA" not in red_b8, red_b8[-200:]
+    assert "val_loss: 0.42" in red_b8
+    assert _redact_colab_secrets(red_b8) == red_b8
+
+    # ------------------------------------------------------------------
+    # R20-P1-B10: Wrapped continuation before same-line `Failed to parse:` & standalone `\r`.
+    # ------------------------------------------------------------------
+    for lbl_b10, raw_b10, leaks_b10 in (
+        (
+            "B10a",
+            "Failed to parse: https://user:my sec\nret@host/path Failed to parse: https://other",
+            ("my sec", "ret"),
+        ),
+        (
+            "B10b",
+            "Failed to parse: h\nttp://user:sec\nret@host/path Failed to parse: https://other",
+            ("sec", "ret"),
+        ),
+        (
+            "B10c",
+            "Failed to parse: https://user:sec\rret@proxy.example:8080",
+            ("sec", "ret"),
+        ),
+    ):
+        red_b10 = _redact_colab_secrets(raw_b10)
+        for lk in leaks_b10:
+            assert lk not in red_b10, (lbl_b10, lk, red_b10)
+        assert _redact_colab_secrets(red_b10) == red_b10
+
+    # ------------------------------------------------------------------
+    # R20-P1-B11: Wrapped secret parameters inside URL fragments (nested & direct),
+    #             without corrupting non-secret `#section` prose.
+    # ------------------------------------------------------------------
+    for lbl_b11, raw_b11 in (
+        (
+            "B11a",
+            "https://app.example/#redirect=https://inner.example/cb#step?token=TOPSECRET1\nTOPSECRET2",
+        ),
+        (
+            "B11b",
+            "/outer?a=1&next=/mid?b=2#frag/inner?token=TOPSECRET1\nTOPSECRET2",
+        ),
+        (
+            "B11c",
+            "https://app.example/cb#access_token=TOPSECRET1\nTOPSECRET2",
+        ),
+    ):
+        red_b11 = _redact_colab_secrets(raw_b11)
+        assert "TOPSECRET1" not in red_b11 and "TOPSECRET2" not in red_b11, (
+            lbl_b11,
+            red_b11,
+        )
+        assert _redact_colab_secrets(red_b11) == red_b11
+
+    prose_b11 = "https://app.example/docs#section\nnext_line_plain_text\nval_loss=0.1234"
+    assert _redact_colab_secrets(prose_b11) == prose_b11
+
+    # ------------------------------------------------------------------
+    # Round 21 `N`-vs-`4N` scaling gates (< 5.5x) for B8, B9(a), B9(b), B10, B11, and B3 SIMPLE.
+    # ------------------------------------------------------------------
+    def _mk_b8_table(n: int) -> str:
+        tbl = Table(width=80)
+        tbl.add_column("Header", width=55, overflow="fold")
+        tbl.add_column("Metric", width=18, overflow="fold")
+        tbl.add_row("Authorization: Bearer " + ("A" * n) + "Z", "val_loss: 0.42")
+        return _render_r21(tbl, 80)
+
+    b8_in_1 = _mk_b8_table(1000)
+    b8_in_4 = _mk_b8_table(4000)
+    b9_in_256 = (
+        "https://catalog.example/list?"
+        + "&".join(f"mirror=https://m{i}.example/p" for i in range(256))
+        + "\nhelp: contact@example.org"
+    )
+    b9_in_1024 = (
+        "https://catalog.example/list?"
+        + "&".join(f"mirror=https://m{i}.example/p" for i in range(1024))
+        + "\nhelp: contact@example.org"
+    )
+    b9_in_4096 = (
+        "https://catalog.example/list?"
+        + "&".join(f"mirror=https://m{i}.example/p" for i in range(4096))
+        + "\nhelp: contact@example.org"
+    )
+    for lbl_s21, n1_s, n2_s, fn_s21 in (
+        (
+            "R21_B8_long_folded_jwt",
+            1000,
+            4000,
+            lambda n: _redact_colab_secrets(b8_in_1 if n == 1000 else b8_in_4),
+        ),
+        (
+            "R21_B9a_proxy_scheme_in_text",
+            256,
+            1024,
+            lambda n: _redact_colab_secrets(b9_in_256 if n == 256 else b9_in_1024),
+        ),
+        (
+            "R21_B9b_wrapped_proxy_match",
+            1024,
+            4096,
+            lambda n: _redact_colab_secrets(b9_in_1024 if n == 1024 else b9_in_4096),
+        ),
+        (
+            "R21_B10_failed_parse_long_prefix",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "Failed to parse: http://u:p "
+                + ("x" * n)
+                + " Failed to parse: http://u2:p2@h2\n"
+            ),
+        ),
+        (
+            "R21_B11_fragment_wrapped",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "https://app.example/#"
+                + "&".join(f"k{i}=v{i}" for i in range(n))
+                + "&access_token=SEC1\nSEC2"
+            ),
+        ),
+        (
+            "R21_B3_simple_table_rows",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "  A                         B           \n"
+                " ────────────────────────────────────── \n"
+                + ("  metric_k                  0.4200      \n" * n)
+            ),
+        ),
+    ):
+        t1_s = _min_ms_r21(fn_s21, n1_s)
+        t4_s = _min_ms_r21(fn_s21, n2_s)
+        ratio_s = t4_s / max(t1_s, 0.5)
+        assert ratio_s < 5.5 and t4_s < 400.0, (
+            f"{lbl_s21} scaling gate failed: n={n1_s} ({t1_s:.2f}ms) vs "
+            f"n={n2_s} ({t4_s:.2f}ms), ratio={ratio_s:.2f}x"
+        )

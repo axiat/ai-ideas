@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import base64
 import bisect
 import contextlib
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tarfile
 import threading
@@ -219,7 +221,7 @@ _HTTP_404_STATUS_RE = re.compile(
     r"(?<![a-z0-9_])404\s+(?:client\s+error|not\s+found)\b"
     r"|(?<![a-z0-9_])http(?:/\d(?:\.\d)?)?\s+404\b"
     r"|(?<![a-z0-9_])(?:http[\s_]*)?status(?:[\s_]*code)?(?:\s*[:=]\s*|\s+)404\b"
-    r"|(?<![a-z0-9_])error\s*[:=]?\s*404\b"
+    r"|(?<![a-z0-9_])error\s*(?:[:=]\s*)?404\b"
     r"|/unassign/[^\s:]+:\s*404\b"
     r"|^\s*404(?:\s*[:,-]\s*|\s*$)"
     r")(?!\s*(?:ms|msec|s|sec|secs|second|seconds|min|mins|hr|hrs|hour|hours|"
@@ -428,7 +430,7 @@ _FAILED_PARSE_LINE_STOP_LA = (
     r"(?![ \t]*(?:\r?$|[╭│╰─]|Traceback\b)|[^\r\n]*Failed\s+to\s+parse:)"
 )
 _SPLIT_PROXY_SCHEME_PREFIX_PAT = "|".join(
-    r"(?:\r?\n)?".join(re.escape(ch) for ch in pfx)
+    r"(?:\r\n|\n|\r)?".join(re.escape(ch) for ch in pfx)
     for pfx in (
         "https://",
         "http://",
@@ -440,7 +442,7 @@ _SPLIT_PROXY_SCHEME_PREFIX_PAT = "|".join(
     )
 )
 _URLLIB3_FAILED_PARSE_URL_RE = re.compile(
-    r"(Failed\s+to\s+parse:[ \t]*(?:\r?\n)?)"
+    r"(Failed\s+to\s+parse:[ \t]*(?:\r\n|\n|\r)?)"
     r"("
     rf"(?:\\?['\"])?(?:{_SPLIT_PROXY_SCHEME_PREFIX_PAT})"
     rf"[^\r\n]*+(?:\r?\n{_FAILED_PARSE_LINE_STOP_LA}[^\r\n]++){{0,64}}+"
@@ -449,7 +451,7 @@ _URLLIB3_FAILED_PARSE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _FAILED_PARSE_PREFIX_RE = re.compile(
-    r"Failed\s+to\s+parse:[ \t]*(?:\r?\n)?", re.IGNORECASE
+    r"Failed\s+to\s+parse:[ \t]*(?:\r\n|\n|\r)?", re.IGNORECASE
 )
 _FAILED_PARSE_BRANCH1_HEAD_RE = re.compile(
     rf"(?:\\?['\"])?(?:{_SPLIT_PROXY_SCHEME_PREFIX_PAT})", re.IGNORECASE
@@ -458,7 +460,7 @@ _FAILED_PARSE_LINE_STOP_PREFIX_RE = re.compile(
     r"[ \t]*(?:[\r\n]|$|[╭│╰─]|Traceback\b)", re.IGNORECASE
 )
 _FAILED_PARSE_ESC_SPLIT_RE = re.compile(rf"([ \t]*{_ESC_NL_PAT}[ \t]*|[ \t]+)")
-_FAILED_PARSE_RAW_SPLIT_RE = re.compile(r"([ \t]*\r?\n[ \t]*|[ \t]+)")
+_FAILED_PARSE_RAW_SPLIT_RE = re.compile(r"([ \t]*(?:\r\n|\n|\r)[ \t]*|[ \t]+)")
 _FAILED_PARSE_NON_WS_RE = re.compile(r"\S+")
 _PROXY_SCHEME_PREFIX_RE = re.compile(
     r"^(?:(?:http|https|socks4|socks4a|socks5|socks5h)://|//)",
@@ -698,6 +700,11 @@ _WRAPPED_QUERY_SECRET_KEYS: frozenset[str] = frozenset(
         "client_secret",
     }
 )
+_WRAPPED_QUERY_SECRET_KEY_PREFIXES: frozenset[str] = frozenset(
+    k[:i] for k in _WRAPPED_QUERY_SECRET_KEYS for i in range(1, len(k) + 1)
+)
+_RICH_GUTTER_NUM_RE = re.compile(r"^(?:(?:❱|\\{1,2}[uU]2771)[ \t]*)?\d{1,7}$")
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _REL_PATH_CHAR = r"[A-Za-z0-9_./%+~:@=-]"
 _REL_PATH_CHAR_SET: frozenset[str] = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./%+~:@=-"
@@ -966,7 +973,7 @@ def _extract_rich_col_content(
     raw_line: str, col_idx: int
 ) -> tuple[int, str] | None:
     """Return `(content_offset, cell_text)` for column *col_idx* (1-based) of a Rich boxed continuation line."""
-    if col_idx <= 0 or _RICH_BOX_NEW_LINE_RE.match(raw_line):
+    if col_idx <= 0 or (col_idx == 2 and _RICH_BOX_NEW_LINE_RE.match(raw_line)):
         return None
     m_first = _RICH_BOX_SINGLE_PIPE_RE.match(raw_line, 0)
     if m_first is None:
@@ -1474,14 +1481,26 @@ def _scan_wrapped_query_url_secret_spans(
     """Scan a wrapped `http(s)://`/`ws(s)://` or relative `/...?` URL from *start* for secret query value spans."""
     n = len(text)
     pos = start
-    is_relative = bool(
+    is_relative_q = bool(
         start < n
         and text[start] == "/"
         and match_end is not None
         and match_end > start
         and text[match_end - 1] == "?"
     )
-    state = "query_key" if is_relative else "authority"
+    is_relative_frag = bool(
+        start < n
+        and text[start] == "/"
+        and match_end is not None
+        and match_end > start
+        and text[match_end - 1] == "#"
+    )
+    is_relative = is_relative_q or is_relative_frag
+    state = (
+        "query_key"
+        if is_relative_q
+        else ("fragment_key" if is_relative_frag else "authority")
+    )
     bracket_depth = 0
     expected_bs = 0
     line_info: _WrappedLineIndex | None = None
@@ -1671,13 +1690,13 @@ def _scan_wrapped_query_url_secret_spans(
                 continue
             if state != "query_val_secret" and ch == "[":
                 bracket_depth += 1
-                if state == "query_key":
+                if state in ("query_key", "fragment_key"):
                     partial_key.append(ch)
                 i += 1
                 continue
             if state != "query_val_secret" and bracket_depth > 0 and ch == "]":
                 bracket_depth -= 1
-                if state == "query_key":
+                if state in ("query_key", "fragment_key"):
                     partial_key.append(ch)
                 i += 1
                 continue
@@ -1692,7 +1711,7 @@ def _scan_wrapped_query_url_secret_spans(
                 _flush_secret()
                 return secret_spans, i
             if nested_in_query:
-                if ch == "#" or (ch == "&" and not nested_in_fragment):
+                if (ch == "#" or ch == "&") and not nested_in_fragment:
                     _flush_secret()
                     return secret_spans, i
                 if state != "query_val_secret":
@@ -1713,13 +1732,15 @@ def _scan_wrapped_query_url_secret_spans(
                     state = "query_key"
                     partial_key.clear()
                 elif ch == "#":
-                    state = "fragment"
+                    state = "fragment_key"
+                    partial_key.clear()
             elif state == "pre_query":
                 if ch == "?":
                     state = "query_key"
                     partial_key.clear()
                 elif ch == "#":
-                    state = "fragment"
+                    state = "fragment_key"
+                    partial_key.clear()
             elif state == "query_key":
                 if ch == "=":
                     key_name = "".join(partial_key).lower()
@@ -1734,7 +1755,7 @@ def _scan_wrapped_query_url_secret_spans(
                     partial_key.clear()
                 elif ch == "#":
                     partial_key.clear()
-                    state = "fragment"
+                    state = "fragment_key"
                 else:
                     partial_key.append(ch)
             elif state == "query_val_normal":
@@ -1742,7 +1763,8 @@ def _scan_wrapped_query_url_secret_spans(
                     state = "query_key"
                     partial_key.clear()
                 elif ch == "#":
-                    state = "fragment"
+                    partial_key.clear()
+                    state = "fragment_key"
             elif state == "query_val_secret":
                 if ch == "&":
                     _flush_secret()
@@ -1750,14 +1772,44 @@ def _scan_wrapped_query_url_secret_spans(
                     partial_key.clear()
                 elif ch == "#":
                     _flush_secret()
-                    state = "fragment"
+                    partial_key.clear()
+                    state = "fragment_key"
                 else:
                     cur_secret_end = i + 1
+            elif state == "fragment_key":
+                if ch == "=":
+                    key_name = "".join(partial_key).lower()
+                    partial_key.clear()
+                    if key_name in _WRAPPED_QUERY_SECRET_KEYS:
+                        state = "query_val_secret"
+                        cur_secret_start = i + 1
+                        cur_secret_end = i + 1
+                    else:
+                        state = "fragment_val"
+                elif ch == "?":
+                    partial_key.clear()
+                    state = "query_key"
+                elif ch in ("&", "#", "/"):
+                    partial_key.clear()
+                else:
+                    partial_key.append(ch)
+            elif state == "fragment_val":
+                if ch == "?":
+                    partial_key.clear()
+                    state = "query_key"
+                elif ch in ("&", "#"):
+                    partial_key.clear()
+                    state = "fragment_key"
             i += 1
 
-        if i >= scan_limit or state == "fragment":
+        if i >= scan_limit or state == "fragment_val":
             _flush_secret()
             return secret_spans, i
+        if state == "fragment_key":
+            cur_fk_eol = "".join(partial_key).lower()
+            if cur_fk_eol and cur_fk_eol not in _WRAPPED_QUERY_SECRET_KEY_PREFIXES:
+                _flush_secret()
+                return secret_spans, i
         use_escaped = esc_nl > 0
         if use_escaped:
             if expected_bs == 0:
@@ -1875,7 +1927,19 @@ def _scan_wrapped_query_url_secret_spans(
         ):
             _flush_secret()
             return secret_spans, i
-        if _STRICT_KV_ASSIGN_RE.match(next_tok):
+        if state == "fragment_key":
+            cur_fk = "".join(partial_key).lower()
+            if "=" in next_tok:
+                cand_fk = cur_fk + next_tok.partition("=")[0].lower()
+                if cand_fk not in _WRAPPED_QUERY_SECRET_KEYS:
+                    _flush_secret()
+                    return secret_spans, i
+            elif next_tok.startswith("?"):
+                pass
+            elif (cur_fk + next_tok.lower()) not in _WRAPPED_QUERY_SECRET_KEY_PREFIXES:
+                _flush_secret()
+                return secret_spans, i
+        elif _STRICT_KV_ASSIGN_RE.match(next_tok):
             has_later_amp = "&" in next_tok or _next_lines_have_query_amp(
                 text,
                 after_next_nl,
@@ -1908,10 +1972,10 @@ def _scan_wrapped_query_url_secret_spans(
 
 
 def _redact_wrapped_url_query_secrets(text: str) -> str:
-    """Redact query-string runtime/OAuth tokens split across line wraps in absolute or relative URLs (O(N))."""
+    """Redact query-string and fragment runtime/OAuth tokens split across line wraps in absolute or relative URLs (O(N))."""
     if (
         not text
-        or "?" not in text
+        or ("?" not in text and not ("#" in text and "=" in text))
         or (("\n" not in text) and ("\\n" not in text))
     ):
         return text
@@ -2079,6 +2143,8 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                 nested_rel_cov_end = -1
             else:
                 if rel_end > last_rel_end:
+                    if last_rel_frag_pos == -1:
+                        last_rel_frag_pos = text.find("#", q_pos + 1, rel_end)
                     last_rel_end = rel_end
                 if rel_spans:
                     max_rs_e = max(sp_e for _sp_s, sp_e in rel_spans)
@@ -2086,6 +2152,68 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                         nested_rel_cov_end = max_rs_e
             if rel_spans:
                 spans.extend(rel_spans)
+
+    # Pass 2b: Relative URLs with fragment key=val secrets (`/...#access_token=...`) without `?` (O(N)).
+    if "#" in text and "=" in text:
+        prev_h_floor = 0
+        h_search = 0
+        last_h_end = -1
+        while h_search < n:
+            h_pos = text.find("#", h_search)
+            if h_pos == -1:
+                break
+            h_search = h_pos + 1
+            if h_pos < last_h_end:
+                prev_h_floor = h_pos + 1
+                continue
+            if (
+                h_pos <= 0
+                or h_pos + 1 >= n
+                or text[h_pos - 1] not in _REL_PATH_CHAR_SET
+                or text[h_pos + 1] in _URL_QUERY_STOP_CHARS
+            ):
+                prev_h_floor = h_pos + 1
+                continue
+            line_info_h: _WrappedLineIndex | None = None
+            if last_line_slot[0] is not None:
+                cached_h = last_line_slot[0]
+                if cached_h[0] <= h_pos <= cached_h[1]:
+                    line_info_h = cached_h
+            if line_info_h is None:
+                prev_raw_nl = text.rfind("\n", 0, h_pos)
+                raw_line_start = prev_raw_nl + 1
+                if raw_line_start in line_cache:
+                    line_info_h = line_cache[raw_line_start]
+                else:
+                    raw_line_end = text.find("\n", h_pos)
+                    if raw_line_end == -1:
+                        raw_line_end = n
+                    line_info_h = _build_wrapped_line_index(
+                        text, raw_line_start, raw_line_end
+                    )
+                    line_cache[raw_line_start] = line_info_h
+                last_line_slot[0] = line_info_h
+            enc_s_h, _enc_e_h, in_json_h, allow_dbl_h = _resolve_enclosing_json_string(
+                text, h_pos, line_info_h, text_has_esc_dq=text_has_esc_dq
+            )
+            eff_h_floor = max(prev_h_floor, enc_s_h) if in_json_h else prev_h_floor
+            rel_h_start = _find_relative_url_start_before_q(
+                text, h_pos, eff_h_floor, allow_double=allow_dbl_h
+            )
+            prev_h_floor = h_pos + 1
+            if rel_h_start != -1:
+                h_spans, h_end = _scan_wrapped_query_url_secret_spans(
+                    text,
+                    rel_h_start,
+                    match_end=h_pos + 1,
+                    line_cache=line_cache,
+                    last_line_slot=last_line_slot,
+                    text_has_esc_dq=text_has_esc_dq,
+                )
+                if h_end > last_h_end:
+                    last_h_end = h_end
+                if h_spans:
+                    spans.extend(h_spans)
 
     if not spans:
         return text
@@ -3446,12 +3574,12 @@ def _extract_failed_parse_body_end(
                 break
             if text[body_end] == "\n":
                 line_s = body_end + 1
-            elif (
-                text[body_end] == "\r"
-                and body_end + 1 < next_pfx_start
-                and text[body_end + 1] == "\n"
-            ):
-                line_s = body_end + 2
+            elif text[body_end] == "\r":
+                line_s = (
+                    body_end + 2
+                    if (body_end + 1 < next_pfx_start and text[body_end + 1] == "\n")
+                    else body_end + 1
+                )
             else:
                 break
             if line_s >= next_pfx_start:
@@ -3468,8 +3596,6 @@ def _extract_failed_parse_body_end(
             elif c_nl != -1:
                 line_e = c_nl
             else:
-                if next_pfx_start < text_end:
-                    break
                 line_e = next_pfx_start
             if line_e <= line_s:
                 break
@@ -3485,23 +3611,18 @@ def _extract_failed_parse_body_end(
             break
         if text[body_end] == "\n":
             line_s = body_end + 1
-        elif (
-            text[body_end] == "\r"
-            and body_end + 1 < next_pfx_start
-            and text[body_end + 1] == "\n"
-        ):
-            line_s = body_end + 2
+        elif text[body_end] == "\r":
+            line_s = (
+                body_end + 2
+                if (body_end + 1 < next_pfx_start and text[body_end + 1] == "\n")
+                else body_end + 1
+            )
         else:
             break
         if line_s >= next_pfx_start:
             break
         if _FAILED_PARSE_LINE_STOP_PREFIX_RE.match(text, line_s, text_end) is not None:
             break
-        if next_pfx_start < text_end:
-            c_nl = text.find("\n", line_s, next_pfx_start)
-            c_cr = text.find("\r", line_s, c_nl if c_nl != -1 else next_pfx_start)
-            if c_nl == -1 and c_cr == -1:
-                break
         m_ctok = _FAILED_PARSE_NON_WS_RE.match(text, line_s, next_pfx_start)
         if m_ctok is None:
             break
@@ -3554,7 +3675,7 @@ def _redact_failed_parse_body(
             max_segs = i
             break
         if not s_i:
-            if "\n" in seps[i - 1] or "\\n" in seps[i - 1]:
+            if "\n" in seps[i - 1] or "\r" in seps[i - 1] or "\\n" in seps[i - 1]:
                 max_segs = i
                 break
             if not seen_scheme:
@@ -3676,24 +3797,59 @@ def _redact_failed_parse_body(
     return redacted, consumed_len
 
 
+def _starts_with_proxy_scheme_at(text: str, pos: int, text_end: int) -> bool:
+    """Return True iff *text[pos:text_end]* starts with a (possibly wrapped) proxy scheme."""
+    if pos >= text_end:
+        return False
+    if _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, pos, text_end) is not None:
+        return True
+    k = pos
+    while k < text_end:
+        if text[k] in ("'", '"'):
+            k += 1
+        elif text[k] == "\\" and k + 1 < text_end and text[k + 1] in ("'", '"'):
+            k += 2
+        else:
+            break
+    chars: list[str] = []
+    while k < text_end and len(chars) < 10:
+        ch = text[k]
+        if ch in (" ", "\t"):
+            break
+        if ch in ("\r", "\n"):
+            k += 1
+            continue
+        if ch == "\\":
+            if text.startswith("\\r\\n", k) and k + 4 <= text_end:
+                k += 4
+                continue
+            if (
+                text.startswith("\\n", k) or text.startswith("\\r", k)
+            ) and k + 2 <= text_end:
+                k += 2
+                continue
+            break
+        chars.append(ch)
+        k += 1
+    if not chars:
+        return False
+    return _PROXY_SCHEME_PREFIX_RE.match("".join(chars)) is not None
+
+
 def _can_absorb_same_line_failed_parse_prefix(
     text: str, next_pfx: re.Match[str], text_end: int
-) -> bool:
-    """Return True iff *next_pfx* is a same-line embedded `Failed to parse:` not starting a URL."""
+) -> tuple[bool, bool]:
+    """Return `(can_absorb, stop_after)` for a same-line embedded `Failed to parse:` not starting a URL."""
     ns = next_pfx.start()
     ne = next_pfx.end()
-    if "\n" in text[ns:ne] or "\r" in text[ns:ne]:
-        return False
+    has_nl = ("\n" in text[ns:ne]) or ("\r" in text[ns:ne])
     if ne >= text_end:
-        return True
-    if _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, ne, text_end) is not None:
-        return False
-    tok_parts = text[ne : min(text_end, ne + 24)].split(None, 1)
-    if tok_parts:
-        unwrapped_tok = tok_parts[0].replace("\\r\\n", "").replace("\\n", "")
-        if _PROXY_SCHEME_PREFIX_RE.match(_strip_leading_url_quotes(unwrapped_tok)):
-            return False
-    return True
+        return (not has_nl), True
+    if has_nl and _FAILED_PARSE_LINE_STOP_PREFIX_RE.match(text, ne, text_end) is not None:
+        return False, True
+    if _starts_with_proxy_scheme_at(text, ne, text_end):
+        return False, True
+    return True, has_nl
 
 
 def _redact_urllib3_failed_parse_urls(
@@ -3730,6 +3886,7 @@ def _redact_urllib3_failed_parse_urls(
         body_start = cur_pfx.end()
         next_pfx = _FAILED_PARSE_PREFIX_RE.search(text, body_start, n)
         next_pfx_start = next_pfx.start() if next_pfx is not None else n
+        absorbed_any = False
         if next_pfx is not None and body_start < next_pfx_start:
             m_b1 = _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, body_start, next_pfx_start)
             if m_b1 is not None:
@@ -3739,16 +3896,21 @@ def _redact_urllib3_failed_parse_urls(
                     if (
                         text.find("\n", scan_from, ns) != -1
                         or text.find("\r", scan_from, ns) != -1
-                        or text.find("@", scan_from, ns) != -1
-                        or not _can_absorb_same_line_failed_parse_prefix(
-                            text, next_pfx, n
-                        )
                     ):
                         break
+                    can_abs, stop_after = _can_absorb_same_line_failed_parse_prefix(
+                        text, next_pfx, n
+                    )
+                    if not can_abs:
+                        break
+                    absorbed_any = True
                     scan_from = next_pfx.end()
                     next_pfx = _FAILED_PARSE_PREFIX_RE.search(text, scan_from, n)
+                    if stop_after:
+                        break
                 next_pfx_start = next_pfx.start() if next_pfx is not None else n
         body_end = _extract_failed_parse_body_end(text, body_start, next_pfx_start, n)
+        res: tuple[str, int] | None = None
         if body_end != -1:
             res = _redact_failed_parse_body(
                 text[body_start:body_end],
@@ -3762,7 +3924,10 @@ def _redact_urllib3_failed_parse_urls(
                 pieces.append(text[out_cursor:body_start])
                 pieces.append(redacted)
                 out_cursor = body_start + consumed_len
-        cur_pfx = next_pfx
+        if absorbed_any and res is not None and out_cursor < next_pfx_start:
+            cur_pfx = _FAILED_PARSE_PREFIX_RE.search(text, out_cursor, n)
+        else:
+            cur_pfx = next_pfx
     if not pieces:
         return text if (start == 0 and end is None) else text[start:n]
     pieces.append(text[out_cursor:n])
@@ -3785,7 +3950,7 @@ def _replace_urllib3_failed_parse_url(
 
 
 _PROXY_SCHEME_START_RE = re.compile(
-    r"^(?:http|https|socks4|socks4a|socks5|socks5h)://", re.IGNORECASE
+    r"(?:http|https|socks4|socks4a|socks5|socks5h)://", re.IGNORECASE
 )
 _RAW_EMBED_PROXY_SCHEME_RE = re.compile(
     r"(?:(?<=')|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9+.'-]))(?:http|https|socks4|socks4a|socks5|socks5h)://",
@@ -4048,10 +4213,19 @@ _RICH_ESC_U2_RE = re.compile(
 )
 
 
+def _parse_strict_hex(hx: str, expected_len: int) -> int | None:
+    """Parse strictly *expected_len* ASCII hex digits (`0-9a-fA-F`), returning None on signs/spaces/malformed input."""
+    if len(hx) != expected_len or not all(c in _HEX_DIGITS for c in hx):
+        return None
+    return int(hx, 16)
+
+
 def _rich_unescape_u_match(m: re.Match[str]) -> str:
     hx = m.group(2) or m.group(3)
-    cp = int(hx, 16)
-    if 0 <= cp <= 0x10FFFF:
+    if not hx:
+        return m.group(0)
+    cp = _parse_strict_hex(hx, len(hx))
+    if cp is not None and 0 <= cp <= 0x10FFFF:
         return m.group(1) + chr(cp)
     return m.group(0)
 
@@ -4070,7 +4244,7 @@ _RICH_JSON_SIMPLE_ESC: dict[str, str] = {
 
 
 def _unescape_rich_json_layer(s: str) -> str:
-    """Decode one JSON/repr string escape layer (`\\\\`, `\\\"`, `\\/`, `\\b/f/n/r/t`, `\\uXXXX` w/ UTF-16 surrogates, `\\UXXXXXXXX`)."""
+    """Decode one JSON/repr string escape layer (`\\\\`, `\\\"`, `\\/`, `\\b/f/n/r/t`, `\\xXX`, `\\uXXXX` w/ UTF-16 surrogates, `\\UXXXXXXXX`)."""
     if "\\" not in s:
         return s
     out: list[str] = []
@@ -4087,18 +4261,16 @@ def _unescape_rich_json_layer(s: str) -> str:
             out.append(_RICH_JSON_SIMPLE_ESC[nxt])
             i += 2
         elif nxt == "x" and i + 4 <= n:
-            try:
-                cp = int(s[i + 2 : i + 4], 16)
-            except ValueError:
+            cp = _parse_strict_hex(s[i + 2 : i + 4], 2)
+            if cp is None:
                 out.append(ch)
                 i += 1
                 continue
             out.append(chr(cp))
             i += 4
         elif nxt == "u" and i + 6 <= n:
-            try:
-                cp = int(s[i + 2 : i + 6], 16)
-            except ValueError:
+            cp = _parse_strict_hex(s[i + 2 : i + 6], 4)
+            if cp is None:
                 out.append(ch)
                 i += 1
                 continue
@@ -4107,11 +4279,8 @@ def _unescape_rich_json_layer(s: str) -> str:
                 and i + 12 <= n
                 and s[i + 6 : i + 8] == "\\u"
             ):
-                try:
-                    lo = int(s[i + 8 : i + 12], 16)
-                except ValueError:
-                    lo = -1
-                if 0xDC00 <= lo <= 0xDFFF:
+                lo = _parse_strict_hex(s[i + 8 : i + 12], 4)
+                if lo is not None and 0xDC00 <= lo <= 0xDFFF:
                     out.append(
                         chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00))
                     )
@@ -4120,13 +4289,8 @@ def _unescape_rich_json_layer(s: str) -> str:
             out.append(chr(cp))
             i += 6
         elif nxt == "U" and i + 10 <= n:
-            try:
-                cp = int(s[i + 2 : i + 10], 16)
-            except ValueError:
-                out.append(ch)
-                i += 1
-                continue
-            if 0 <= cp <= 0x10FFFF:
+            cp = _parse_strict_hex(s[i + 2 : i + 10], 8)
+            if cp is not None and 0 <= cp <= 0x10FFFF:
                 out.append(chr(cp))
                 i += 10
             else:
@@ -4256,7 +4420,54 @@ _RICH_BOX_CANDIDATE_TOKENS: tuple[str, ...] = (
     "U2503",
     "u2551",
     "U2551",
+    "────────",
+    "━━━━━━━━",
+    "════════",
+    "u2500",
+    "U2500",
+    "u2501",
+    "U2501",
+    "u2550",
+    "U2550",
 )
+_RICH_RULE_CHARS: frozenset[str] = frozenset("─━═┼╪┿┬┴╤╧┯┷╶╴╷╵")
+_RICH_HRULE_CHARS: frozenset[str] = frozenset("─━═")
+_RICH_HRULE_ESC_HEX: frozenset[str] = frozenset({"2500", "2501", "2550"})
+
+
+def _is_rich_hrule_line(text: str, start: int, end: int, *, escape_level: int = 0) -> bool:
+    """Return True iff `text[start:end]` is a standalone Rich horizontal rule (`─`/`━`/`═`, len >= 8)."""
+    s = start
+    e = end
+    while s < e and text[s] in (" ", "\t"):
+        s += 1
+    while e > s and text[e - 1] in (" ", "\t", "\r"):
+        e -= 1
+    if e - s < 8:
+        return False
+    count = 0
+    i = s
+    while i < e:
+        ch = text[i]
+        if ch in _RICH_HRULE_CHARS:
+            count += 1
+            i += 1
+            continue
+        if escape_level > 0 and ch == "\\":
+            bs = 1
+            if escape_level >= 2 and i + 1 < e and text[i + 1] == "\\":
+                bs = 2
+            u_pos = i + bs
+            if (
+                u_pos + 5 <= e
+                and text[u_pos] in ("u", "U")
+                and text[u_pos + 1 : u_pos + 5] in _RICH_HRULE_ESC_HEX
+            ):
+                count += 1
+                i = u_pos + 5
+                continue
+        return False
+    return count >= 8
 
 
 def _has_rich_box_candidate(text: str) -> bool:
@@ -4680,7 +4891,7 @@ def _scan_rich_auth_unquoted_value(
     start_li = bisect.bisect_right(line_starts, val_pos) - 1
     if start_li < 0 or start_li >= n_lines:
         return val_pos
-    max_li = min(n_lines, start_li + 33)
+    max_li = n_lines
     allow_params = is_param_scheme or not has_known_scheme
     # Running quote-parity cursor shared across Detector C and all Digest/OAuth quoted parameters (strictly O(N)).
     q_parity_state: list[int] = (
@@ -5568,7 +5779,7 @@ def _redact_rich_column_run(
                 reached_line_end = cur_end == line_ends[li]
                 final_end = cur_end
                 if reached_line_end:
-                    for nxt_li in range(li + 1, min(len(lines), li + 33)):
+                    for nxt_li in range(li + 1, len(lines)):
                         if (
                             cell_trail_ws is not None
                             and cell_raw_widths is not None
@@ -5767,6 +5978,46 @@ def _parse_rich_row_cells_any(
         elif rem_low.startswith(("\\u2551", "\\\\u2551")):
             family = 2
     if family == -1:
+        # Support Rich `MINIMAL` / `MINIMAL_DOUBLE_HEAD` / `MINIMAL_HEAVY_HEAD` rows
+        # (inner `│` separators without outer borders, excluding rule/separator lines).
+        inner_vbar_re = _RICH_BOX_FAMILY_RES[0][escape_level]
+        inner_vbars = [
+            (m_iv.start(), m_iv.end())
+            for m_iv in inner_vbar_re.finditer(text, s, e)
+        ]
+        if inner_vbars and not any(ch in _RICH_RULE_CHARS for ch in text[s:e]):
+            row_e = row_end
+            while row_e > row_start and text[row_e - 1] == "\r":
+                row_e -= 1
+            bounds: list[tuple[int, int]] = []
+            prev_b = row_start
+            for vb_s, vb_e in inner_vbars:
+                bounds.append((prev_b, vb_s))
+                prev_b = vb_e
+            bounds.append((prev_b, row_e))
+            min_cells: list[tuple[int, int, str, int, int, int]] = []
+            for raw_cs, raw_ce in bounds:
+                cs = raw_cs
+                ce = raw_ce
+                while cs < ce and text[cs] in (" ", "\t"):
+                    cs += 1
+                while ce > cs and text[ce - 1] in (" ", "\t"):
+                    ce -= 1
+                c_txt = text[cs:ce]
+                lead_ws = cs - raw_cs
+                trail_ws = raw_ce - ce
+                raw_w = (
+                    lead_ws
+                    + _rich_display_width(
+                        c_txt, escape_level=escape_level, unescape_json=True
+                    )
+                    + trail_ws
+                    if c_txt
+                    else raw_ce - raw_cs
+                )
+                min_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
+            if any(c[2] for c in min_cells):
+                return 4, min_cells
         return None
     vbar_re = _RICH_BOX_FAMILY_RES[family][escape_level]
     m_first = vbar_re.match(text, s, e)
@@ -5775,6 +6026,15 @@ def _parse_rich_row_cells_any(
     vbars: list[tuple[int, int]] = [(m_first.start(), m_first.end())]
     for m_v in vbar_re.finditer(text, m_first.end(), e):
         vbars.append((m_v.start(), m_v.end()))
+    # Support Rich `HEAVY_EDGE` (`┃ ... │ ... ┃`) and `DOUBLE_EDGE` (`║ ... │ ... ║`).
+    if family in (1, 2) and len(vbars) == 2 and vbars[-1][1] == e:
+        inner_vbar_re = _RICH_BOX_FAMILY_RES[0][escape_level]
+        inner_vbars = [
+            (m_iv.start(), m_iv.end())
+            for m_iv in inner_vbar_re.finditer(text, vbars[0][1], vbars[1][0])
+        ]
+        if inner_vbars:
+            vbars = [vbars[0], *inner_vbars, vbars[1]]
     if len(vbars) < 2:
         # Support left-bordered Unicode Rich rows (`│ ...` without right border) as 1-col rows.
         if family in (0, 1, 2) and len(vbars) == 1:
@@ -5821,15 +6081,23 @@ def _process_rich_row_sequence(
     *,
     escape_level: int,
     edits: list[tuple[int, int, str]],
+    borderless_only: bool = False,
 ) -> None:
     """Group consecutive Rich rows into column-aligned blocks and redact every logical column."""
     block_rows: list[list[tuple[int, int, str, int, int, int]]] = []
     block_cols = 0
     block_family = -1
+    block_is_gutter = True
 
     def _flush_block() -> None:
-        nonlocal block_rows, block_cols, block_family
+        nonlocal block_rows, block_cols, block_family, block_is_gutter
         if not block_rows:
+            return
+        if block_family == 4 and len(block_rows) < 2:
+            block_rows = []
+            block_cols = 0
+            block_family = -1
+            block_is_gutter = True
             return
         n_rows = len(block_rows)
         # Single O(R * C) precomputation pass: per-column base padding (handling left, right,
@@ -6032,45 +6300,176 @@ def _process_rich_row_sequence(
         block_rows = []
         block_cols = 0
         block_family = -1
+        block_is_gutter = True
 
-    for r_start, r_end in rows:
-        row_slice = text[r_start:r_end]
-        if not _has_rich_box_candidate(row_slice):
-            _flush_block()
+    if not borderless_only:
+        for r_start, r_end in rows:
+            row_slice = text[r_start:r_end]
+            if not _has_rich_box_candidate(row_slice):
+                _flush_block()
+                continue
+            parsed = _parse_rich_row_cells_any(
+                text, r_start, r_end, escape_level=escape_level
+            )
+            if parsed is None:
+                _flush_block()
+                continue
+            family, cells = parsed
+            col0_txt = cells[0][2]
+            col0_is_num = (
+                family == 0
+                and len(cells) == 2
+                and cells[0][4] <= 12
+                and _RICH_GUTTER_NUM_RE.match(col0_txt) is not None
+            )
+            col0_is_gutter_cell = (
+                family == 0
+                and len(cells) == 2
+                and cells[0][4] <= 12
+                and (not col0_txt or col0_is_num)
+            )
+            is_new_numbered_line = bool(block_rows and block_is_gutter and col0_is_num)
+            # Unaligned ASCII `|` rows (Markdown tables) and `MINIMAL` inner-`│` rows must
+            # maintain aligned column widths across rows to belong to one logical Rich block.
+            is_unaligned_ascii = bool(
+                block_rows
+                and family in (3, 4)
+                and block_family == family
+                and len(cells) == block_cols
+                and any(cells[ci][4] != block_rows[-1][ci][4] for ci in range(block_cols))
+            )
+            if block_rows and (
+                family != block_family
+                or len(cells) != block_cols
+                or is_new_numbered_line
+                or is_unaligned_ascii
+            ):
+                _flush_block()
+            if not block_rows:
+                block_family = family
+                block_cols = len(cells)
+                block_is_gutter = col0_is_gutter_cell
+            elif not col0_is_gutter_cell:
+                block_is_gutter = False
+            block_rows.append(cells)
+        _flush_block()
+
+    # Borderless Rich tables (`SIMPLE`, `SIMPLE_HEAD`, `SIMPLE_HEAVY`, `HORIZONTALS`):
+    # triggered strictly by a standalone horizontal rule (`─`/`━`/`═`, len >= 8) followed by
+    # equal-width space-aligned body rows separated by >= 2-space vertical gutters.
+    n_seq = len(rows)
+    ri = 0
+    while ri < n_seq:
+        rs, re_ = rows[ri]
+        if not _is_rich_hrule_line(text, rs, re_, escape_level=escape_level):
+            ri += 1
             continue
-        parsed = _parse_rich_row_cells_any(
-            text, r_start, r_end, escape_level=escape_level
+        rule_w = _rich_display_width(
+            text[rs:re_].rstrip("\r"), escape_level=escape_level, unescape_json=True
         )
-        if parsed is None:
-            _flush_block()
-            continue
-        family, cells = parsed
-        is_new_numbered_line = (
-            family == 0
-            and len(cells) >= 2
-            and _RICH_BOX_NEW_LINE_RE.match(row_slice) is not None
-        )
-        # Unaligned ASCII `|` rows (Markdown tables) have varying raw column widths across rows
-        # and never hard-wrap one logical cell across rows (unlike column-aligned Rich `box.ASCII`).
-        is_unaligned_ascii = bool(
-            block_rows
-            and family == 3
-            and block_family == 3
-            and len(cells) == block_cols
-            and any(cells[ci][4] != block_rows[-1][ci][4] for ci in range(block_cols))
-        )
-        if block_rows and (
-            family != block_family
-            or len(cells) != block_cols
-            or is_new_numbered_line
-            or is_unaligned_ascii
-        ):
-            _flush_block()
-        if not block_rows:
-            block_family = family
-            block_cols = len(cells)
-        block_rows.append(cells)
-    _flush_block()
+        body_end_i = ri + 1
+        while body_end_i < n_seq:
+            bs, be = rows[body_end_i]
+            b_slice = text[bs:be].rstrip("\r")
+            if (
+                not b_slice.strip()
+                or _is_rich_hrule_line(text, bs, be, escape_level=escape_level)
+                or _parse_rich_row_cells_any(text, bs, be, escape_level=escape_level)
+                is not None
+            ):
+                break
+            b_w = _rich_display_width(
+                b_slice, escape_level=escape_level, unescape_json=True
+            )
+            if abs(b_w - rule_w) > 2:
+                break
+            body_end_i += 1
+        body_rows = rows[ri + 1 : body_end_i]
+        if len(body_rows) >= 2:
+            sample_rows: list[tuple[int, int]] = []
+            if ri > 0:
+                hs, he = rows[ri - 1]
+                h_slice = text[hs:he].rstrip("\r")
+                if (
+                    h_slice.strip()
+                    and not _is_rich_hrule_line(text, hs, he, escape_level=escape_level)
+                    and _parse_rich_row_cells_any(text, hs, he, escape_level=escape_level)
+                    is None
+                    and abs(
+                        _rich_display_width(
+                            h_slice, escape_level=escape_level, unescape_json=True
+                        )
+                        - rule_w
+                    )
+                    <= 2
+                ):
+                    sample_rows.append((hs, he))
+            sample_rows.extend(body_rows)
+            # Compute character-level vertical all-space gutters when all rows share uniform length
+            # (true for ASCII Rich `SIMPLE`/`HORIZONTALS` tables).
+            lens = [
+                (be - 1 if be > bs and text[be - 1] == "\r" else be) - bs
+                for bs, be in sample_rows
+            ]
+            if lens and min(lens) == max(lens) and lens[0] >= 8:
+                row_len = lens[0]
+                occupied = [False] * row_len
+                for bs, _be in sample_rows:
+                    for off in range(row_len):
+                        if text[bs + off] not in (" ", "\t"):
+                            occupied[off] = True
+                # Identify columns separated by interior gaps of >= 2 spaces.
+                col_spans: list[tuple[int, int]] = []
+                off = 0
+                while off < row_len and not occupied[off]:
+                    off += 1
+                while off < row_len:
+                    c_start = off
+                    while off < row_len:
+                        if occupied[off]:
+                            off += 1
+                            continue
+                        gap_start = off
+                        while off < row_len and not occupied[off]:
+                            off += 1
+                        if off >= row_len or (off - gap_start) >= 2:
+                            col_spans.append((c_start, gap_start))
+                            break
+                if len(col_spans) >= 2:
+                    # Extend each column span to the midpoint/end of its trailing gutter so
+                    # `trail_ws` reflects actual inter-column padding for wrap detection.
+                    padded_spans: list[tuple[int, int]] = []
+                    for ci, (cs_off, ce_off) in enumerate(col_spans):
+                        span_end = (
+                            col_spans[ci + 1][0]
+                            if ci + 1 < len(col_spans)
+                            else row_len
+                        )
+                        padded_spans.append((cs_off, span_end))
+                    borderless_rows: list[list[tuple[int, int, str, int, int, int]]] = []
+                    for bs, _be in body_rows:
+                        r_cells: list[tuple[int, int, str, int, int, int]] = []
+                        for cs_off, span_end in padded_spans:
+                            raw_cs = bs + cs_off
+                            raw_ce = bs + span_end
+                            cs = raw_cs
+                            ce = raw_ce
+                            while cs < ce and text[cs] in (" ", "\t"):
+                                cs += 1
+                            while ce > cs and text[ce - 1] in (" ", "\t"):
+                                ce -= 1
+                            c_txt = text[cs:ce]
+                            lead_ws = cs - raw_cs
+                            trail_ws = raw_ce - ce
+                            raw_w = raw_ce - raw_cs
+                            r_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
+                        borderless_rows.append(r_cells)
+                    block_rows = borderless_rows
+                    block_cols = len(padded_spans)
+                    block_family = 5
+                    block_is_gutter = False
+                    _flush_block()
+        ri = max(ri + 1, body_end_i)
 
 
 def _split_escaped_rows_in_range(
@@ -6446,13 +6845,24 @@ def _redact_rich_boxes(text: str) -> str:
                     )
 
     pos = 0
+    track_phys_hrule = any(tok in text for tok in ("────────", "━━━━━━━━", "════════"))
+    phys_all_rows: list[tuple[int, int]] = []
+    has_phys_hrule = False
     while pos < n:
         nl = text.find("\n", pos)
         line_end = n if nl == -1 else nl
         line_start = pos
         pos = n if nl == -1 else nl + 1
+        if track_phys_hrule:
+            phys_all_rows.append((line_start, line_end))
 
         raw_line = text[line_start:line_end]
+        if track_phys_hrule and _is_rich_hrule_line(
+            text, line_start, line_end, escape_level=0
+        ):
+            has_phys_hrule = True
+            _flush_phys()
+            continue
         if not _has_rich_box_candidate(raw_line):
             _flush_phys()
             continue
@@ -6476,6 +6886,10 @@ def _redact_rich_boxes(text: str) -> str:
         _scan_escaped_line(line_start, line_end, raw_line)
 
     _flush_phys()
+    if has_phys_hrule:
+        _process_rich_row_sequence(
+            text, phys_all_rows, escape_level=0, edits=edits, borderless_only=True
+        )
     if not edits:
         return text
     # Merge overlapping replacement spans so partially overlapping detector hits never leak suffixes.
@@ -6547,21 +6961,25 @@ def _process_wrapped_proxy_match(
 
     out: list[str] = []
     seg_idx = 0
-    cur_seg_override: str | None = None
+    seg_off = 0
+    seg_embed_probes = 0
     while seg_idx < num_segs:
-        cur_seg = cur_seg_override if cur_seg_override is not None else segs[seg_idx]
-        cur_seg_override = None
-        if not _PROXY_SCHEME_START_RE.match(cur_seg):
-            if "://" in cur_seg:
-                m_emb = embed_re.search(cur_seg)
-                if m_emb is not None:
-                    out.append(cur_seg[: m_emb.start()])
-                    cur_seg_override = cur_seg[m_emb.start() :]
+        raw_seg = segs[seg_idx]
+        raw_seg_len = len(raw_seg)
+        if seg_off == 0:
+            seg_embed_probes = 0
+        if _PROXY_SCHEME_START_RE.match(raw_seg, seg_off) is None:
+            if raw_seg.find("://", seg_off) != -1:
+                m_emb = embed_re.search(raw_seg, seg_off)
+                if m_emb is not None and m_emb.start() > seg_off:
+                    out.append(raw_seg[seg_off : m_emb.start()])
+                    seg_off = m_emb.start()
                     continue
-            out.append(cur_seg)
+            out.append(raw_seg[seg_off:] if seg_off else raw_seg)
             if 2 * seg_idx + 1 < len(parts):
                 out.append(_redact_sep(parts[2 * seg_idx + 1]))
             seg_idx += 1
+            seg_off = 0
             continue
 
         end_seg = num_segs
@@ -6570,10 +6988,22 @@ def _process_wrapped_proxy_match(
                 end_seg = i
                 break
         win_len = end_seg - seg_idx
+        seg_last_at = raw_seg.rfind("@", seg_off)
+        later_has_at = win_len >= 2 and any(
+            "@" in segs[k] for k in range(seg_idx + 1, end_seg)
+        )
+        window_has_at = (seg_last_at >= seg_off) or later_has_at
+        if not window_has_at:
+            out.append(raw_seg[seg_off:] if seg_off else raw_seg)
+            if 2 * seg_idx + 1 < len(parts):
+                out.append(_redact_sep(parts[2 * seg_idx + 1]))
+            seg_idx += 1
+            seg_off = 0
+            continue
+
+        cur_seg = raw_seg[seg_off:] if seg_off else raw_seg
         best: tuple[int, str, str, str] | None = None
-        if win_len >= 2 and (
-            "@" in cur_seg or any("@" in segs[k] for k in range(seg_idx + 1, end_seg))
-        ):
+        if win_len >= 2:
             win_segs = [cur_seg, *segs[seg_idx + 1 : end_seg]]
             first_at_idx = next(k for k, s in enumerate(win_segs) if "@" in s)
             last_cont_idx = max(
@@ -6638,19 +7068,28 @@ def _process_wrapped_proxy_match(
             if after_sep_idx < len(parts):
                 out.append(_redact_sep(parts[after_sep_idx]))
             seg_idx += cand_end + 1
+            seg_off = 0
             continue
 
-        scheme_sep = cur_seg.find("://")
-        if scheme_sep != -1 and "://" in cur_seg[scheme_sep + 3 :]:
-            m_next = embed_re.search(cur_seg, scheme_sep + 3)
-            if m_next is not None:
-                out.append(cur_seg[: m_next.start()])
-                cur_seg_override = cur_seg[m_next.start() :]
+        scheme_sep = raw_seg.find("://", seg_off)
+        if scheme_sep != -1 and raw_seg.find("://", scheme_sep + 3) != -1:
+            search_from = scheme_sep + 3
+            seg_embed_probes += 1
+            if seg_embed_probes > 16 and seg_last_at < seg_off:
+                # Jump to the trailing embedded scheme near the line wrap to keep O(N) on long URL lists.
+                last_sep = raw_seg.rfind("://", search_from, raw_seg_len)
+                if last_sep != -1:
+                    search_from = max(search_from, last_sep - 12)
+            m_next = embed_re.search(raw_seg, search_from)
+            if m_next is not None and m_next.start() > seg_off:
+                out.append(raw_seg[seg_off : m_next.start()])
+                seg_off = m_next.start()
                 continue
-        out.append(cur_seg)
+        out.append(raw_seg[seg_off:] if seg_off else raw_seg)
         if 2 * seg_idx + 1 < len(parts):
             out.append(_redact_sep(parts[2 * seg_idx + 1]))
         seg_idx += 1
+        seg_off = 0
     return "".join(out)
 
 
@@ -6659,6 +7098,85 @@ def _replace_wrapped_proxy_url(
 ) -> str:
     """Rejoin and redact Rich/terminal-wrapped proxy URLs without merging unrelated log lines."""
     return _process_wrapped_proxy_match(match.group(0), escaped=escaped)
+
+
+_PROXY_IN_TEXT_SCHEME_START_RE = re.compile(
+    r"(?:(?<=')|(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<=\\u2502)|(?<=\\U2502)|(?<![A-Za-z0-9+.'-]))"
+    r"(?:http|https|socks4|socks4a|socks5|socks5h)://",
+    re.IGNORECASE,
+)
+_ANY_URI_SCHEME_START_AT_RE = re.compile(rf"{_ANY_URI_SCHEME}://")
+_PROXY_TOKEN_DELIMS: frozenset[str] = frozenset(" \t\r\n\f\v'\"\\<>{};()│╭╰─")
+_IPV6_HOST_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF:.")
+
+
+def _redact_proxy_scheme_urls_in_text(text: str) -> str:
+    """Linear O(N) scanner for proxy-scheme URLs with `[/?#]...@host` credentials in text."""
+    if not text or "@" not in text or "://" not in text:
+        return text
+    n = len(text)
+    pieces: list[str] = []
+    out_cursor = 0
+    pos = 0
+    while pos < n:
+        at_pos = text.find("@", pos)
+        if at_pos == -1:
+            break
+        tok_start = at_pos
+        while tok_start > pos:
+            ch = text[tok_start - 1]
+            if ch in _PROXY_TOKEN_DELIMS or ch in "[]":
+                break
+            if ch == "," and _ANY_URI_SCHEME_START_AT_RE.match(text, tok_start, at_pos):
+                break
+            tok_start -= 1
+        tok_end = at_pos + 1
+        while tok_end < n:
+            ch = text[tok_end]
+            if ch in _PROXY_TOKEN_DELIMS or ch == "]":
+                break
+            if ch == "[":
+                rb = text.find("]", tok_end + 1, min(n, tok_end + 64))
+                if (
+                    rb != -1
+                    and rb > tok_end + 1
+                    and all(c in _IPV6_HOST_CHARS for c in text[tok_end + 1 : rb])
+                ):
+                    tok_end = rb + 1
+                    continue
+                break
+            if ch == "," and _ANY_URI_SCHEME_START_AT_RE.match(text, tok_end + 1, n):
+                break
+            tok_end += 1
+        next_pos = tok_end if tok_end > at_pos + 1 else at_pos + 1
+        if tok_end > at_pos + 1 and text.find("://", tok_start, tok_end) != -1:
+            last_at = text.rfind("@", tok_start, tok_end)
+            m_sch = _PROXY_IN_TEXT_SCHEME_START_RE.search(text, tok_start, last_at)
+            if m_sch is not None:
+                d_slash = text.find("/", m_sch.end(), last_at)
+                d_q = text.find("?", m_sch.end(), last_at)
+                d_h = text.find("#", m_sch.end(), last_at)
+                delim_pos = -1
+                for cand_d in (d_slash, d_q, d_h):
+                    if cand_d != -1 and (delim_pos == -1 or cand_d < delim_pos):
+                        delim_pos = cand_d
+                if delim_pos != -1:
+                    at_after = text.find("@", delim_pos + 1, tok_end)
+                    if at_after != -1 and at_after + 1 < tok_end:
+                        tok_raw = text[m_sch.start() : tok_end]
+                        core = tok_raw.rstrip(".,:;!?")
+                        trail = tok_raw[len(core) :]
+                        if core and "@" in core:
+                            repl = _redact_proxy_url_core(core) + trail
+                            if repl != tok_raw:
+                                pieces.append(text[out_cursor : m_sch.start()])
+                                pieces.append(repl)
+                                out_cursor = tok_end
+        pos = next_pos
+    if not pieces:
+        return text
+    pieces.append(text[out_cursor:])
+    return "".join(pieces)
 
 
 def _replace_proxy_scheme_url_in_text(match: re.Match[str]) -> str:
@@ -6947,12 +7465,12 @@ def _redact_colab_secrets(text: str | None) -> str:
             redacted = _ESCAPED_WRAPPED_PROXY_URL_RE.sub(
                 lambda m: _replace_wrapped_proxy_url(m, escaped=True), redacted
             )
-        redacted = _PROXY_SCHEME_URL_IN_TEXT_RE.sub(
-            _replace_proxy_scheme_url_in_text, redacted
-        )
+        redacted = _redact_proxy_scheme_urls_in_text(redacted)
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
-    if "?" in redacted and (("\n" in redacted) or ("\\n" in redacted)):
+    if (
+        "?" in redacted or ("#" in redacted and "=" in redacted)
+    ) and (("\n" in redacted) or ("\\n" in redacted)):
         redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
@@ -7214,27 +7732,101 @@ def _acquire_state_sandbox_lock(state_file: Path | None) -> Iterator[None]:
                 os.close(fd)
 
 
-def _read_state_file_session_keys(state_file: Path | None) -> set[str]:
-    """Return session names and recorded endpoints present in `colab-cli`'s `sessions.json`."""
+def _classify_state_file_path(state_file: Path | None) -> str:
+    """Classify the effective state-file path using `os.stat()`.
+
+    Returns `"absent"` ONLY on `ENOENT`, `"file"` for a regular file, and
+    `"unreadable"` for every other `OSError` (`ELOOP`, `ENOTDIR`, `EACCES`,
+    `EIO`, etc.) or non-regular path so callers fail closed.
+    """
     target = _effective_state_file_path(state_file)
     try:
-        if not target.is_file():
-            return set()
+        st = os.stat(target)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT or (
+            isinstance(exc, FileNotFoundError) and exc.errno is None
+        ):
+            return "absent"
+        return "unreadable"
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    return "unreadable"
+
+
+def _is_nested_sessions_container(val: object) -> bool:
+    """Return True iff `data["sessions"]` is a nested sessions map rather than a session record named `'sessions'`."""
+    if not isinstance(val, dict):
+        return False
+    return not any(
+        isinstance(val.get(field_k), str) for field_k in ("endpoint", "url", "token")
+    )
+
+
+def _lookup_state_file_session_entry(
+    data: dict[object, object], sess_name: str
+) -> tuple[bool, object]:
+    """Return `(found, entry)` for *sess_name* in parsed `sessions.json` *data*."""
+    nested = data.get("sessions")
+    if _is_nested_sessions_container(nested):
+        assert isinstance(nested, dict)
+        if sess_name in nested:
+            return True, nested[sess_name]
+        if sess_name != "sessions" and sess_name in data:
+            return True, data[sess_name]
+        return False, None
+    if sess_name in data:
+        return True, data[sess_name]
+    return False, None
+
+
+def _is_nonempty_state_entry(entry: object) -> bool:
+    """Return True iff a present state-file entry carries any non-empty value (dict or scalar)."""
+    if entry is None:
+        return False
+    if isinstance(entry, str):
+        return bool(entry.strip())
+    if isinstance(entry, (dict, list, tuple, set)):
+        return bool(entry)
+    return True
+
+
+def _extract_endpoint_from_state_entry(entry: object) -> str | None:
+    """Extract and validate a backend endpoint string from a dict or scalar state-file entry."""
+    ep: object = entry.get("endpoint") if isinstance(entry, dict) else (
+        entry if isinstance(entry, str) else None
+    )
+    if isinstance(ep, str) and ep.strip():
+        ep_clean = ep.strip()
+        try:
+            validate_colab_session_name(ep_clean)
+            return ep_clean
+        except ValueError:
+            return None
+    return None
+
+
+def _read_state_file_json_dict(state_file: Path | None) -> dict[object, object] | None:
+    """Read and parse `sessions.json` as a JSON dict; return None unless readable regular JSON object."""
+    if _classify_state_file_path(state_file) != "file":
+        return None
+    target = _effective_state_file_path(state_file)
+    try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return set()
-    if not isinstance(data, dict):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_state_file_session_keys(state_file: Path | None) -> set[str]:
+    """Return session names and recorded endpoints present in `colab-cli`'s `sessions.json`."""
+    data = _read_state_file_json_dict(state_file)
+    if data is None:
         return set()
     nested_sessions = data.get("sessions")
-    if (
-        isinstance(nested_sessions, dict)
-        and "endpoint" not in nested_sessions
-        and "url" not in nested_sessions
-        and "token" not in nested_sessions
-    ):
-        entries = nested_sessions
-    else:
-        entries = data
+    entries = (
+        nested_sessions if _is_nested_sessions_container(nested_sessions) else data
+    )
+    assert isinstance(entries, dict)
     keys: set[str] = set()
     for k, v in entries.items():
         if isinstance(k, str) and k:
@@ -7243,51 +7835,51 @@ def _read_state_file_session_keys(state_file: Path | None) -> set[str]:
             ep = v.get("endpoint")
             if isinstance(ep, str) and ep.strip():
                 keys.add(ep.strip())
+        elif isinstance(v, str) and v.strip():
+            keys.add(v.strip())
     return keys
+
+
+def _read_state_file_endpoints(state_file: Path | None) -> set[str]:
+    """Return all recorded endpoint identifiers present in `colab-cli`'s `sessions.json`."""
+    data = _read_state_file_json_dict(state_file)
+    if data is None:
+        return set()
+    nested_sessions = data.get("sessions")
+    entries = (
+        nested_sessions if _is_nested_sessions_container(nested_sessions) else data
+    )
+    assert isinstance(entries, dict)
+    eps: set[str] = set()
+    for v in entries.values():
+        ep = _extract_endpoint_from_state_entry(v)
+        if ep:
+            eps.add(ep)
+    return eps
 
 
 def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
     if not sess_name:
         return False
-    target = _effective_state_file_path(state_file)
-    try:
-        if not target.is_file():
-            return False
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    data = _read_state_file_json_dict(state_file)
+    if data is None:
         return False
-    if not isinstance(data, dict):
-        return False
-    if sess_name in data:
-        return True
-    sessions = data.get("sessions")
-    return isinstance(sessions, dict) and sess_name in sessions
+    found, _entry = _lookup_state_file_session_entry(data, sess_name)
+    return found
 
 
 def _state_file_confirmed_absent(
     state_file: Path | None, sess_name: str
 ) -> bool:
-    """Return True iff *state_file* parses as a valid JSON dict and does NOT bind *sess_name* to an endpoint."""
+    """Return True iff *state_file* is a readable JSON dict with no non-empty binding for *sess_name*."""
     if not sess_name:
         return False
-    target = _effective_state_file_path(state_file)
-    try:
-        if not target.is_file():
-            return False
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    data = _read_state_file_json_dict(state_file)
+    if data is None:
         return False
-    if not isinstance(data, dict):
+    found, entry = _lookup_state_file_session_entry(data, sess_name)
+    if found and _is_nonempty_state_entry(entry):
         return False
-    entry = data.get(sess_name)
-    if not isinstance(entry, dict):
-        sessions = data.get("sessions")
-        if isinstance(sessions, dict):
-            entry = sessions.get(sess_name)
-    if isinstance(entry, dict):
-        ep = entry.get("endpoint")
-        if isinstance(ep, str) and ep.strip():
-            return False
     return True
 
 
@@ -7297,30 +7889,13 @@ def _read_session_endpoint_from_state_file(
     """Read backend `endpoint` for *sess_name* from `colab-cli`'s `sessions.json`."""
     if not sess_name:
         return None
-    target = _effective_state_file_path(state_file)
-    try:
-        if not target.is_file():
-            return None
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    data = _read_state_file_json_dict(state_file)
+    if data is None:
         return None
-    if not isinstance(data, dict):
+    found, entry = _lookup_state_file_session_entry(data, sess_name)
+    if not found:
         return None
-    entry = data.get(sess_name)
-    if not isinstance(entry, dict):
-        sessions = data.get("sessions")
-        if isinstance(sessions, dict):
-            entry = sessions.get(sess_name)
-    if isinstance(entry, dict):
-        ep = entry.get("endpoint")
-        if isinstance(ep, str) and ep.strip():
-            ep_clean = ep.strip()
-            try:
-                validate_colab_session_name(ep_clean)
-                return ep_clean
-            except ValueError:
-                return None
-    return None
+    return _extract_endpoint_from_state_entry(entry)
 
 
 def _is_session_lost_upload(sess_name: str, diag_lower: str) -> bool:
@@ -7657,8 +8232,7 @@ def _resolve_stop_target(
     if owned_ep and owned_ep != sess:
         if store_ep is not None and store_ep != owned_ep:
             return owned_ep, None, False
-        state_target = _effective_state_file_path(state_file_path)
-        if not is_ephemeral_store and state_target.is_file():
+        if not is_ephemeral_store and _classify_state_file_path(state_file_path) != "absent":
             return owned_ep, None, False
         return sess, owned_ep, True
     if refuse_unverified_friendly and not is_ephemeral_store and not owned_ep:
@@ -7691,21 +8265,34 @@ def _stop_session_for_state(
         )
     )
     owned_ep = state.session_endpoints.get(sess)
-    target, fallback_ep, allow_fallback = _resolve_stop_target(
-        sess,
-        owned_ep=owned_ep,
-        state_file_path=eff_state_path,
-        is_ephemeral_store=is_ephem,
-        allow_endpoint_fallback=_allow_endpoint_fallback,
-        refuse_unverified_friendly=bool(
-            (state.config.session_name and sess == state.config.session_name)
-            or (
-                not is_ephem
-                and _effective_state_file_path(eff_state_path).is_file()
-                and not _state_file_confirmed_absent(eff_state_path, sess)
-            )
-        ),
-    )
+    try:
+        sf_kind = _classify_state_file_path(eff_state_path)
+        target, fallback_ep, allow_fallback = _resolve_stop_target(
+            sess,
+            owned_ep=owned_ep,
+            state_file_path=eff_state_path,
+            is_ephemeral_store=is_ephem,
+            allow_endpoint_fallback=_allow_endpoint_fallback,
+            refuse_unverified_friendly=bool(
+                (state.config.session_name and sess == state.config.session_name)
+                or (
+                    not is_ephem
+                    and sf_kind != "absent"
+                    and (
+                        sf_kind != "file"
+                        or not _state_file_confirmed_absent(eff_state_path, sess)
+                    )
+                )
+            ),
+        )
+    except OSError as exc:
+        logger.warning(
+            "Failed to inspect state store before stopping Colab session %s during finalization (%s); "
+            "refusing to stop and keeping pending retry.",
+            sess,
+            _redact_colab_secrets(str(exc)),
+        )
+        return False
     if target is None:
         logger.warning(
             "Refusing to auto-stop Colab session %s during finalization: owned endpoint is unknown "
@@ -8433,6 +9020,7 @@ class ColabCliSandbox:
         state_file_override: object = _UNSET_STATE,
         entries: list[tuple[str, str, str]] | None = None,
         query_cli_fallback: bool = True,
+        record: bool = True,
     ) -> str | None:
         """Capture backend `endpoint` for *sess_name* from `sessions.json` or `colab sessions`."""
         if not sess_name:
@@ -8464,7 +9052,8 @@ class ColabCliSandbox:
                 validate_colab_session_name(ep_clean)
             except ValueError:
                 return None
-            self._session_endpoints[sess_name] = ep_clean
+            if record:
+                self._session_endpoints[sess_name] = ep_clean
             return ep_clean
         return None
 
@@ -8491,21 +9080,34 @@ class ColabCliSandbox:
             )
         )
         owned_ep = self._session_endpoints.get(sess)
-        target, fallback_ep, allow_fallback = _resolve_stop_target(
-            sess,
-            owned_ep=owned_ep,
-            state_file_path=eff_state_path,
-            is_ephemeral_store=is_ephem,
-            allow_endpoint_fallback=_allow_endpoint_fallback,
-            refuse_unverified_friendly=bool(
-                (self.config.session_name and sess == self.config.session_name)
-                or (
-                    not is_ephem
-                    and _effective_state_file_path(eff_state_path).is_file()
-                    and not _state_file_confirmed_absent(eff_state_path, sess)
-                )
-            ),
-        )
+        try:
+            sf_kind = _classify_state_file_path(eff_state_path)
+            target, fallback_ep, allow_fallback = _resolve_stop_target(
+                sess,
+                owned_ep=owned_ep,
+                state_file_path=eff_state_path,
+                is_ephemeral_store=is_ephem,
+                allow_endpoint_fallback=_allow_endpoint_fallback,
+                refuse_unverified_friendly=bool(
+                    (self.config.session_name and sess == self.config.session_name)
+                    or (
+                        not is_ephem
+                        and sf_kind != "absent"
+                        and (
+                            sf_kind != "file"
+                            or not _state_file_confirmed_absent(eff_state_path, sess)
+                        )
+                    )
+                ),
+            )
+        except OSError as exc:
+            logger.warning(
+                "Failed to inspect state store before stopping Colab session %s (%s); "
+                "refusing to stop and preserving pending retry.",
+                sess,
+                _redact_colab_secrets(str(exc)),
+            )
+            return False
         if target is None:
             logger.warning(
                 "Refusing to auto-stop Colab session %s: owned endpoint is unknown on shared state "
@@ -9143,12 +9745,18 @@ class ColabCliSandbox:
             active_now = self._active_session
             active_gen = self._session_generation
             self._ensure_bound_session = (active_now, active_gen)
+            active_expected_in_file = bool(
+                getattr(self, "_bootstrap_ep_in_file_map", {}).get(active_now, False)
+            )
             try:
+                self._verify_bootstrap_session_binding(
+                    active_now, expected_in_file=active_expected_in_file
+                )
                 self._run_session_bootstrap_once(active_now)
                 return active_now
             except _SessionLostDuringBootstrapError as exc:
                 logger.warning(
-                    "Colab session %s lost during bootstrap (%s); invalidating...",
+                    "Colab session %s lost during reuse/bootstrap (%s); invalidating...",
                     active_now,
                     _redact_colab_secrets(str(exc)),
                 )
@@ -9340,6 +9948,16 @@ class ColabCliSandbox:
                     ):
                         pre_entries = list(attach_probe_entries)
                     pre_state_keys = _read_state_file_session_keys(self._state_file)
+                    pre_eps: set[str] = (
+                        {
+                            ep
+                            for _name, ep, _hw in pre_entries
+                            if ep and ep != "?"
+                        }
+                        if pre_entries is not None
+                        else set()
+                    )
+                    pre_eps.update(_read_state_file_endpoints(self._state_file))
                     if (
                         pre_entries is not None
                         and any(
@@ -9392,6 +10010,42 @@ class ColabCliSandbox:
                             assert cp_new is not None
                             if cp_new.returncode == 0:
                                 with _defer_sigterm_exit():
+                                    captured_ep = self._capture_session_endpoint(
+                                        sess_name,
+                                        query_cli_fallback=True,
+                                        record=False,
+                                    )
+                                    if not captured_ep:
+                                        captured_ep = self._capture_session_endpoint(
+                                            sess_name,
+                                            query_cli_fallback=True,
+                                            record=False,
+                                        )
+                                    disk_ep_now = _read_session_endpoint_from_state_file(
+                                        self._state_file, sess_name
+                                    )
+                                    collision_ep = (
+                                        captured_ep
+                                        if (captured_ep and captured_ep in pre_eps)
+                                        else (
+                                            disk_ep_now
+                                            if (disk_ep_now and disk_ep_now in pre_eps)
+                                            else None
+                                        )
+                                    )
+                                    if collision_ep:
+                                        self._session_endpoints.pop(sess_name, None)
+                                        reconciled_attempt = True
+                                        logger.warning(
+                                            "Colab `new -s %s` returned pre-existing endpoint %s already present "
+                                            "in pre-allocation snapshot; refusing to adopt or stop pre-existing VM.",
+                                            sess_name,
+                                            collision_ep,
+                                        )
+                                        raise _SessionLostDuringBootstrapError(
+                                            f"Colab session {sess_name!r} resolved to pre-existing endpoint "
+                                            f"{collision_ep!r}; refusing to adopt pre-existing VM"
+                                        )
                                     self._set_active_session_guarded(
                                         sess_name, owns=True
                                     )
@@ -9403,18 +10057,11 @@ class ColabCliSandbox:
                                     if sess_name not in self._provisioned_sessions:
                                         self._provisioned_sessions.append(sess_name)
                                     self._allocated_hardware = hw_val or "CPU"
-                                    if not self._capture_session_endpoint(
-                                        sess_name, query_cli_fallback=True
-                                    ):
-                                        self._capture_session_endpoint(
-                                            sess_name, query_cli_fallback=True
-                                        )
+                                    if captured_ep:
+                                        self._session_endpoints[sess_name] = captured_ep
                                     in_lock_ep_in_file = bool(
                                         not self._ephemeral_state_file
-                                        and _read_session_endpoint_from_state_file(
-                                            self._state_file, sess_name
-                                        )
-                                        is not None
+                                        and disk_ep_now is not None
                                     )
                                     logger.info(
                                         "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
@@ -9528,10 +10175,24 @@ class ColabCliSandbox:
                         )
                     prov_gen = self._session_generation
                     self._record_bootstrap_ep_in_file(sess_name, in_lock_ep_in_file)
+                    has_custom_bootstrap = (
+                        getattr(self._run_session_bootstrap_once, "__func__", None)
+                        is not ColabCliSandbox._run_session_bootstrap_once
+                    )
                     try:
-                        self._verify_bootstrap_session_binding(
-                            sess_name, expected_in_file=in_lock_ep_in_file
-                        )
+                        if (
+                            self._has_bootstrap_work()
+                            or has_custom_bootstrap
+                            or self._session_endpoints.get(sess_name)
+                            or (
+                                not self._ephemeral_state_file
+                                and _classify_state_file_path(self._state_file)
+                                == "unreadable"
+                            )
+                        ):
+                            self._verify_bootstrap_session_binding(
+                                sess_name, expected_in_file=in_lock_ep_in_file
+                            )
                         self._run_session_bootstrap_once(sess_name)
                     except _SessionLostDuringBootstrapError as exc:
                         logger.warning(
@@ -9616,11 +10277,18 @@ class ColabCliSandbox:
         return _is_session_lost_upload(sess_name, diag_lower)
 
     def _run_upload_cmd_with_retry(
-        self, sess_name: str, local_path: Path, remote_path: str
+        self,
+        sess_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        verify_binding: Callable[[], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         max_attempts = 1 + len(_UPLOAD_RETRY_BACKOFF_SEC)
         last_cp: subprocess.CompletedProcess[str] | None = None
         for attempt in range(max_attempts):
+            if verify_binding is not None:
+                verify_binding()
             try:
                 cp = self._run_colab(
                     ["upload", "-s", sess_name, str(local_path), remote_path],
@@ -9672,8 +10340,14 @@ class ColabCliSandbox:
         *,
         skip_if_matching_size: bool = False,
         skip_if_exists: str = "",
+        verify_binding: Callable[[], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Upload `local_path` to `remote_path`, automatically chunking files > 12 MiB."""
+        eff_verify = (
+            verify_binding
+            if verify_binding is not None
+            else self._make_binding_verifier(sess_name)
+        )
         fsize = local_path.stat().st_size
         parent_posix = Path(remote_path).parent.as_posix()
         needs_mkdir = parent_posix not in ("", ".", "/", "/content", "content")
@@ -9697,6 +10371,7 @@ class ColabCliSandbox:
                 f"        skip = (int(mtxt) == {fsize}) if mtxt.isdigit() else bool(mtxt)\n"
                 "print('__RC_SKIP_UPLOAD__:' + ('1' if skip else '0'))\n"
             )
+            eff_verify()
             try:
                 cp_prep = self._exec_inline_python(sess_name, prep_code, timeout_sec=60.0)
             except subprocess.TimeoutExpired as exc:
@@ -9716,7 +10391,12 @@ class ColabCliSandbox:
                 return cp_prep
 
         if fsize <= _UPLOAD_CHUNK_BYTES:
-            return self._run_upload_cmd_with_retry(sess_name, local_path, remote_path)
+            return self._run_upload_cmd_with_retry(
+                sess_name,
+                local_path,
+                remote_path,
+                verify_binding=eff_verify,
+            )
 
         uid = uuid.uuid4().hex[:8]
         remote_parts: list[str] = []
@@ -9732,7 +10412,10 @@ class ColabCliSandbox:
                     local_part.write_bytes(chunk)
                     try:
                         cp_part = self._run_upload_cmd_with_retry(
-                            sess_name, local_part, remote_part
+                            sess_name,
+                            local_part,
+                            remote_part,
+                            verify_binding=eff_verify,
                         )
                     finally:
                         try:
@@ -9741,7 +10424,9 @@ class ColabCliSandbox:
                             pass
                     if cp_part.returncode != 0:
                         if remote_parts:
-                            self._cleanup_remote_parts(sess_name, remote_parts)
+                            self._cleanup_remote_parts(
+                                sess_name, remote_parts, verify_binding=eff_verify
+                            )
                         return cp_part
                     remote_parts.append(remote_part)
                     part_idx += 1
@@ -9760,11 +10445,14 @@ class ColabCliSandbox:
                 "        pp.unlink()\n"
                 "os.replace(tmp, dst)\n"
             )
+            eff_verify()
             try:
                 return self._exec_inline_python(sess_name, assemble_code, timeout_sec=180.0)
             except subprocess.TimeoutExpired as exc:
                 if remote_parts:
-                    self._cleanup_remote_parts(sess_name, remote_parts)
+                    self._cleanup_remote_parts(
+                        sess_name, remote_parts, verify_binding=eff_verify
+                    )
                 err_str = _decode_timeout_stream(exc.stderr).strip()
                 return subprocess.CompletedProcess(
                     args=["colab", "exec"],
@@ -9777,16 +10465,26 @@ class ColabCliSandbox:
                 )
         except Exception:
             if remote_parts:
-                self._cleanup_remote_parts(sess_name, remote_parts)
+                self._cleanup_remote_parts(
+                    sess_name, remote_parts, verify_binding=eff_verify
+                )
             raise
 
-    def _cleanup_remote_parts(self, sess_name: str, remote_parts: list[str]) -> None:
+    def _cleanup_remote_parts(
+        self,
+        sess_name: str,
+        remote_parts: list[str],
+        *,
+        verify_binding: Callable[[], None] | None = None,
+    ) -> None:
         cleanup_code = (
             "import pathlib\n"
             f"for p in {remote_parts!r}:\n"
             "    pathlib.Path(p).unlink(missing_ok=True)\n"
         )
         try:
+            if verify_binding is not None:
+                verify_binding()
             self._exec_inline_python(sess_name, cleanup_code, timeout_sec=30.0)
         except Exception:  # noqa: BLE001
             pass
@@ -9889,12 +10587,26 @@ class ColabCliSandbox:
         """Restart kernel for *sess_name* unless the shared state file was externally rebound."""
         owned_ep = self._session_endpoints.get(sess_name)
         if owned_ep:
+            sf_kind = _classify_state_file_path(self._state_file)
+            if not self._ephemeral_state_file and sf_kind == "unreadable":
+                logger.warning(
+                    "Refusing to run `colab restart-kernel -s %s`: shared state store is unreadable; "
+                    "invalidating stale session handle instead.",
+                    sess_name,
+                )
+                self._invalidate_dead_session(
+                    expected_session=sess_name,
+                    expected_generation=expected_generation,
+                )
+                return
             store_ep = _read_session_endpoint_from_state_file(
                 self._state_file, sess_name
             )
             if (store_ep is not None and store_ep != owned_ep) or (
                 store_ep is None
-                and _state_file_has_session(self._state_file, sess_name)
+                and not self._ephemeral_state_file
+                and sf_kind == "file"
+                and not _state_file_confirmed_absent(self._state_file, sess_name)
             ):
                 logger.warning(
                     "Refusing to run `colab restart-kernel -s %s`: state store rebound "
@@ -9959,21 +10671,59 @@ class ColabCliSandbox:
             self._bootstrap_ep_in_file_map = ep_map
         ep_map[sess_name] = in_file
 
+    def _has_bootstrap_work(self) -> bool:
+        if getattr(self.config, "bootstrap_uploads", ()):
+            return True
+        if any(str(p).strip() for p in (getattr(self.config, "packages", ()) or ())):
+            return True
+        return bool((getattr(self.config, "setup_script", "") or "").strip())
+
+    def _make_binding_verifier(
+        self, sess_name: str, *, expected_in_file: bool | None = None
+    ) -> Callable[[], None]:
+        exp = (
+            bool(getattr(self, "_bootstrap_ep_in_file_map", {}).get(sess_name, False))
+            if expected_in_file is None
+            else bool(expected_in_file)
+        )
+        return lambda: self._verify_bootstrap_session_binding(
+            sess_name, expected_in_file=exp
+        )
+
     def _verify_bootstrap_session_binding(
         self, sess_name: str, *, expected_in_file: bool = False
     ) -> None:
-        """Verify shared non-ephemeral store still maps *sess_name* to our owned endpoint before bootstrap."""
+        """Verify shared non-ephemeral store still maps *sess_name* to our owned endpoint."""
         if self._ephemeral_state_file:
             return
-        owned_ep = self._session_endpoints.get(sess_name)
-        if not owned_ep:
-            return
-        if not _effective_state_file_path(self._state_file).is_file():
-            return
-        cur_ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
-        if cur_ep != owned_ep and (cur_ep is not None or expected_in_file):
+        sf_kind = _classify_state_file_path(self._state_file)
+        if sf_kind == "unreadable":
             raise _SessionLostDuringBootstrapError(
-                f"Colab session {sess_name!r} rebound in shared state store before bootstrap "
+                f"Colab shared state store for {sess_name!r} is unreadable; "
+                "refusing to target potentially rebound session"
+            )
+        if sf_kind == "absent":
+            if expected_in_file:
+                raise _SessionLostDuringBootstrapError(
+                    f"Colab shared state store for {sess_name!r} disappeared "
+                    "(expected existing session entry)"
+                )
+            return
+        owned_ep = self._session_endpoints.get(sess_name)
+        cur_ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
+        confirmed_absent = _state_file_confirmed_absent(self._state_file, sess_name)
+        if not owned_ep:
+            if cur_ep is not None or not confirmed_absent or expected_in_file:
+                raise _SessionLostDuringBootstrapError(
+                    f"Colab session {sess_name!r} has unknown owned endpoint while shared state "
+                    f"store binds or cannot confirm absence (found {cur_ep!r})"
+                )
+            return
+        if cur_ep != owned_ep and (
+            cur_ep is not None or not confirmed_absent or expected_in_file
+        ):
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} rebound in shared state store "
                 f"(expected {owned_ep!r}, found {cur_ep!r})"
             )
 
@@ -9982,6 +10732,9 @@ class ColabCliSandbox:
             return
         expected_in_file = bool(
             getattr(self, "_bootstrap_ep_in_file_map", {}).get(sess_name, False)
+        )
+        boot_verify = self._make_binding_verifier(
+            sess_name, expected_in_file=expected_in_file
         )
         boot_gen = self._session_generation
         markers_map = dict(getattr(self.config, "bootstrap_upload_markers", ()) or ())
@@ -10000,16 +10753,24 @@ class ColabCliSandbox:
                 if optional:
                     continue
                 raise FileNotFoundError(f"Colab bootstrap_uploads source missing: {src_path}")
-            self._verify_bootstrap_session_binding(
-                sess_name, expected_in_file=expected_in_file
-            )
-            cp_boot = self._upload_file(
-                sess_name,
-                src_path,
-                remote_dst,
-                skip_if_matching_size=True,
-                skip_if_exists=entry_marker,
-            )
+            boot_verify()
+            if getattr(self._upload_file, "__func__", None) is ColabCliSandbox._upload_file:
+                cp_boot = self._upload_file(
+                    sess_name,
+                    src_path,
+                    remote_dst,
+                    skip_if_matching_size=True,
+                    skip_if_exists=entry_marker,
+                    verify_binding=boot_verify,
+                )
+            else:
+                cp_boot = self._upload_file(
+                    sess_name,
+                    src_path,
+                    remote_dst,
+                    skip_if_matching_size=True,
+                    skip_if_exists=entry_marker,
+                )
             if cp_boot.returncode != 0:
                 boot_diag = f"{cp_boot.stdout}\n{cp_boot.stderr}"
                 boot_diag_lower = boot_diag.lower()
@@ -10223,8 +10984,44 @@ class ColabCliSandbox:
                         metrics={},
                     )
 
+                is_real_ensure = (
+                    getattr(self._ensure_session, "__func__", None)
+                    is ColabCliSandbox._ensure_session
+                )
+                is_real_upload = (
+                    getattr(self._upload_file, "__func__", None)
+                    is ColabCliSandbox._upload_file
+                )
+                exec_verify = self._make_binding_verifier(sess_name)
                 try:
-                    cp_up = self._upload_file(sess_name, bundle_local, bundle_remote)
+                    if is_real_upload:
+                        cp_up = self._upload_file(
+                            sess_name,
+                            bundle_local,
+                            bundle_remote,
+                            verify_binding=exec_verify,
+                        )
+                    else:
+                        cp_up = self._upload_file(sess_name, bundle_local, bundle_remote)
+                except _SessionLostDuringBootstrapError as exc:
+                    logger.warning(
+                        "Colab session %s binding lost before/during bundle upload (%s); invalidating...",
+                        sess_name,
+                        _redact_colab_secrets(str(exc)),
+                    )
+                    self._invalidate_dead_session(
+                        expected_session=sess_name,
+                        expected_generation=sess_gen,
+                    )
+                    if attempt == 0:
+                        continue
+                    return SandboxResult(
+                        returncode=-1,
+                        stdout="",
+                        stderr=f"Colab bundle upload failed: {_redact_colab_secrets(str(exc))}",
+                        elapsed_sec=time.monotonic() - t0,
+                        metrics={},
+                    )
                 except subprocess.TimeoutExpired as exc:
                     err_str = _decode_timeout_stream(exc.stderr).strip()
                     return SandboxResult(
@@ -10270,6 +11067,29 @@ class ColabCliSandbox:
                         elapsed_sec=time.monotonic() - t0,
                         metrics={},
                     )
+
+                if is_real_ensure and is_real_upload:
+                    try:
+                        exec_verify()
+                    except _SessionLostDuringBootstrapError as exc:
+                        logger.warning(
+                            "Colab session %s binding lost before exec (%s); invalidating...",
+                            sess_name,
+                            _redact_colab_secrets(str(exc)),
+                        )
+                        self._invalidate_dead_session(
+                            expected_session=sess_name,
+                            expected_generation=sess_gen,
+                        )
+                        if attempt == 0:
+                            continue
+                        return SandboxResult(
+                            returncode=-1,
+                            stdout="",
+                            stderr=f"Colab exec failed: {_redact_colab_secrets(str(exc))}",
+                            elapsed_sec=time.monotonic() - t0,
+                            metrics={},
+                        )
 
                 try:
                     cp_exec = self._run_colab(

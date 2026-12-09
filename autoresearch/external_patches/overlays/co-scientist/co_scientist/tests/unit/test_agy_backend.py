@@ -6735,7 +6735,7 @@ def test_round20_remediation_and_scaling_gates(tmp_path: Path) -> None:
     cap_stream = tmp_path / "cap_r20_stream"
     cap_stream.mkdir()
     (cap_stream / "_agy_mode.json").write_text(
-        json.dumps({"mode": "stream-json"}), encoding="utf-8"
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
     )
 
     ok_ev = json.dumps(
@@ -7095,4 +7095,401 @@ def test_round20_remediation_and_scaling_gates(tmp_path: Path) -> None:
         t4 = _min_ms_r20(fn, n2)
         assert t4 / max(t1, 0.5) < 6.0 and t4 < 150.0, (
             f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )
+
+
+def test_round21_remediation_and_scaling_gates(tmp_path: Path) -> None:
+    """Round 21 regressions for R20-P0-A1 and R20-P1-A1..A21 plus N-vs-4N scaling gates."""
+    import contextlib
+    import time
+
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "cap_r21_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "cap_r21_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    s_ok = '{"status":"SUCCESS","response":"ok"}'
+    r_429 = '{"status":"ERROR","code":429}'
+    e_ok = '{"event":"result","result":' + s_ok + "}"
+    ex_ev = '{"event":"result","result":{"status":"SUCCESS","response":"example"}}'
+
+    def _p(
+        stdout: str,
+        stderr: str = "",
+        rc: int = 0,
+        *,
+        stream: bool = False,
+    ) -> Any:
+        return provider.parse_outcome(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=rc,
+            capture_dir=cap_stream if stream else cap_txt,
+        )
+
+    # R20-P1-A21: verify cap_stream genuinely exercises stream_json=True (rejects plain JSON without event=result).
+    with pytest.raises(CliBackendError, match="stream-json result event"):
+        _p(s_ok, stream=True)
+    assert _p(e_ok, stream=True).text == "ok"
+
+    # R20-P0-A1: mid-line `[`/`{` openers defer nested recovery dicts and discard when container decodes cleanly.
+    for bad_mid in (
+        '["cut\nRequest body: [\n' + ex_ev + "\n]",
+        '{"cut": 1\nRequest body: [\n' + ex_ev + "\n]",
+        '["cut\nRequest body: {\n"k": [\n' + ex_ev + "\n]\n}",
+        '{"cut": 1\n{"a": 1} Request body: [\n' + ex_ev + "\n]",
+    ):
+        with pytest.raises(CliBackendError) as exc_p0a1:
+            _p(bad_mid, stream=True)
+        assert not isinstance(exc_p0a1.value, CliRetryableError), bad_mid
+        assert "example" not in str(exc_p0a1.value)
+    # Recovery preserved when enclosing line-2 opener is never closed or is a single-line log tag.
+    assert _p('{"cut": 1\nRequest body: [\n' + ex_ev, stream=True).text == "example"
+    assert _p('{"cut": 1\n[worker=1] info\n' + ex_ev, stream=True).text == "example"
+
+    # R20-P1-A1: trailing whitespace terminates truncated numeric field; exact EOF bare number preserves R3 behavior.
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR: {"code":429 ')
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR: {"error":{"code":429 ')
+    assert (
+        _p(
+            '{"status": "SUCCESS", "response": "VALID_RESULT_OK"}\n'
+            'AGY_ERROR: {\n  "detail": {"code": 503'
+        ).text
+        == "VALID_RESULT_OK"
+    )
+
+    # R20-P1-A2: split-line `AGY_ERROR:\n` truncated JSON bodies extracted under eligibility rules.
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR:\n{"code":429,')
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR:\n{"code":429 ')
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR:\n{"code":429\n')
+    assert _p(s_ok, 'AGY_ERROR:\n{"level":"info","msg":"hi').text == "ok"
+    assert _p(s_ok, 'AGY_ERROR:\n{"status":"SUCCESS","response":"cut').text == "ok"
+    assert _p(s_ok, 'AGY_ERROR:\n{"code":503').text == "ok"
+
+    # R20-P1-A3: explicitly framed `AGY_ERROR:` truncated message/msg with error signal is actionable on rc=0.
+    with pytest.raises(CliRetryableError):
+        _p(s_ok, 'AGY_ERROR: {"response":"x","msg":"HTTP 429')
+    with pytest.raises(CliRetryableError) as exc_a3_so:
+        _p(s_ok, 'AGY_ERROR: {"structured_output":{"a":1},"message":"HTTP 429')
+    assert "structured_output" not in str(exc_a3_so.value)
+
+    # R20-P1-A4: `inside_err_field=True` bypasses root-response drop and strips response/structured_output.
+    for err_a4 in (
+        e_ok + '\n{"event":"result","result":{"error":{"response":"x","msg":"disk full',
+        e_ok
+        + '\n{"event":"result","result":{"error":{"structured_output":{"a":1},"msg":"disk full',
+    ):
+        with pytest.raises(CliBackendError) as exc_a4:
+            _p(err_a4, stream=True)
+        assert not isinstance(exc_a4.value, CliRetryableError)
+        assert "disk full" in str(exc_a4.value)
+        assert '"response"' not in str(exc_a4.value)
+        assert "structured_output" not in str(exc_a4.value)
+
+    # R20-P1-A5: `error` truncated arrays keep fatal strings; `details` excludes benign assistant/info/warn items.
+    for err_a5 in (
+        e_ok + '\n{"event":"result","result":{"error":["disk full",',
+        e_ok + '\n{"event":"result","result":{"error":["disk full',
+    ):
+        with pytest.raises(CliBackendError) as exc_a5:
+            _p(err_a5, stream=True)
+        assert not isinstance(exc_a5.value, CliRetryableError)
+    for benign_a5 in (
+        'AGY_ERROR: {"status":"SUCCESS","response":"ok","details":[{"event":"assistant","msg":"HTTP 429"},',
+        'AGY_ERROR: {"status":"SUCCESS","response":"ok","details":[{"event":"assistant","msg":"HTTP 429',
+        'AGY_ERROR: {"status":"SUCCESS","response":"ok","details":[{"level":"info","msg":"HTTP 429"},',
+        'AGY_ERROR: {"status":"SUCCESS","response":"ok","details":[{"status":"WARNING","msg":"HTTP 429"},',
+    ):
+        assert _p(s_ok, benign_a5).text == "ok", benign_a5
+    with pytest.raises(CliRetryableError):
+        _p(
+            s_ok,
+            'AGY_ERROR: {"status":"SUCCESS","response":"ok","details":[{"code":429},',
+        )
+
+    # R20-P1-A6: truncated `{`/`[` tails for `message`/`msg` are recovered in real stream_json=True mode.
+    for ev_a6 in (
+        '{"event":"error","msg":{"code":429,',
+        '{"event":"error","msg":{"code":429 ',
+        '{"event":"error","message":[{"code":429,',
+    ):
+        with pytest.raises(CliRetryableError):
+            _p(ev_a6, rc=1, stream=True)
+
+    # R20-P1-A7: benign WARNING/event/level stripped before response fallback; structured_output included.
+    for benign_a7 in (
+        'AGY_ERROR: {"status":"WARNING","response":"x","msg":"print_timeout',
+        'AGY_ERROR: {"event":"assistant","response":"x","msg":"print_timeout',
+        'AGY_ERROR: {"level":"info","response":"x","msg":"print_timeout',
+        'AGY_ERROR: {"structured_output":{"a":1},"message":"completed step 1',
+    ):
+        assert _p(s_ok, benign_a7).text == "ok", benign_a7
+    assert (
+        agy_mod._sanitize_agy_error_raw(
+            'AGY_ERROR: {"structured_output":{"a":1},"message":"completed step 1', None
+        )
+        == ""
+    )
+
+    # R20-P1-A8: nested `meta.response` stripped cleanly without leaking HTTP 429.
+    for se_a8 in (
+        'AGY_ERROR: {"meta":{"response":"HTTP 429"},"msg":"ok',
+        'AGY_ERROR: {"meta":{"response":"HTTP 429',
+    ):
+        with pytest.raises(CliBackendError) as exc_a8:
+            _p("", se_a8, 1)
+        assert not isinstance(exc_a8.value, CliRetryableError), se_a8
+        assert "429" not in str(exc_a8.value), se_a8
+
+    # R20-P1-A9: string/escape-aware JSON structural continuation validator.
+    with pytest.raises(CliRetryableError):
+        _p(r_429, '{"request":[\n1], "prompt":"print_timeout', 1)
+    with pytest.raises(CliRetryableError):
+        _p(r_429, '{"request":[1, "a]b",\n2], "prompt":"print_timeout', 1)
+    assert (
+        agy_mod._text_has_actionable_print_timeout(
+            '[worker=1] {"prompt": [\n  [1, "a]b"],\n  {"message": "print_timeout"}\n'
+        )
+        is False
+    )
+    for se_a9_fatal in (
+        '{"request":1,\n["worker"] transport: print_timeout',
+        '{"request":1,\n[1, "a]b"] transport: print_timeout',
+    ):
+        with pytest.raises(CliBackendError) as exc_a9:
+            _p(r_429, se_a9_fatal, 1)
+        assert not isinstance(exc_a9.value, CliRetryableError), se_a9_fatal
+
+    # R20-P1-A10: `_filter_active_agy_errors` caps truncated-response deletion at unclosed string / non-JSON line.
+    for se_a10 in (
+        '{"response":"cut\ntransport: print_timeout',
+        '{"response":"ok",\ntransport: print_timeout',
+        '{"structured_output":{"a":"cut\ntransport: print_timeout',
+    ):
+        with pytest.raises(CliBackendError) as exc_a10:
+            _p(r_429, se_a10, 1)
+        assert not isinstance(exc_a10.value, CliRetryableError), se_a10
+
+    # R20-P1-A11: >64 malformed dirty multiline braces/brackets do not disable valid multiline container skipping.
+    assert (
+        _p(s_ok, 'log {"v":\n' * 64 + 'log {"note":\n"AGY_ERROR: HTTP 429"}').text
+        == "ok"
+    )
+    assert (
+        _p('log {"v":\n' * 64 + 'log {"note":\n"AGY_ERROR: HTTP 429"}\n' + s_ok).text
+        == "ok"
+    )
+    assert (
+        _p(s_ok, 'log ["v\n' * 64 + '[\n"AGY_ERROR: HTTP 429"\n]').text == "ok"
+    )
+    assert (
+        _p(s_ok, "log " + '{"a":' * 100 + '{"note":\n"AGY_ERROR: HTTP 429"}BAD').text
+        == "ok"
+    )
+    assert (
+        _p(s_ok, "log " + "[" * 100 + '[\n"AGY_ERROR: HTTP 429"\n]BAD').text == "ok"
+    )
+    with pytest.raises(CliRetryableError):
+        _p(r_429, 'log {"v":\n' * 64 + 'log {"level":"info",\n"msg":"print_timeout"}', 1)
+
+    # R20-P1-A12: >=16 unclosed broken fragments do not bail out to raw unstripped text.
+    with pytest.raises(CliRetryableError):
+        _p(r_429, '{"x\n' * 16 + 'Request body: {"prompt":"print_timeout', 1)
+
+    # R20-P1-A13: absent `status` + non-empty `response`/`structured_output` + `retryable:false` is clean tail.
+    assert (
+        _p('AGY_ERROR: {"level":"info"} {"response":"done","retryable":false}').text
+        == "done"
+    )
+    out_a13_so = _p(
+        'AGY_ERROR: {"level":"info"} {"structured_output":{"a":1},"retryable":false}'
+    )
+    assert out_a13_so.raw["agy_payload"]["structured_output"] == {"a": 1}
+
+    # R20-P1-A14: `event:"result"` evaluates child eligibility before response stripping and enforces 401 precedence.
+    with pytest.raises(CliRetryableError):
+        _p(
+            "",
+            'AGY_ERROR: {"event":"result","code":429,"result":{"response":"ok","retryable":false}}',
+            1,
+        )
+    for se_a14_fatal in (
+        'AGY_ERROR: {"event":"result","code":401,"result":{"retryable":true}}',
+        'AGY_ERROR: {"event":"result","code":401,"result":{"code":429,"retryable":true}}',
+    ):
+        with pytest.raises(CliBackendError) as exc_a14:
+            _p("", se_a14_fatal, 1)
+        assert not isinstance(exc_a14.value, CliRetryableError), se_a14_fatal
+
+    # R20-P1-A15: truncated `event:"result"` merges complete outer fields with child `res_meta`.
+    for se_a15 in (
+        'AGY_ERROR: {"event":"result","retryable":false,"result":{"code":429}',
+        'AGY_ERROR: {"event":"result","retryable":false,"result":{"code":429,',
+        'AGY_ERROR: {"event":"result","code":401,"result":{"retryable":true,',
+    ):
+        with pytest.raises(CliBackendError) as exc_a15:
+            _p("", se_a15, 1)
+        assert not isinstance(exc_a15.value, CliRetryableError), se_a15
+
+    # R20-P1-A16: structured `msg`/`message` dicts enforce child `print_timeout` + `retryable:false` precedence.
+    for se_a16 in (
+        'AGY_ERROR: {"retryable":true,"msg":{"retryable":false,"reason":"print_timeout"}}',
+        'AGY_ERROR: {"retryable":true,"message":{"retryable":false,"reason":"print_timeout"}}',
+    ):
+        with pytest.raises(CliBackendError) as exc_a16:
+            _p("", se_a16, 1)
+        assert not isinstance(exc_a16.value, CliRetryableError), se_a16
+    with pytest.raises(CliRetryableError):
+        _p("", 'AGY_ERROR: {"retryable":true,"msg":"print_timeout"}', 1)
+
+    # R20-P1-A17: arbitrary-precision Python ints never trigger OverflowError in `math.isfinite`.
+    with pytest.raises(CliBackendError) as exc_a17:
+        _p(
+            "",
+            "AGY_ERROR: " + json.dumps({"event": "result", "result": {"code": 10**309}}),
+            1,
+        )
+    assert not isinstance(exc_a17.value, CliRetryableError)
+    assert sanitize_gemini_schema({"type": "integer", "const": 10**309})["minimum"] == 10**309
+    assert sanitize_gemini_schema({"type": "integer", "enum": [10**309, -(10**309)]})[
+        "maximum"
+    ] == 10**309
+
+    # R20-P1-A18: deeply nested JSON (`RecursionError` / oversized int `ValueError`) handled cleanly.
+    for se_a18 in (
+        "AGY_ERROR: " + "[" * 10000 + "]" * 10000,
+        "AGY_ERROR: " + '{"a":' * 10000 + "1" + "}" * 10000,
+        "AGY_ERROR:\n" + "[" * 10000 + "]" * 10000,
+        "AGY_ERROR:\n" + '{"a":' * 10000 + "1" + "}" * 10000,
+        'AGY_ERROR: {"code":' + "9" * 5000 + "}",
+    ):
+        with pytest.raises(CliBackendError) as exc_a18:
+            _p("", se_a18, 1)
+        assert not isinstance(exc_a18.value, CliRetryableError)
+
+    # R20-P1-A19: non-numeric/bool/negative usage tokens & num_turns coerce cleanly without ValueError.
+    out_a19 = _p(
+        '{"response":"ok","usage":{"input_tokens":"unknown","output_tokens":true,'
+        '"cache_read_tokens":-5},"num_turns":"bad"}'
+    )
+    assert out_a19.text == "ok"
+    assert out_a19.input_tokens == 0
+    assert out_a19.output_tokens == 0
+    assert out_a19.cache_read == 0
+    assert out_a19.num_turns == 1
+    out_a19_huge = _p('{"response":"ok","usage":{"input_tokens":"' + "9" * 5000 + '"}}')
+    assert out_a19_huge.input_tokens == 0
+
+    # R20-P1-A20(a-e) + A11 + A12 N-vs-4N linear scaling gates (< 5.5x).
+    def _min_ms_r21(fn: Any, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            with contextlib.suppress(CliBackendError):
+                fn(n)
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    r21_scaling: list[tuple[str, int, int, Any]] = [
+        (
+            "A20a_json_prim_re",
+            2000,
+            8000,
+            lambda n: agy_mod._JSON_PRIMITIVE_LINE_RE.match("1" + " " * n + "x"),
+        ),
+        (
+            "A20a_strong_http_re",
+            2000,
+            8000,
+            lambda n: agy_mod._STRONG_HTTP_CODE_RE.search("status" + " " * n + "x"),
+        ),
+        (
+            "A20a_weak_http_re",
+            2000,
+            8000,
+            lambda n: agy_mod._WEAK_HTTP_CODE_RE.search("code" + " " * n + "x"),
+        ),
+        (
+            "A20b_unclosed_frag_span",
+            4000,
+            16000,
+            lambda n: agy_mod._text_has_actionable_print_timeout(
+                ('{"a":"' + "x" * 190 + '"} ') * n + " print_timeout"
+            ),
+        ),
+        (
+            "A20c_norm_list_merge",
+            500,
+            2000,
+            lambda n: agy_mod._normalize_err_meta(
+                [{f"k{i}": f"v{i}"} for i in range(n)]
+            ),
+        ),
+        (
+            "A20d_json_suffix_reval",
+            400,
+            1600,
+            lambda n: agy_mod._extract_agy_result_parts(
+                (s_ok + "\n") * n + "trailing garbage\n"
+            ),
+        ),
+        (
+            "A20e_agy_err_blocks",
+            500,
+            2000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                "AGY_ERROR: {bad\n" * n, anchored=False
+            ),
+        ),
+        (
+            "A11_dirty_multiline",
+            1000,
+            4000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                'log {"v":\n' * n + 'log {"note":\n"AGY_ERROR: HTTP 429"}',
+                anchored=False,
+            ),
+        ),
+        (
+            "A11_nested_overlap",
+            1000,
+            4000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                "log " + '{"a":' * n + "BAD\nAGY_ERROR: HTTP 429", anchored=False
+            ),
+        ),
+        (
+            "A12_unclosed_probe",
+            2000,
+            8000,
+            lambda n: agy_mod._text_has_actionable_print_timeout(
+                ('{"x\n' * n) + "print_timeout"
+            ),
+        ),
+    ]
+    for lbl, n1, n2, fn in r21_scaling:
+        t1 = _min_ms_r21(fn, n1)
+        t4 = _min_ms_r21(fn, n2)
+        ratio = t4 / max(t1, 0.25)
+        assert ratio < 5.5, (
+            f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms) ratio={ratio:.2f}x"
         )
