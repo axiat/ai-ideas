@@ -3594,7 +3594,8 @@ def _redact_failed_parse_body(
     )
     best: tuple[int, str, str] | None = None
     joined = _join_url_parts(segs, seps, first_at_idx + 1)
-    for end_idx in range(first_at_idx, len(segs)):
+    max_end_idx = min(len(segs), first_at_idx + 65)
+    for end_idx in range(first_at_idx, max_end_idx):
         if end_idx > first_at_idx:
             sep_prev = seps[end_idx - 1]
             joined += (
@@ -3634,8 +3635,6 @@ def _redact_failed_parse_body(
                 )
                 if best is not None and (not has_later_cont or forbidden_break_0):
                     break
-                if end_idx - (best[0] if best is not None else first_at_idx) >= 64:
-                    break
                 continue
         if best is not None:
             next_from_best = segs[best[0] + 1 : end_idx + 1]
@@ -3666,14 +3665,10 @@ def _redact_failed_parse_body(
                 )
                 if not has_later_cont or forbidden_break_b:
                     break
-                if end_idx - best[0] >= 64:
-                    break
                 continue
         redacted = _try_redact_failed_parse_candidate(joined)
         if redacted is not None:
             best = (end_idx, joined, redacted)
-        elif best is None and end_idx - first_at_idx >= 64:
-            break
     if best is None:
         return None
     end_idx, _joined, redacted = best
@@ -3681,8 +3676,33 @@ def _redact_failed_parse_body(
     return redacted, consumed_len
 
 
+def _can_absorb_same_line_failed_parse_prefix(
+    text: str, next_pfx: re.Match[str], text_end: int
+) -> bool:
+    """Return True iff *next_pfx* is a same-line embedded `Failed to parse:` not starting a URL."""
+    ns = next_pfx.start()
+    ne = next_pfx.end()
+    if "\n" in text[ns:ne] or "\r" in text[ns:ne]:
+        return False
+    if ne >= text_end:
+        return True
+    if _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, ne, text_end) is not None:
+        return False
+    tok_parts = text[ne : min(text_end, ne + 24)].split(None, 1)
+    if tok_parts:
+        unwrapped_tok = tok_parts[0].replace("\\r\\n", "").replace("\\n", "")
+        if _PROXY_SCHEME_PREFIX_RE.match(_strip_leading_url_quotes(unwrapped_tok)):
+            return False
+    return True
+
+
 def _redact_urllib3_failed_parse_urls(
-    text: str, *, start: int = 0, end: int | None = None
+    text: str,
+    *,
+    start: int = 0,
+    end: int | None = None,
+    dq_state: list[int] | None = None,
+    sq_state: list[int] | None = None,
 ) -> str:
     """Iteratively rejoin and redact `urllib3` `Failed to parse: <url>` bodies in O(N) time and O(1) stack."""
     if start == 0 and end is None:
@@ -3693,29 +3713,49 @@ def _redact_urllib3_failed_parse_urls(
         n = len(text) if end is None else end
         if start >= n:
             return ""
+        if text.find("@", start, n) == -1:
+            return text[start:n]
         sub = text[start:n]
-        if "@" not in sub or "failed" not in sub.lower():
+        if "failed" not in sub.lower():
             return sub
     cur_pfx = _FAILED_PARSE_PREFIX_RE.search(text, start, n)
     if cur_pfx is None:
         return text if (start == 0 and end is None) else text[start:n]
     pieces: list[str] = []
     out_cursor = start
-    dq_state: list[int] = [-1, 0, 0]
-    sq_state: list[int] = [-1, 0, 0]
+    dq_cur = dq_state if dq_state is not None else [-1, 0, 0]
+    sq_cur = sq_state if sq_state is not None else [-1, 0, 0]
     while cur_pfx is not None:
         pfx_start = cur_pfx.start()
         body_start = cur_pfx.end()
         next_pfx = _FAILED_PARSE_PREFIX_RE.search(text, body_start, n)
         next_pfx_start = next_pfx.start() if next_pfx is not None else n
+        if next_pfx is not None and body_start < next_pfx_start:
+            m_b1 = _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, body_start, next_pfx_start)
+            if m_b1 is not None:
+                scan_from = m_b1.end()
+                while next_pfx is not None:
+                    ns = next_pfx.start()
+                    if (
+                        text.find("\n", scan_from, ns) != -1
+                        or text.find("\r", scan_from, ns) != -1
+                        or text.find("@", scan_from, ns) != -1
+                        or not _can_absorb_same_line_failed_parse_prefix(
+                            text, next_pfx, n
+                        )
+                    ):
+                        break
+                    scan_from = next_pfx.end()
+                    next_pfx = _FAILED_PARSE_PREFIX_RE.search(text, scan_from, n)
+                next_pfx_start = next_pfx.start() if next_pfx is not None else n
         body_end = _extract_failed_parse_body_end(text, body_start, next_pfx_start, n)
         if body_end != -1:
             res = _redact_failed_parse_body(
                 text[body_start:body_end],
                 full_text=text,
                 match_start=pfx_start,
-                dq_state=dq_state,
-                sq_state=sq_state,
+                dq_state=dq_cur,
+                sq_state=sq_cur,
             )
             if res is not None:
                 redacted, consumed_len = res
@@ -3729,10 +3769,18 @@ def _redact_urllib3_failed_parse_urls(
     return "".join(pieces)
 
 
-def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
+def _replace_urllib3_failed_parse_url(
+    match: re.Match[str],
+    dq_state: list[int] | None = None,
+    sq_state: list[int] | None = None,
+) -> str:
     """Rejoin and redact `urllib3` `Failed to parse: <url>` bodies (including Rich-wrapped & space passwords)."""
     return _redact_urllib3_failed_parse_urls(
-        match.string, start=match.start(), end=match.end()
+        match.string,
+        start=match.start(),
+        end=match.end(),
+        dq_state=dq_state,
+        sq_state=sq_state,
     )
 
 
@@ -6534,8 +6582,9 @@ def _process_wrapped_proxy_match(
                 if ("@" in s or s.startswith(":"))
             )
             start_cand = max(1, first_at_idx)
+            max_cand_end = min(len(win_segs), start_cand + 65)
             joined = "".join(win_segs[:start_cand])
-            for cand_end in range(start_cand, len(win_segs)):
+            for cand_end in range(start_cand, max_cand_end):
                 joined = joined + win_segs[cand_end]
                 core = joined.rstrip(".,:;!?")
                 trail = joined[len(core) :]
@@ -6558,8 +6607,6 @@ def _process_wrapped_proxy_match(
                         break
                     if _has_intermediate_scalar_metric(next_from_0):
                         break
-                    if best is None and cand_end - start_cand >= 64:
-                        break
                     continue
                 if best is not None:
                     next_from_best = win_segs[best[0] + 1 : cand_end + 1]
@@ -6579,8 +6626,6 @@ def _process_wrapped_proxy_match(
                 redacted_core = _redact_proxy_url_core(core)
                 if redacted_core != core:
                     best = (cand_end, joined, redacted_core, trail)
-                elif best is None and cand_end - start_cand >= 64:
-                    break
 
         if best is not None:
             cand_end, _joined, redacted_core, trail = best
@@ -6940,13 +6985,25 @@ def _replace_unassign_ep_match(match: re.Match[str]) -> str:
     if not tail:
         return "/unassign/<ep>"
     cont_parts = list(_UNASSIGN_CONT_LINE_RE.finditer(tail))
-    for idx, cm in enumerate(cont_parts):
-        tok = cm.group(2)
-        joined_rest = "".join(p.group(2) for p in cont_parts[idx:])
-        if _is_unassign_non_ep_cont_token(tok) or _is_unassign_non_ep_cont_token(
-            joined_rest
+    if not cont_parts:
+        return "/unassign/<ep>"
+    toks = [cm.group(2) for cm in cont_parts]
+    joined_all = "".join(toks)
+    if _is_unassign_non_ep_cont_token(joined_all):
+        return "/unassign/<ep>" + tail[cont_parts[0].start() :]
+    total_len = len(joined_all)
+    offset = 0
+    for cm, tok in zip(cont_parts, toks, strict=True):
+        if (
+            tok in _UNASSIGN_NON_404_STATUS_CODES
+            or tok.endswith(("error", "timeout", "exception"))
+            or (
+                total_len - offset == 3
+                and joined_all[offset:] in _UNASSIGN_NON_404_STATUS_CODES
+            )
         ):
             return "/unassign/<ep>" + tail[cm.start() :]
+        offset += len(tok)
     return "/unassign/<ep>"
 
 

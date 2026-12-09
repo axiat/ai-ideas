@@ -13540,9 +13540,11 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
         _URLLIB3_INVALID_HOST_PORT_RE,
         _URLLIB3_INVALID_IDNA_LABEL_RE,
         _URLLIB3_INVALID_LABEL_RE,
+        _UNASSIGN_EP_MASK_RE,
         _find_quoted_interior,
         _pick_urllib3_quote,
         _redact_colab_secrets,
+        _replace_unassign_ep_match,
         _replace_urllib3_failed_parse_url,
         _stop_session_for_state,
     )
@@ -14200,6 +14202,34 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
             "Failed to parse: Failed to parse: http://u:p@h",
             "Failed to parse: Failed to parse: http://[REDACTED]@h",
         ),
+        (
+            "Failed to parse: http://u:Failed to parse: p@h\n",
+            "Failed to parse: http://[REDACTED]@h\n",
+        ),
+        (
+            "Failed to parse: http://u:p Failed to parse: foo@h\n",
+            "Failed to parse: http://[REDACTED]@h\n",
+        ),
+        (
+            "Failed to parse: http://u:p Failed to parse: foo Failed to parse: bar@h\n",
+            "Failed to parse: http://[REDACTED]@h\n",
+        ),
+        (
+            "Failed to parse: http\n://u:p Failed to parse: foo@h\n",
+            "Failed to parse: http://[REDACTED]@h\n",
+        ),
+        (
+            "Failed to parse: http://u:p Failed to parse: foo@h Failed to parse: http://u2:p2@h2\n",
+            "Failed to parse: http://[REDACTED]@h Failed to parse: http://[REDACTED]@h2\n",
+        ),
+        (
+            "Failed to parse: http://u:p Failed to parse: http://u2:p2@h2\n",
+            "Failed to parse: http://u:p Failed to parse: http://[REDACTED]@h2\n",
+        ),
+        (
+            r"Failed to parse: http://u:p Failed to parse: ht\ntp://u2:p2@h2" + "\n",
+            "Failed to parse: http://u:p Failed to parse: http://[REDACTED]@h2\n",
+        ),
     ):
         red_fp = _redact_colab_secrets(raw_fp)
         assert red_fp == exp_fp, (raw_fp, red_fp, exp_fp)
@@ -14208,6 +14238,16 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
             _replace_urllib3_failed_parse_url, raw_fp
         )
         assert sub_fp == exp_fp, (raw_fp, sub_fp, exp_fp)
+
+    for raw_uep, exp_uep in (
+        ("/unassign/abc\nabc\n500:err", "/unassign/<ep>\n500:err"),
+        ("/unassign/abc\nabc\n50\n3:err", "/unassign/<ep>\n50\n3:err"),
+        ("/unassign/abc\nmyerror\nx:err", "/unassign/<ep>\nmyerror\nx:err"),
+        ("/unassign/abc\ntime\nout:err", "/unassign/<ep>\ntime\nout:err"),
+        ("/unassign/abc\nabc\ndef:err", "/unassign/<ep>:err"),
+    ):
+        got_uep = _UNASSIGN_EP_MASK_RE.sub(_replace_unassign_ep_match, raw_uep)
+        assert got_uep == exp_uep, (raw_uep, got_uep, exp_uep)
 
     fp_json_1x_single = json.dumps(
         {
@@ -14381,6 +14421,62 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
             "urllib3_failed_parse_emails_tail",
             lambda n: _redact_colab_secrets(
                 "Failed to parse: http://u:p@h" + " a@b" * n + "\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_advancing_best_slash",
+            lambda n: _redact_colab_secrets(
+                "Failed to parse: http://u:p/a@b" + " c/d@e:80" * n + "\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_advancing_best_gap",
+            lambda n: _redact_colab_secrets(
+                "Failed to parse: http://u:p@h"
+                + (" w" * 10 + " x@b.c:80") * n
+                + "\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_embedded_prefixes",
+            lambda n: _redact_colab_secrets(
+                "Failed to parse: http://u:p"
+                + " Failed to parse: foo" * n
+                + " @h\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_branch2_sub_with_state",
+            lambda n: (
+                lambda dq_s, sq_s: _URLLIB3_FAILED_PARSE_URL_RE.sub(
+                    lambda m: _replace_urllib3_failed_parse_url(m, dq_s, sq_s),
+                    " ".join([r"Failed to parse: ht\ntp://u:p@h"] * n),
+                )
+            )([-1, 0, 0], [-1, 0, 0]),
+        ),
+        (
+            "wrapped_proxy_raw_advancing_best",
+            lambda n: _redact_colab_secrets(
+                "http://u:p/a@b" + "\nc/d@e:80" * n + "\n"
+            ),
+        ),
+        (
+            "wrapped_proxy_raw_best_then_refused",
+            lambda n: _redact_colab_secrets(
+                "http://u:p\n@h:80" + "\nx@b" * n + "\n"
+            ),
+        ),
+        (
+            "wrapped_proxy_esc_best_then_refused",
+            lambda n: _redact_colab_secrets(
+                "http://u:p\\n@h:80" + r"\nx@b" * n + "\n"
+            ),
+        ),
+        (
+            "unassign_ep_many_cont_lines",
+            lambda n: _UNASSIGN_EP_MASK_RE.sub(
+                _replace_unassign_ep_match,
+                "/unassign/abc" + "\nabc" * n + ":err",
             ),
         ),
     ]
