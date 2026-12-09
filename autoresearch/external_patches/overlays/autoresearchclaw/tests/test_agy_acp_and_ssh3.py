@@ -13335,6 +13335,50 @@ def test_r19_colab_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
                 ("│ " + " │ ".join(["x"] * n) + " │\n") * 3
             ),
         ),
+        (
+            "R19_nested_query_pre_query_slash",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?u=" + "https://b.com/p/" * n + "\n"
+            ),
+        ),
+        (
+            "R19_nested_query_key_qmark",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?u=" + "https://b.com/p?" * n + "k=1\n"
+            ),
+        ),
+        (
+            "R19_nested_query_authority_colon",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?u=" + "https://b.com:" * n + "\n"
+            ),
+        ),
+        (
+            "R19_nested_query_wrapped_scheme",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(
+                "https://a.com/?u=" + "https://b.com/p/http:\n//" * n + "\n"
+            ),
+        ),
+        (
+            "R19_pass2_relative_q_repeated",
+            200,
+            800,
+            lambda n: _redact_colab_secrets(("/a?" * n) + "\n"),
+        ),
+        (
+            "R19_rich_detector_b_relative_q_repeated",
+            200,
+            800,
+            lambda n: _redact_colab_secrets("│ " + ("/a?" * n) + " │\n│ x │\n"),
+        ),
     ]
     for lbl, n1, n2, fn in r19_b_scaling:
         t1 = _min_ms_b(fn, n1)
@@ -13342,3 +13386,133 @@ def test_r19_colab_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
         assert t4 / max(t1, 0.5) < 6.0 and t4 < 100.0, (
             f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
         )
+
+    # Round 19 review regressions:
+    # 1. RFC numeric auth params (Digest nc=, OAuth oauth_timestamp=, Hawk ts=, Signature created=)
+    #    never halt Rich-table redaction before secrets, while ML scalar metrics stay preserved.
+    for hdr_lbl, hdr_box, secret_tok in (
+        (
+            "digest_after_nc",
+            '│ Authorization: Digest username="alice", nc=00000001, │\n'
+            '│ response="SECRET_DIGEST_999"                         │',
+            "SECRET_DIGEST_999",
+        ),
+        (
+            "digest_before_nc",
+            '│ Authorization: Digest username="alice", │\n'
+            '│ nc=00000001, response="SECRET_DIGEST_999" │',
+            "SECRET_DIGEST_999",
+        ),
+        (
+            "oauth_ts",
+            "│ Authorization: OAuth oauth_timestamp=1700000000, │\n"
+            '│ oauth_signature="SECRET_OAUTH_999"               │',
+            "SECRET_OAUTH_999",
+        ),
+        (
+            "hawk_after_ts",
+            '│ Authorization: Hawk id="u1", ts=1700000000, │\n'
+            '│ mac="SECRET_HAWK_999"                       │',
+            "SECRET_HAWK_999",
+        ),
+        (
+            "hawk_before_ts",
+            '│ Authorization: Hawk id="u1", │\n'
+            '│ ts=1700000000, mac="SECRET_HAWK_999" │',
+            "SECRET_HAWK_999",
+        ),
+        (
+            "signature_created",
+            '│ Authorization: Signature keyId="k1", created=1700000000, │\n'
+            '│ signature="SECRET_SIG_999"                               │',
+            "SECRET_SIG_999",
+        ),
+    ):
+        red_hdr = _redact_colab_secrets(hdr_box)
+        assert secret_tok not in red_hdr, (hdr_lbl, red_hdr)
+        assert _redact_colab_secrets(red_hdr) == red_hdr
+
+    # 2. _rich_display_width handles out-of-range \U99999999 without ValueError and mixed CJK+\uXXXX.
+    from researchclaw.experiment.colab_cli_sandbox import _rich_display_width
+
+    assert _rich_display_width("\\U99999999", escape_level=1) == len("\\U99999999")
+    assert _rich_display_width("请求\\u6d4b", escape_level=1) == 6
+    assert _rich_display_width("\\\\u6d4b", escape_level=1) == 7
+    assert "c" in _redact_colab_secrets('{"box": "│ a │ \\U99999999 │\\n│ b │ c │"}')
+    red_mix_cjk = _redact_colab_secrets(
+        '{"box": "| 请求\\u6d4b | Authorization: Bearer tok_mix_12345678 |\\n'
+        '|        | 90abcdef_secret_tail                   |"}'
+    )
+    assert "tok_mix" not in red_mix_cjk and "90abcdef" not in red_mix_cjk, red_mix_cjk
+
+    # 3. Asymmetric padding (0, 3, 0, 1) and right-justified padding (0, 2) redact all 3 detectors
+    #    without corrupting adjacent headers or status/metric rows.
+    for pad_spec, just_spec in (
+        ((0, 3, 0, 1), "left"),
+        ((0, 2), "right"),
+        ((0, 2), "center"),
+    ):
+        t_pj = Table(padding=pad_spec, box=rich_box.SQUARE)
+        t_pj.add_column("Field", justify=just_spec)
+        t_pj.add_column("Value", justify=just_spec, max_width=24, overflow="fold")
+        t_pj.add_row(
+            "Auth", "Authorization: Basic dXNlcjpzZWNyZXRfdG9rZW5fMTIzNDU2Nzg5MA=="
+        )
+        t_pj.add_row(
+            "URL", "https://api.example.com/v1?access_token=tok_secret_abcdef0123456789"
+        )
+        t_pj.add_row(
+            "Colab", "X-Colab-Runtime-Proxy-Token: crp_secret_0123456789abcdef"
+        )
+        t_pj.add_row("Status", "healthy")
+        t_pj.add_row("Loss", "val_loss=0.1234")
+        red_pj = _redact_colab_secrets(_render(t_pj, 55))
+        for lk in ("MTIzNDU2Nzg5MA", "0123456789", "abcdef"):
+            assert lk not in red_pj, (pad_spec, just_spec, lk, red_pj)
+        for keep in ("healthy", "val_loss=0.1234", "X-Colab-Runtime-Proxy-To"):
+            assert keep in red_pj, (pad_spec, just_spec, keep, red_pj)
+
+    # 4. Borderless Rich tables preserve plain status cells (`ok`, `healthy`) after widest secret row.
+    for b_tbl, sec_s, keep_s in (
+        (
+            "│ field  │ value                     │\n"
+            "│ header │ Authorization: Bearer     │\n"
+            "│        │ tok_secret_very_long_1234 │\n"
+            "│ status │ ok                        │",
+            "tok_secret",
+            "ok",
+        ),
+        (
+            "│ field  │ value                              │\n"
+            "│ auth   │ Authorization: Bearer tok_12345678 │\n"
+            "│ status │ healthy                            │",
+            "tok_12345678",
+            "healthy",
+        ),
+        (
+            "│ field  │ value                                      │\n"
+            "│ url    │ https://example.com/?access_token=sec_9999 │\n"
+            "│ status │ ok                                         │",
+            "sec_9999",
+            "ok",
+        ),
+    ):
+        red_bt = _redact_colab_secrets(b_tbl)
+        assert sec_s not in red_bt and keep_s in red_bt, red_bt
+
+    # 5. Odd stray `"` on log prefix still clamps cross-field single-quote span in JSON Rich boxes.
+    s_stray_b4 = 'log "warn: ' + json.dumps(
+        {"a": "note: 'unmatched", "b": box_b4, "c": "say 'ok' done"}
+    )
+    red_stray_b4 = _redact_colab_secrets(s_stray_b4)
+    assert "TOP_B4_SEC" not in red_stray_b4 and "RET_B4_TAIL_999" not in red_stray_b4, (
+        red_stray_b4
+    )
+
+    # 6. Nested relative query URL secret still redacts after linear Pass 2 bounding.
+    red_rel_nested = _redact_colab_secrets(
+        "/proxy?next=/auth?access_token=REL_SECRET_999&foo=1\n"
+    )
+    assert "REL_SECRET_999" not in red_rel_nested and "foo=1" in red_rel_nested, (
+        red_rel_nested
+    )

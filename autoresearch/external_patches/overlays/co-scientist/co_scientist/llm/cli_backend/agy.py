@@ -719,7 +719,7 @@ def _is_truncated_response_json(body: str) -> bool:
 
 
 def _is_truncated_stream_error_event(body: str) -> bool:
-    """Return True iff *body* is an unclosed JSON fragment whose depth-1 `event`/`type` is `'error'`."""
+    """Return True iff *body* is an unclosed JSON fragment carrying an `event`/`type == 'error'` or truncated error `event == 'result'`."""
     if not _is_unclosed_brace_fragment(body) or _is_truncated_non_error_json_log(body):
         return False
     fields = _parse_truncated_json_root_fields(body)
@@ -727,7 +727,74 @@ def _is_truncated_stream_error_event(body: str) -> bool:
     tp = fields.get("type")
     ev_low = ev.strip().lower() if isinstance(ev, str) else ""
     tp_low = tp.strip().lower() if isinstance(tp, str) else ""
-    return ev_low == "error" or tp_low == "error"
+    if ev_low == "error" or tp_low == "error":
+        return True
+    if ev_low == "result":
+        t_meta, t_diag = _extract_truncated_json_error_diag(body)
+        return t_meta is not None or bool(t_diag)
+    return False
+
+
+def _raw_decode_linear(
+    decoder: json.JSONDecoder,
+    text: str,
+    pos: int,
+    line_end: int,
+    *,
+    has_line_close: bool = False,
+) -> tuple[Any, int, int | None]:
+    """Decode one JSON container at *pos* in amortized O(span) without full-text `JSONDecodeError` newline scans.
+
+    Returns `(obj, end_pos, decode_err_pos)`. Avoids calling `decoder.raw_decode(text, pos)` on full *text*
+    so CPython's `JSONDecodeError.__init__` never runs O(pos) `doc.count('\\n', 0, err.pos)` scans.
+    """
+    n = len(text)
+    if pos >= n:
+        return None, -1, pos
+    if has_line_close and line_end > pos:
+        win_end = line_end
+    else:
+        if line_end < n:
+            nl2 = text.find("\n", line_end + 1)
+            two_line_end = n if nl2 == -1 else nl2 + 1
+        else:
+            two_line_end = n
+        win_end = max(two_line_end, pos + 64)
+        if win_end > pos + 4096:
+            win_end = pos + 4096
+        if win_end > n:
+            win_end = n
+    win_size = 4096
+    while True:
+        seg = text[pos:win_end]
+        try:
+            obj, rel_end = decoder.raw_decode(seg, 0)
+            return obj, pos + rel_end, None
+        except RecursionError:
+            return None, -1, pos
+        except json.JSONDecodeError as exc:
+            seg_len = len(seg)
+            if win_end >= n:
+                return None, -1, pos + exc.pos
+            is_trunc_at_win = (
+                exc.pos >= seg_len
+                or exc.msg.startswith("Unterminated string")
+                or (exc.msg.startswith("Invalid \\u") and exc.pos + 6 >= seg_len)
+                or (exc.pos + 10 >= seg_len and exc.msg.startswith("Expecting value"))
+                or (
+                    exc.pos + 2 >= seg_len
+                    and exc.pos < seg_len
+                    and seg[exc.pos] in "-0123456789.eE+"
+                )
+            )
+            if not is_trunc_at_win:
+                return None, -1, pos + exc.pos
+            next_win = pos + win_size
+            while next_win <= win_end:
+                win_size *= 4
+                next_win = pos + win_size
+            win_size *= 4
+            win_end = n if next_win >= n else next_win
 
 
 def _line_brace_close_end(text: str, start: int, end: int | None = None) -> int:
@@ -934,14 +1001,14 @@ def _find_truncated_json_span_end(
                                 )
                             except (json.JSONDecodeError, RecursionError):
                                 cand_obj_m = None
-                                if is_nested_fail:
-                                    nested_multiline_fails += 1
-                                if close_pos > last_multiline_fail_end:
-                                    last_multiline_fail_end = close_pos
                             if _is_acceptable_recovery_dict(
                                 cand_obj_m, open_is_col0
                             ):
                                 return open_line_start - 1
+                            if is_nested_fail:
+                                nested_multiline_fails += 1
+                            if close_pos > last_multiline_fail_end:
+                                last_multiline_fail_end = close_pos
         if not stop_on_valid_col0_json:
             _advance_outer_str_state(line)
         if next_nl == -1:
@@ -1023,12 +1090,12 @@ def _find_truncated_json_array_span_end(
                                 )
                             except (json.JSONDecodeError, RecursionError):
                                 cand_obj_m = None
-                                if is_nested_fail:
-                                    nested_multiline_fails += 1
-                                if close_pos > last_multiline_fail_end:
-                                    last_multiline_fail_end = close_pos
                             if isinstance(cand_obj_m, dict):
                                 return open_line_start - 1
+                            if is_nested_fail:
+                                nested_multiline_fails += 1
+                            if close_pos > last_multiline_fail_end:
+                                last_multiline_fail_end = close_pos
         if next_nl == -1:
             break
         line_start = next_nl + 1
@@ -1274,15 +1341,12 @@ def _scan_agy_tokens(
                 pos = closed_b
                 continue
             if _can_start_json_container(text, bracket_pos):
-                try:
-                    arr_obj, arr_end = decoder.raw_decode(text, bracket_pos)
-                except (json.JSONDecodeError, RecursionError) as exc_arr:
-                    exc_arr_pos = (
-                        exc_arr.pos
-                        if isinstance(exc_arr, json.JSONDecodeError)
-                        else bracket_pos
-                    )
-                    first_nl_arr = text.find("\n", bracket_pos)
+                first_nl_arr = text.find("\n", bracket_pos)
+                arr_line_end = n if first_nl_arr == -1 else first_nl_arr
+                arr_obj, arr_end, exc_arr_pos = _raw_decode_linear(
+                    decoder, text, bracket_pos, arr_line_end, has_line_close=False
+                )
+                if exc_arr_pos is not None:
                     j_arr = bracket_pos + 1
                     while j_arr < n and text[j_arr] in " \t\r\n":
                         j_arr += 1
@@ -1385,36 +1449,13 @@ def _scan_agy_tokens(
         if not is_col0_clean and failed_dirty_braces >= max_failed_dirty_braces:
             pos = brace_pos + 1
             continue
-        obj: Any = None
-        end_pos = -1
-        decode_err_pos: int | None = None
-        if is_col0_clean and brace_pos < cur_line_last_rbrace:
-            line_seg = text[brace_pos:line_end_b]
-            try:
-                obj, rel_end = decoder.raw_decode(line_seg, 0)
-                end_pos = brace_pos + rel_end
-            except (json.JSONDecodeError, RecursionError) as exc_ln:
-                if (
-                    isinstance(exc_ln, json.JSONDecodeError)
-                    and exc_ln.pos < len(line_seg)
-                ):
-                    decode_err_pos = brace_pos + exc_ln.pos
-                else:
-                    try:
-                        obj, end_pos = decoder.raw_decode(text, brace_pos)
-                    except (json.JSONDecodeError, RecursionError) as exc:
-                        decode_err_pos = (
-                            exc.pos
-                            if isinstance(exc, json.JSONDecodeError)
-                            else brace_pos
-                        )
-        else:
-            try:
-                obj, end_pos = decoder.raw_decode(text, brace_pos)
-            except (json.JSONDecodeError, RecursionError) as exc:
-                decode_err_pos = (
-                    exc.pos if isinstance(exc, json.JSONDecodeError) else brace_pos
-                )
+        obj, end_pos, decode_err_pos = _raw_decode_linear(
+            decoder,
+            text,
+            brace_pos,
+            line_end_b,
+            has_line_close=(is_col0_clean and brace_pos < cur_line_last_rbrace),
+        )
         if decode_err_pos is not None:
             if is_col0_clean:
                 end_pos = _find_truncated_json_span_end(
@@ -1738,6 +1779,8 @@ def _scan_embedded_json_dicts(
     pos = 0
     n = len(text)
     failed = 0
+    first_nl = text.find("\n", 0)
+    cur_line_end = n if first_nl == -1 else first_nl
     while pos < n and failed < max_failed_attempts:
         brace_pos = text.find("{", pos)
         if brace_pos == -1:
@@ -1745,9 +1788,13 @@ def _scan_embedded_json_dicts(
         if not _can_start_json_container(text, brace_pos):
             pos = brace_pos + 1
             continue
-        try:
-            obj, end_pos = decoder.raw_decode(text, brace_pos)
-        except json.JSONDecodeError:
+        if brace_pos > cur_line_end:
+            nl_b = text.find("\n", brace_pos)
+            cur_line_end = n if nl_b == -1 else nl_b
+        obj, end_pos, err_b = _raw_decode_linear(
+            decoder, text, brace_pos, cur_line_end, has_line_close=False
+        )
+        if err_b is not None:
             failed += 1
             pos = brace_pos + 1
             continue
@@ -1769,16 +1816,36 @@ def _scan_embedded_json_containers(
     n = len(text)
     failed_braces = 0
     failed_brackets = 0
+    brace_pos = text.find("{", 0)
+    if brace_pos == -1:
+        brace_pos = n
+    bracket_pos = text.find("[", 0)
+    if bracket_pos == -1:
+        bracket_pos = n
+    first_nl = text.find("\n", 0)
+    cur_line_end = n if first_nl == -1 else first_nl
     while pos < n:
-        brace_pos = (
-            text.find("{", pos) if failed_braces < max_failed_attempts else -1
-        )
-        bracket_pos = (
-            text.find("[", pos) if failed_brackets < max_failed_attempts else -1
-        )
-        if brace_pos == -1 and bracket_pos == -1:
+        if brace_pos < pos:
+            if failed_braces < max_failed_attempts:
+                brace_pos = text.find("{", pos)
+                if brace_pos == -1:
+                    brace_pos = n
+            else:
+                brace_pos = n
+        elif failed_braces >= max_failed_attempts:
+            brace_pos = n
+        if bracket_pos < pos:
+            if failed_brackets < max_failed_attempts:
+                bracket_pos = text.find("[", pos)
+                if bracket_pos == -1:
+                    bracket_pos = n
+            else:
+                bracket_pos = n
+        elif failed_brackets >= max_failed_attempts:
+            bracket_pos = n
+        if brace_pos == n and bracket_pos == n:
             break
-        if brace_pos == -1 or (bracket_pos != -1 and bracket_pos < brace_pos):
+        if bracket_pos < brace_pos:
             cand_pos = bracket_pos
             is_bracket = True
         else:
@@ -1787,9 +1854,13 @@ def _scan_embedded_json_containers(
         if not _can_start_json_container(text, cand_pos):
             pos = cand_pos + 1
             continue
-        try:
-            obj, end_pos = decoder.raw_decode(text, cand_pos)
-        except json.JSONDecodeError:
+        if cand_pos > cur_line_end:
+            nl_c = text.find("\n", cand_pos)
+            cur_line_end = n if nl_c == -1 else nl_c
+        obj, end_pos, err_c = _raw_decode_linear(
+            decoder, text, cand_pos, cur_line_end, has_line_close=False
+        )
+        if err_c is not None:
             if is_bracket:
                 failed_brackets += 1
             else:
@@ -2530,9 +2601,15 @@ def _scan_agy_error_blocks(
                     pos = closed_b
                     continue
                 if _can_start_json_container(text, bracket_pos):
-                    try:
-                        arr_obj, arr_end = decoder.raw_decode(text, bracket_pos)
-                    except (json.JSONDecodeError, RecursionError):
+                    nl_arr_eb = text.find("\n", bracket_pos)
+                    arr_obj, arr_end, arr_err_eb = _raw_decode_linear(
+                        decoder,
+                        text,
+                        bracket_pos,
+                        n if nl_arr_eb == -1 else nl_arr_eb,
+                        has_line_close=False,
+                    )
+                    if arr_err_eb is not None:
                         failed_brackets += 1
                         pos = bracket_pos + 1
                         continue
@@ -2567,38 +2644,15 @@ def _scan_agy_error_blocks(
             ):
                 pos = brace_pos + 1
                 continue
-            obj_b: Any = None
-            end_pos_b = -1
-            err_b_pos: int | None = None
-            if clean_trunc_prefix and brace_pos < cur_line_last_rbrace:
-                line_seg_b = text[brace_pos:line_end_b]
-                try:
-                    obj_b, rel_end_b = decoder.raw_decode(line_seg_b, 0)
-                    end_pos_b = brace_pos + rel_end_b
-                except (json.JSONDecodeError, RecursionError) as exc_ln_b:
-                    if (
-                        isinstance(exc_ln_b, json.JSONDecodeError)
-                        and exc_ln_b.pos < len(line_seg_b)
-                    ):
-                        err_b_pos = brace_pos + exc_ln_b.pos
-                    else:
-                        try:
-                            obj_b, end_pos_b = decoder.raw_decode(text, brace_pos)
-                        except (json.JSONDecodeError, RecursionError) as exc_b:
-                            err_b_pos = (
-                                exc_b.pos
-                                if isinstance(exc_b, json.JSONDecodeError)
-                                else brace_pos
-                            )
-            else:
-                try:
-                    obj_b, end_pos_b = decoder.raw_decode(text, brace_pos)
-                except (json.JSONDecodeError, RecursionError) as exc_b:
-                    err_b_pos = (
-                        exc_b.pos
-                        if isinstance(exc_b, json.JSONDecodeError)
-                        else brace_pos
-                    )
+            obj_b, end_pos_b, err_b_pos = _raw_decode_linear(
+                decoder,
+                text,
+                brace_pos,
+                line_end_b,
+                has_line_close=(
+                    clean_trunc_prefix and brace_pos < cur_line_last_rbrace
+                ),
+            )
             if err_b_pos is not None:
                 if (
                     clean_trunc_prefix
@@ -2987,6 +3041,92 @@ def _normalize_err_meta(raw: Any, *, depth: int = 0) -> dict[str, Any] | None:
     return merged
 
 
+_JSON_STR_ESC_MAP: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_truncated_json_str(raw_quoted_tail: str) -> str:
+    """Decode JSON string escapes from a truncated `\"...` tail without crashing on trailing partial escapes."""
+    s = raw_quoted_tail[1:] if raw_quoted_tail.startswith('"') else raw_quoted_tail
+    if "\\" not in s:
+        return s
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        nxt = s[i + 1]
+        if nxt in _JSON_STR_ESC_MAP:
+            out.append(_JSON_STR_ESC_MAP[nxt])
+            i += 2
+        elif nxt == "u" and i + 6 <= n:
+            hx = s[i + 2 : i + 6]
+            try:
+                out.append(chr(int(hx, 16)))
+                i += 6
+            except ValueError:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out)
+
+
+def _truncated_array_has_signal(
+    arr_body: str, signal: str, *, depth: int = 0
+) -> bool:
+    """Return True iff *signal* appears in diagnostic fields of elements inside an unclosed JSON `[...` array."""
+    if depth > _MAX_DIAG_DEPTH or not arr_body or signal not in arr_body.lower():
+        return False
+    s = arr_body.strip()
+    if not s.startswith("["):
+        return False
+    decoder = json.JSONDecoder()
+    i = 1
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in " \t\r\n,":
+            i += 1
+        if i >= n or s[i] == "]":
+            break
+        try:
+            elem, next_i = decoder.raw_decode(s, i)
+        except (json.JSONDecodeError, RecursionError):
+            rem = s[i:].strip()
+            if rem.startswith("{"):
+                return _truncated_diag_has_signal(rem, signal, depth=depth + 1)
+            if rem.startswith("["):
+                return _truncated_array_has_signal(rem, signal, depth=depth + 1)
+            if rem.startswith('"'):
+                inner = _unescape_truncated_json_str(rem)
+                if signal == "print_timeout":
+                    return _text_has_actionable_print_timeout(inner, depth=depth + 1)
+                return _text_has_actionable_deadline_exceeded(inner, depth=depth + 1)
+            return signal in rem.lower()
+        if signal == "print_timeout":
+            if _val_has_print_timeout(elem, depth=depth + 1):
+                return True
+        elif _val_has_deadline_exceeded(elem, depth=depth + 1):
+            return True
+        i = next_i
+    return False
+
+
 def _truncated_diag_has_signal(
     body: str, signal: str, *, depth: int = 0
 ) -> bool:
@@ -2998,10 +3138,29 @@ def _truncated_diag_has_signal(
     fields, trunc_key, trunc_tail = _parse_truncated_json_root_fields_with_tail(body)
     if not fields:
         return False
+    ev_low = ""
     if "event" in fields:
         ev = fields["event"]
         if not isinstance(ev, str) or ev.strip().lower() not in ("error", "result"):
             return False
+        ev_low = ev.strip().lower()
+    if ev_low == "result":
+        res_val = fields.get("result")
+        if isinstance(res_val, dict):
+            if signal == "print_timeout":
+                if _val_has_print_timeout(res_val, depth=depth + 1):
+                    return True
+            elif _val_has_deadline_exceeded(res_val, depth=depth + 1):
+                return True
+        elif (
+            trunc_key == "result"
+            and trunc_tail
+            and signal in trunc_tail.lower()
+            and trunc_tail.strip().startswith("{")
+        ):
+            return _truncated_diag_has_signal(
+                trunc_tail.strip(), signal, depth=depth + 1
+            )
     status_val = fields.get("status")
     status_up = status_val.strip().upper() if isinstance(status_val, str) else ""
     if status_up in ("WARNING", "WARN") and not _has_non_benign_finish_reason(fields):
@@ -3019,7 +3178,7 @@ def _truncated_diag_has_signal(
             if signal == "print_timeout":
                 if _val_has_print_timeout(san, depth=depth + 1):
                     return True
-            elif signal in json.dumps(san).lower():
+            elif _val_has_deadline_exceeded(san, depth=depth + 1):
                 return True
     if (
         trunc_key in _PRINT_TIMEOUT_DIAG_KEYS
@@ -3029,27 +3188,33 @@ def _truncated_diag_has_signal(
         tail_s = trunc_tail.strip()
         if tail_s.startswith("{"):
             return _truncated_diag_has_signal(tail_s, signal, depth=depth + 1)
+        if tail_s.startswith("["):
+            return _truncated_array_has_signal(tail_s, signal, depth=depth + 1)
         if tail_s.startswith('"'):
-            inner = tail_s[1:]
+            inner = _unescape_truncated_json_str(tail_s)
             if signal == "print_timeout":
                 return _text_has_actionable_print_timeout(inner, depth=depth + 1)
             return _text_has_actionable_deadline_exceeded(inner, depth=depth + 1)
-        if not tail_s.startswith("["):
-            return signal in tail_s.lower()
+        return signal in tail_s.lower()
     return False
 
 
 def _extract_truncated_json_error_diag(
     raw: str,
+    *,
+    depth: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
     """Extract sanitized `(err_meta, diag_json)` from a truncated JSON error fragment without leaking `response` or unrelated keys."""
     if (
-        not _is_unclosed_brace_fragment(raw)
+        depth > _MAX_DIAG_DEPTH
+        or not _is_unclosed_brace_fragment(raw)
         or _is_truncated_non_error_json_log(raw)
         or _is_truncated_response_json(raw)
     ):
         return None, ""
-    root_fields = _parse_truncated_json_root_fields(raw)
+    root_fields, trunc_key, trunc_tail = _parse_truncated_json_root_fields_with_tail(
+        raw
+    )
     if not root_fields:
         return None, ""
     ev_raw = root_fields.get("event")
@@ -3065,6 +3230,14 @@ def _extract_truncated_json_error_diag(
                 )
                 if res_meta is not None or res_diag:
                     return res_meta, res_diag
+            elif (
+                res_val is _TRUNCATED_UNPARSED
+                and trunc_key == "result"
+                and trunc_tail.strip().startswith("{")
+            ):
+                return _extract_truncated_json_error_diag(
+                    trunc_tail.strip(), depth=depth + 1
+                )
             return None, ""
         if ev_low != "error":
             return None, ""
@@ -3739,9 +3912,15 @@ def _filter_active_agy_errors(
                     pos = closed_b
                     continue
                 if _can_start_json_container(text, bracket_pos):
-                    try:
-                        arr_obj, arr_end = decoder.raw_decode(text, bracket_pos)
-                    except (json.JSONDecodeError, RecursionError):
+                    nl_arr_fa = text.find("\n", bracket_pos)
+                    arr_obj, arr_end, arr_err_fa = _raw_decode_linear(
+                        decoder,
+                        text,
+                        bracket_pos,
+                        n if nl_arr_fa == -1 else nl_arr_fa,
+                        has_line_close=False,
+                    )
+                    if arr_err_fa is not None:
                         failed_brackets += 1
                         pos = bracket_pos + 1
                         continue
@@ -3776,39 +3955,18 @@ def _filter_active_agy_errors(
             ):
                 pos = brace_pos + 1
                 continue
-            decode_err_pos: int | None = None
-            obj: Any = None
-            end_pos = -1
-            if clean_trunc_prefix and brace_pos < cur_line_last_rbrace:
-                line_seg = text[brace_pos:line_end_b]
-                try:
-                    obj, rel_end = decoder.raw_decode(line_seg, 0)
-                    end_pos = brace_pos + rel_end
-                except (json.JSONDecodeError, RecursionError) as exc_ln:
-                    if (
-                        isinstance(exc_ln, json.JSONDecodeError)
-                        and exc_ln.pos < len(line_seg)
-                    ):
-                        decode_err_pos = brace_pos + exc_ln.pos
-                    else:
-                        try:
-                            obj, end_pos = decoder.raw_decode(text, brace_pos)
-                        except (json.JSONDecodeError, RecursionError) as exc:
-                            decode_err_pos = (
-                                exc.pos
-                                if isinstance(exc, json.JSONDecodeError)
-                                else brace_pos
-                            )
-            else:
-                try:
-                    obj, end_pos = decoder.raw_decode(text, brace_pos)
-                except (json.JSONDecodeError, RecursionError) as exc:
-                    decode_err_pos = (
-                        exc.pos if isinstance(exc, json.JSONDecodeError) else brace_pos
-                    )
-                    if not clean_trunc_prefix:
-                        failed_dirty_braces += 1
+            obj, end_pos, decode_err_pos = _raw_decode_linear(
+                decoder,
+                text,
+                brace_pos,
+                line_end_b,
+                has_line_close=(
+                    clean_trunc_prefix and brace_pos < cur_line_last_rbrace
+                ),
+            )
             if decode_err_pos is not None:
+                if not clean_trunc_prefix:
+                    failed_dirty_braces += 1
                 if (
                     clean_trunc_prefix
                     and _line_brace_close_end(text, brace_pos, line_end_b) == -1
@@ -4245,14 +4403,16 @@ def _classify_with_meta(
     return CliBackendError(err_msg)
 
 
-def _text_has_actionable_print_timeout(text: str, *, depth: int = 0) -> bool:
-    """Return True iff *text* contains `print_timeout` outside warnings and non-diagnostic/response JSON."""
-    if depth > _MAX_DIAG_DEPTH or not text or "print_timeout" not in text.lower():
+def _text_has_actionable_signal(
+    text: str, signal: str, *, depth: int = 0
+) -> bool:
+    """Return True iff *text* contains *signal* (`print_timeout`/`deadline_exceeded`) outside warnings, response, and non-diagnostic JSON."""
+    if depth > _MAX_DIAG_DEPTH or not text or signal not in text.lower():
         return False
     cleaned = _strip_non_error_log_text(
         text, depth=depth + 1, strip_response_keys=True
     )
-    if not cleaned or "print_timeout" not in cleaned.lower():
+    if not cleaned or signal not in cleaned.lower():
         return False
     probe_body = (
         _agy_error_body(cleaned)
@@ -4260,20 +4420,81 @@ def _text_has_actionable_print_timeout(text: str, *, depth: int = 0) -> bool:
         else cleaned
     )
     if _is_unclosed_brace_fragment(probe_body):
-        return _truncated_diag_has_signal(probe_body, "print_timeout", depth=depth + 1)
+        return _truncated_diag_has_signal(probe_body, signal, depth=depth + 1)
     if "{" in cleaned or "[" in cleaned:
         containers = _scan_embedded_json_containers(cleaned)
         if containers:
             rem: list[str] = []
             cur = 0
             for c_start, c_end, c_obj in containers:
-                if _val_has_print_timeout(c_obj, depth=depth + 1):
+                if signal == "print_timeout":
+                    if _val_has_print_timeout(c_obj, depth=depth + 1):
+                        return True
+                elif _val_has_deadline_exceeded(c_obj, depth=depth + 1):
                     return True
                 rem.append(cleaned[cur:c_start])
                 cur = c_end
             rem.append(cleaned[cur:])
             cleaned = "".join(rem)
-    return "print_timeout" in cleaned.lower()
+    if "{" in cleaned and signal in cleaned.lower():
+        # Handle prefixed, bracket-tagged, or multi-line unclosed JSON fragments (e.g.
+        # `Request body: {"prompt": "print_timeout` or `[worker=1] AGY_ERROR: {"response": "print_timeout`).
+        rem_parts: list[str] = []
+        pos = 0
+        n_c = len(cleaned)
+        failed_unclosed_probes = 0
+        while pos < n_c:
+            b_idx = cleaned.find("{", pos)
+            if b_idx == -1 or failed_unclosed_probes >= 16:
+                rem_parts.append(cleaned[pos:])
+                break
+            if not _can_start_json_container(cleaned, b_idx):
+                rem_parts.append(cleaned[pos : b_idx + 1])
+                pos = b_idx + 1
+                continue
+            # Fast O(1) reject before scanning line: truncated JSON object must open with `{"..."`.
+            j_k = b_idx + 1
+            while j_k < n_c and cleaned[j_k] in " \t\r\n":
+                j_k += 1
+            if j_k >= n_c or cleaned[j_k] != '"':
+                rem_parts.append(cleaned[pos : b_idx + 1])
+                pos = b_idx + 1
+                continue
+            nl_end = cleaned.find("\n", b_idx)
+            line_frag = cleaned[b_idx : (n_c if nl_end == -1 else nl_end)]
+            if _is_unclosed_brace_fragment(line_frag):
+                # Span runs until next col-0 `AGY_ERROR:` or EOF (preserving multiline truncated JSON).
+                frag_end = n_c
+                if nl_end != -1:
+                    scan_l = nl_end + 1
+                    while scan_l < n_c:
+                        next_l = cleaned.find("\n", scan_l)
+                        le = n_c if next_l == -1 else next_l
+                        if _LINE_AGY_ERROR_RE.match(cleaned[scan_l:le]):
+                            frag_end = scan_l - 1
+                            break
+                        if next_l == -1:
+                            break
+                        scan_l = next_l + 1
+                frag = cleaned[b_idx:frag_end]
+                if _parse_truncated_json_root_fields(frag):
+                    if _truncated_diag_has_signal(frag, signal, depth=depth + 1):
+                        return True
+                    rem_parts.append(cleaned[pos:b_idx])
+                    pos = frag_end
+                    continue
+                failed_unclosed_probes += 1
+            else:
+                failed_unclosed_probes += 1
+            rem_parts.append(cleaned[pos : b_idx + 1])
+            pos = b_idx + 1
+        cleaned = "".join(rem_parts)
+    return signal in cleaned.lower()
+
+
+def _text_has_actionable_print_timeout(text: str, *, depth: int = 0) -> bool:
+    """Return True iff *text* contains `print_timeout` outside warnings and non-diagnostic/response JSON."""
+    return _text_has_actionable_signal(text, "print_timeout", depth=depth)
 
 
 def _val_has_deadline_exceeded(val: Any, *, depth: int = 0) -> bool:
@@ -4296,35 +4517,7 @@ def _val_has_deadline_exceeded(val: Any, *, depth: int = 0) -> bool:
 
 def _text_has_actionable_deadline_exceeded(text: str, *, depth: int = 0) -> bool:
     """Return True iff *text* contains `deadline_exceeded` outside warnings and non-diagnostic/response JSON."""
-    if depth > _MAX_DIAG_DEPTH or not text or "deadline_exceeded" not in text.lower():
-        return False
-    cleaned = _strip_non_error_log_text(
-        text, depth=depth + 1, strip_response_keys=True
-    )
-    if not cleaned or "deadline_exceeded" not in cleaned.lower():
-        return False
-    probe_body = (
-        _agy_error_body(cleaned)
-        if _AGY_ERROR_PREFIX_RE.match(cleaned) is not None
-        else cleaned
-    )
-    if _is_unclosed_brace_fragment(probe_body):
-        return _truncated_diag_has_signal(
-            probe_body, "deadline_exceeded", depth=depth + 1
-        )
-    if "{" in cleaned or "[" in cleaned:
-        containers = _scan_embedded_json_containers(cleaned)
-        if containers:
-            rem: list[str] = []
-            cur = 0
-            for c_start, c_end, c_obj in containers:
-                if _val_has_deadline_exceeded(c_obj, depth=depth + 1):
-                    return True
-                rem.append(cleaned[cur:c_start])
-                cur = c_end
-            rem.append(cleaned[cur:])
-            cleaned = "".join(rem)
-    return "deadline_exceeded" in cleaned.lower()
+    return _text_has_actionable_signal(text, "deadline_exceeded", depth=depth)
 
 
 def _has_print_timeout_signal(

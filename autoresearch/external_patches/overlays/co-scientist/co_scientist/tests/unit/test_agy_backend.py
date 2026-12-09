@@ -6569,10 +6569,146 @@ def test_r19_agy_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
                 capture_dir=cap_txt,
             ),
         ),
+        (
+            "R19_alternating_broken_ok_tokens",
+            1000,
+            4000,
+            lambda n: agy_mod._scan_agy_tokens(('{"broken": 1\n{"ok": 1}\n') * n),
+        ),
+        (
+            "R19_alternating_broken_ok_error_blocks",
+            1000,
+            4000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                ('{"broken": 1\n{"ok": 1}\n') * n + "AGY_ERROR: HTTP 503\n"
+            ),
+        ),
+        (
+            "R19_alternating_broken_err_filter_active",
+            1000,
+            4000,
+            lambda n: agy_mod._filter_active_agy_errors(
+                ('{"broken": 1\n{"status":"ERROR","code":400}\n') * n
+                + "AGY_ERROR: HTTP 503\n",
+                None,
+            ),
+        ),
+        (
+            "R19_alternating_truncated_array_ok",
+            1000,
+            4000,
+            lambda n: agy_mod._scan_agy_tokens(('[\n  "x": bad\n{"ok": 1}\n') * n),
+        ),
+        (
+            "R19_nested_valid_multiline_in_truncated",
+            100,
+            400,
+            lambda n: agy_mod._scan_agy_tokens(
+                '{"broken": 1\n'
+                + ('{"a": "' + "x" * 200 + '", "b":\n') * n
+                + "1"
+                + "}\n" * n,
+                stop_on_valid_col0_json=False,
+            ),
+        ),
+        (
+            "R19_embedded_containers_dirty_braces_no_bracket",
+            1000,
+            4000,
+            lambda n: agy_mod._text_has_actionable_print_timeout(
+                ("x {not_json " * n) + " print_timeout\n"
+            ),
+        ),
     ]
     for lbl, n1, n2, fn in r19_scaling:
         t1 = _min_ms(fn, n1)
         t4 = _min_ms(fn, n2)
         assert t4 / max(t1, 0.5) < 6.0 and t4 < 100.0, (
             f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )
+
+    # Round 19 review regressions: truncated escaped msg prompt, truncated details array,
+    # truncated event:result error envelope, and prefixed/multi-line truncated prompt/response.
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"code": 429, "msg": "Request body: {\\"prompt\\":\\"print_timeout\\"',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    with pytest.raises(CliBackendError) as exc_det_arr:
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: {"code": 503, "details": [{"reason": "print_timeout", "msg": "cut',
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_det_arr.value, CliRetryableError)
+    assert (
+        agy_mod._truncated_diag_has_signal(
+            '{"code": 500, "details": [{"reason": "deadline_exceeded", "msg": "cut',
+            "deadline_exceeded",
+        )
+        is True
+    )
+    with pytest.raises(CliBackendError) as exc_tr_res_1:
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"error","code":429,"message":"rate limit"}\n'
+                '{"event":"result","result":{"status":"ERROR","code":401,"message":"interrupted'
+            ),
+            stderr="",
+            returncode=1,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_tr_res_1.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_tr_res_0:
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n'
+                '{"event":"result","result":{"status":"ERROR","code":401,"message":"interrupted'
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        )
+    assert not isinstance(exc_tr_res_0.value, CliRetryableError)
+    assert (
+        provider.parse_outcome(
+            stdout=(
+                '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n'
+                '{"event":"result","result":{"status":"SUCCESS","response":"cut'
+            ),
+            stderr="",
+            returncode=0,
+            capture_dir=cap_txt,
+        ).text
+        == "ok"
+    )
+    assert (
+        agy_mod._truncated_diag_has_signal(
+            '{"event":"result","result":{"status":"ERROR","reason":"print_timeout","message":"cut',
+            "print_timeout",
+        )
+        is True
+    )
+    for benign_trunc in (
+        '[worker=1] AGY_ERROR: {"response": "print_timeout',
+        'Request body: {"prompt": "print_timeout',
+        'AGY_ERROR: HTTP 429\nAGY_ERROR: {"response": "print_timeout',
+        '{"code": 429, "msg": "rate limit"}\n{"response": "print_timeout',
+    ):
+        assert agy_mod._text_has_actionable_print_timeout(benign_trunc) is False
+        assert (
+            agy_mod._text_has_actionable_deadline_exceeded(
+                benign_trunc.replace("print_timeout", "deadline_exceeded")
+            )
+            is False
+        )
+    with pytest.raises(CliRetryableError):
+        provider.parse_outcome(
+            stdout="",
+            stderr='AGY_ERROR: HTTP 429\nRequest body: {"prompt": "print_timeout',
+            returncode=1,
+            capture_dir=cap_txt,
         )
