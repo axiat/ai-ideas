@@ -15187,3 +15187,348 @@ def test_r21_colab_remediation_and_scaling_gates(
         assert [c[0] for c in chunk_calls] == ["upload"]
     finally:
         sb_b7_ch._finalizer.detach()
+
+
+def test_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
+    """R22 pragmatic P1 regressions: P1-R1, P1-R3, P1-R4, P1-B2, P1-B4..P1-B9."""
+    import io
+    import logging
+    import subprocess
+
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.experiment.colab_cli_sandbox import (
+        _SessionLostDuringBootstrapError,
+        _combine_colab_diag,
+        _redact_colab_secrets,
+    )
+
+    def _render_r22(renderable: object, width: int) -> str:
+        buf = io.StringIO()
+        Console(
+            file=buf, width=width, force_terminal=False, color_system=None
+        ).print(renderable)
+        return buf.getvalue()
+
+    fake_bin = tmp_path / "fake_colab_r22"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    # ------------------------------------------------------------------
+    # P1-R1: Timeout reconciliation preserves `pre_state_eps` across all 3 paths
+    # ------------------------------------------------------------------
+    sf_r1 = tmp_path / "r22_r1_sessions.json"
+    sb_r1 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_r1),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r22_r1",
+    )
+    try:
+        stopped_r1: list[str] = []
+        sb_r1._stop_session_checked = lambda s, **_kw: (  # type: ignore[method-assign]
+            stopped_r1.append(s),
+            True,
+        )[1]
+
+        # (a) `pre_entries=[]`, `pre_state_eps={"m-existing"}`, owned post-check
+        sb_r1._list_session_entries = lambda **_kw: [("trial", "m-existing", "T4")]  # type: ignore[method-assign]
+        assert (
+            sb_r1._reconcile_timed_out_allocation_unlocked(
+                "trial", [], pre_state_eps={"m-existing"}
+            )
+            is False
+        )
+        assert stopped_r1 == []
+
+        # (b) `pre_entries=None`, rotated session name, `pre_state_eps={"m-existing"}`
+        sb_r1._list_session_entries = lambda **_kw: [("rc-rotated", "m-existing", "T4")]  # type: ignore[method-assign]
+        assert (
+            sb_r1._reconcile_timed_out_allocation_unlocked(
+                "rc-rotated", None, pre_state_eps={"m-existing"}
+            )
+            is False
+        )
+        assert stopped_r1 == []
+
+        # (c) orphan post-check `[("?", "m-existing", "T4")]` must not log `m-existing` as new orphan
+        sb_r1._list_session_entries = lambda **_kw: [("?", "m-existing", "T4")]  # type: ignore[method-assign]
+        orphan_msgs: list[str] = []
+
+        class _CapHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                orphan_msgs.append(record.getMessage())
+
+        cap_h = _CapHandler()
+        sb_logger = logging.getLogger("researchclaw.experiment.colab_cli_sandbox")
+        sb_logger.addHandler(cap_h)
+        try:
+            assert (
+                sb_r1._reconcile_timed_out_allocation_unlocked(
+                    "trial", [], pre_state_eps={"m-existing"}
+                )
+                is True
+            )
+        finally:
+            sb_logger.removeHandler(cap_h)
+        assert not any("m-existing" in m for m in orphan_msgs), orphan_msgs
+    finally:
+        sb_r1._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # P1-R3: `#access_token=` URL in Rich SQUARE table preserves next row ML metric
+    # ------------------------------------------------------------------
+    t_r3 = Table(box=box.SQUARE)
+    t_r3.add_column("K")
+    t_r3.add_column("V")
+    t_r3.add_row("oauth", "https://colab.dev/cb#access_token=sample")
+    t_r3.add_row("accuracy", "0.9437")
+    out_r3 = _redact_colab_secrets(_render_r22(t_r3, 65))
+    assert "sample" not in out_r3 and "0.9437" in out_r3, out_r3
+
+    # ------------------------------------------------------------------
+    # P1-R4: Borderless Rich table preserves rightmost column when `occupied[table_w - 1]` is True
+    # ------------------------------------------------------------------
+    for bstyle in (box.SIMPLE, box.SIMPLE_HEAD, box.HORIZONTALS):
+        for width in (30, 34):
+            t_r4 = Table(box=bstyle)
+            t_r4.add_column("K")
+            t_r4.add_column("V")
+            t_r4.add_row(
+                "hdr", "X-Goog-Colab-Token: tok_11111222223333344444_TAIL_SECRET"
+            )
+            raw_r4 = "\n".join(ln.rstrip() for ln in _render_r22(t_r4, width).splitlines())
+            out_r4 = _redact_colab_secrets(raw_r4)
+            assert (
+                "TAIL_SECRET" not in out_r4
+                and "444_TAIL_SECRET" not in out_r4
+                and "1111122222" not in out_r4
+            ), (bstyle, width, out_r4)
+
+    # ------------------------------------------------------------------
+    # P1-B2: Binding verifier captures immutable snapshot under `_session_lock`
+    # ------------------------------------------------------------------
+    sf_b2 = tmp_path / "r22_b2_sessions.json"
+    sf_b2.write_text(json.dumps({"trial": {"endpoint": "m-old"}}), encoding="utf-8")
+    sb_b2 = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b2),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r22_b2",
+    )
+    try:
+        sb_b2._active_session = "trial"
+        sb_b2._owns_session = True
+        sb_b2._session_endpoints["trial"] = "m-old"
+        sb_b2._record_bootstrap_ep_in_file("trial", True)
+        verifier_b2 = sb_b2._make_binding_verifier("trial")
+        verifier_b2()
+
+        # Reacquire `trial` as `m-new`: verifier MUST fail closed even though live map and state file agree.
+        sb_b2._active_session = None
+        sb_b2._active_session = "trial"
+        sb_b2._session_endpoints["trial"] = "m-new"
+        sf_b2.write_text(json.dumps({"trial": {"endpoint": "m-new"}}), encoding="utf-8")
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            verifier_b2()
+
+        # Flipping `_ephemeral_state_file` after snapshot MUST also fail closed.
+        verifier_b2_eph = sb_b2._make_binding_verifier("trial")
+        verifier_b2_eph()
+        sb_b2._ephemeral_state_file = True
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            verifier_b2_eph()
+    finally:
+        sb_b2._finalizer.detach()
+
+    # P1-B2 end-to-end: `_execute_staged_dir` catches session close/reacquire between upload and exec.
+    sf_b2_e2e = tmp_path / "r22_b2_e2e.json"
+    sf_b2_e2e.write_text(json.dumps({"trial": {"endpoint": "m-old"}}), encoding="utf-8")
+    sb_b2_e2e = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b2_e2e),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r22_b2_e2e",
+    )
+    stage_b2 = tmp_path / "stage_b2"
+    stage_b2.mkdir()
+    (stage_b2 / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    b2_calls: list[list[str]] = []
+    rebound_once = {"done": False}
+
+    def _run_b2_e2e(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        b2_calls.append(list(sub_args))
+        if sub_args and sub_args[0] == "upload":
+            if not rebound_once["done"]:
+                rebound_once["done"] = True
+                # Simulate another caller closing `trial` (`m-old`) and reacquiring `trial` as `m-new`.
+                sb_b2_e2e._active_session = None
+                sb_b2_e2e._active_session = "trial"
+                sb_b2_e2e._session_endpoints["trial"] = "m-new"
+                sf_b2_e2e.write_text(
+                    json.dumps({"trial": {"endpoint": "m-new"}}), encoding="utf-8"
+                )
+            return subprocess.CompletedProcess(sub_args, 0, "uploaded\n", "")
+        if sub_args and sub_args[0] == "exec":
+            return subprocess.CompletedProcess(
+                sub_args, 0, "__RC_DONE__:0\n", ""
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b2_e2e._active_session = "trial"
+    sb_b2_e2e._owns_session = True
+    sb_b2_e2e._session_setup_done = True
+    sb_b2_e2e._session_endpoints["trial"] = "m-old"
+    sb_b2_e2e._record_bootstrap_ep_in_file("trial", True)
+    sb_b2_e2e._run_colab = _run_b2_e2e  # type: ignore[method-assign]
+    try:
+        sb_b2_e2e._execute_staged_dir(
+            stage_b2,
+            entry_point="main.py",
+            timeout_sec=30,
+            args=None,
+            env_overrides=None,
+        )
+        # Attempt 0 uploaded to m-old, detected rebind before exec (so `exec` MUST NOT follow upload #1).
+        first_up_idx = next(i for i, c in enumerate(b2_calls) if c and c[0] == "upload")
+        assert first_up_idx + 1 >= len(b2_calls) or b2_calls[first_up_idx + 1][0] != "exec", b2_calls
+    finally:
+        sb_b2_e2e._finalizer.detach()
+
+    # ------------------------------------------------------------------
+    # P1-B4: `_combine_colab_diag` redacts raw streams before stripping indentation
+    # ------------------------------------------------------------------
+    t_b4 = Table(box=box.SIMPLE)
+    t_b4.add_column("K")
+    t_b4.add_column("V")
+    t_b4.add_row("hdr", "Authorization: Bearer ya29.AuditSample1234")
+    raw_b4 = _render_r22(t_b4, 40)
+    assert "ya29.AuditSample1234" not in _combine_colab_diag(raw_b4, "", max_chars=2000)
+    assert "ya29.AuditSample1234" not in _combine_colab_diag("", raw_b4, max_chars=2000)
+
+    # ------------------------------------------------------------------
+    # P1-B5: 3-column Rich SIMPLE table redacts wrapped auth/token while preserving `0.9437`
+    # ------------------------------------------------------------------
+    for hdr_val, sec_tok in (
+        ("Authorization: Bearer ya29.AuditSample1234", "ya29.AuditSample1234"),
+        ("X-Goog-Colab-Token: tok_1111122222_TAIL_SECRET", "TAIL_SECRET"),
+    ):
+        t_b5 = Table(box=box.SIMPLE)
+        t_b5.add_column("Epoch")
+        t_b5.add_column("Auth")
+        t_b5.add_column("Loss")
+        t_b5.add_row("1", hdr_val, "0.9437")
+        out_b5 = _redact_colab_secrets(_render_r22(t_b5, 48))
+        assert sec_tok not in out_b5 and "0.9437" in out_b5, (hdr_val, out_b5)
+
+    # ------------------------------------------------------------------
+    # P1-B6: `http.client.HTTPConnection` wire repr (`\r\n`) redacts all headers
+    # ------------------------------------------------------------------
+    wire_b6 = (
+        "send: b'GET /api HTTP/1.1\\r\\nHost: colab.example\\r\\n"
+        "Proxy-Authorization: Basic YWxpY2U6cGFzcw==\\r\\n"
+        "X-Goog-Colab-Token: ya29.AUDIT_SAMPLE\\r\\n"
+        "X-Colab-Runtime-Proxy-Token: rp_SECRET_999\\r\\n"
+        'Authorization: Digest username="u", response="6629fae49393a05397450978507c4ef1"\\r\\n\\r\\n\''
+    )
+    out_b6 = _redact_colab_secrets(wire_b6)
+    for sec_b6 in (
+        "YWxpY2U6cGFzcw==",
+        "ya29.AUDIT_SAMPLE",
+        "rp_SECRET_999",
+        "6629fae49393a05397450978507c4ef1",
+    ):
+        assert sec_b6 not in out_b6, (sec_b6, out_b6)
+
+    # ------------------------------------------------------------------
+    # P1-B7: 2-column Rich `Header | Value` tables across 4 box styles
+    # ------------------------------------------------------------------
+    for bstyle in (box.HEAVY_HEAD, box.SQUARE, box.ROUNDED, box.SIMPLE):
+        t_b7 = Table(box=bstyle)
+        t_b7.add_column("Header")
+        t_b7.add_column("Value")
+        t_b7.add_row("X-Goog-Colab-Token", "ya29.ExampleCredential")
+        t_b7.add_row("X-Colab-Runtime-Proxy-Token", "rp_ProxySecret123")
+        t_b7.add_row(
+            "Authorization", 'Digest username="u", response="abcdef0123456789"'
+        )
+        t_b7.add_row(
+            "Authorization", "Bearer ya29.AAAA_PART1_PART2_LEAKED_SECRET"
+        )
+        t_b7.add_row("Epoch", "1")
+        t_b7.add_row("val_loss", "0.42")
+        out_b7 = _redact_colab_secrets(_render_r22(t_b7, 60))
+        for sec_b7 in (
+            "ya29.ExampleCredential",
+            "rp_ProxySecret123",
+            "abcdef0123456789",
+            "PART1",
+            "PART2_LEAKED_SECRET",
+        ):
+            assert sec_b7 not in out_b7, (bstyle, sec_b7, out_b7)
+        assert "Epoch" in out_b7 and "val_loss" in out_b7 and "0.42" in out_b7, (
+            bstyle,
+            out_b7,
+        )
+
+        # Trailing-colon header name in col 0 MUST NOT corrupt following row label `Epoch`.
+        t_b7_colon = Table(box=bstyle)
+        t_b7_colon.add_column("Header")
+        t_b7_colon.add_column("Value")
+        t_b7_colon.add_row("X-Goog-Colab-Token:", "ya29.ExampleCredential")
+        t_b7_colon.add_row("Epoch", "1")
+        out_b7_c = _redact_colab_secrets(_render_r22(t_b7_colon, 60))
+        assert "ya29.ExampleCredential" not in out_b7_c and "Epoch" in out_b7_c
+
+        # 3-col table with column header named `Authorization` MUST preserve `Loss` header and metric.
+        t_b7_hdr = Table(box=bstyle)
+        t_b7_hdr.add_column("Epoch")
+        t_b7_hdr.add_column("Authorization")
+        t_b7_hdr.add_column("Loss")
+        t_b7_hdr.add_row("1", "Bearer ya29.AuditSample1234", "0.9437")
+        out_b7_h = _redact_colab_secrets(_render_r22(t_b7_hdr, 48))
+        assert (
+            "ya29.AuditSample1234" not in out_b7_h
+            and "Loss" in out_b7_h
+            and "0.9437" in out_b7_h
+        ), (bstyle, out_b7_h)
+
+    # ------------------------------------------------------------------
+    # P1-B8: Rich word-wrapped `Authorization: Basic <base64>` redaction & negative preservation
+    # ------------------------------------------------------------------
+    wrapped_basic = _render_r22("Authorization: Basic YWxpY2U6cGFzc3dvcmQ=", 30)
+    assert wrapped_basic == "Authorization: Basic \nYWxpY2U6cGFzc3dvcmQ=\n"
+    out_b8 = _redact_colab_secrets(wrapped_basic)
+    assert "YWxpY2U6cGFzc3dvcmQ=" not in out_b8 and "[REDACTED]" in out_b8, repr(out_b8)
+    assert (
+        "YWxpY2U6cGFzc3dvcmQ="
+        not in _redact_colab_secrets("Proxy-Authorization: Basic \nYWxpY2U6cGFzc3dvcmQ=\n")
+    )
+    assert (
+        _redact_colab_secrets("Authorization: Basic \n0.9437\n")
+        == "Authorization: Basic \n0.9437\n"
+    )
+    assert (
+        _redact_colab_secrets("Authorization: Basic \nResNet50\n")
+        == "Authorization: Basic \nResNet50\n"
+    )
+
+    # ------------------------------------------------------------------
+    # P1-B9: Single-line OAuth redirect URL `#token=` redacted; non-URL `#token=512` preserved
+    # ------------------------------------------------------------------
+    out_b9 = _redact_colab_secrets(
+        "Redirect: https://app.example/callback#token=sample_OAUTH123"
+    )
+    assert "sample_OAUTH123" not in out_b9 and "#token=[REDACTED]" in out_b9, out_b9
+    assert _redact_colab_secrets("#token=512") == "#token=512"

@@ -663,20 +663,21 @@ _AUTH_PARAM_NON_METRIC = (
 _AUTH_VAL_TOKEN68 = (
     _AUTH_SINGLE_TOKEN + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM_NON_METRIC + r")*"
 )
+_ESC_WS_OR_NON_WORD_LB = r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9_-]))"
 _AUTH_HEADER_RE = re.compile(
-    rf'((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
+    rf'({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
-    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
+    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
-    rf'|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
+    rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
-    rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_TOKEN68_AUTH_SCHEMES}[ \t]+)"
+    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_TOKEN68_AUTH_SCHEMES}[ \t]+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_TOKEN68
-    + rf"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_PARAM_AUTH_SCHEMES}[ \t]+)"
+    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_PARAM_AUTH_SCHEMES}[ \t]+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_KNOWN
-    + r"|((?<![A-Za-z0-9_-])(?:Proxy-)?Authorization[ \t]*[:=][ \t]*)"
+    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*)"
     + rf'(?!{_KNOWN_AUTH_SCHEMES}[ \t]+)(?!["\']|\\")(?!\[REDACTED\])'
     + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
@@ -771,23 +772,23 @@ def _build_keyed_secret_re(
     key_alt: str, *, include_bearer_and_query: bool = False
 ) -> re.Pattern[str]:
     extra_unquoted = (
-        r"|(?<![A-Za-z0-9_-])Bearer\s+"
+        rf"|{_ESC_WS_OR_NON_WORD_LB}Bearer\s+"
         r"|[?&](?:token|access_token|refresh_token|id_token|client_secret)="
         if include_bearer_and_query
         else ""
     )
     return re.compile(
-        rf'((?<![A-Za-z0-9_-])(?:{key_alt})\\{{7}}"\s*[:=]\s*\\{{7}}")'
+        rf'({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})\\{{7}}"\s*[:=]\s*\\{{7}}")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{16})*+\\{15}"|(?:\\{16})++(?=\\{7}")|(?:\\{8})++(?=\\{3}")|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\*"|$|\r|\n)'
-        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})\\{{2,3}}"\s*[:=]\s*\\{{2,3}}")'
+        rf'|({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})\\{{2,3}}"\s*[:=]\s*\\{{2,3}}")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{8})*+\\{7}"|(?:\\{8})++(?=\\{3}")|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\*"|$|\r|\n)'
-        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\")?\s*[:=]\s*\\")'
+        rf'|({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})(?:\\")?\s*[:=]\s*\\")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\++(?![\\"])|(?:\\{4})*+\\{3}"|(?:\\{4})++(?=\\")|(?:\\{2})++(?="))++(?=\\"|"|$|\r|\n)'
-        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})["\']?\s*[:=]\s*")'
+        rf'|({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})["\']?\s*[:=]\s*")'
         r'(?!\[REDACTED\])(?:[^"\\\r\n]++|\\.|\\(?=$|\r|\n))++(?="|$|\r|\n)'
-        rf"|((?<![A-Za-z0-9_-])(?:{key_alt})[\"']?\s*[:=]\s*')"
+        rf"|({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})[\"']?\s*[:=]\s*')"
         r"(?!\[REDACTED\])(?:[^'\\\r\n]++|\\.|\\(?=$|\r|\n))++(?='|$|\r|\n)"
-        rf'|((?<![A-Za-z0-9_-])(?:{key_alt})(?:\\+"|["\'])?\s*[:=]\s*(?!["\']|\\+")'
+        rf'|({_ESC_WS_OR_NON_WORD_LB}(?:{key_alt})(?:\\+"|["\'])?\s*[:=]\s*(?!["\']|\\+")'
         rf"{extra_unquoted})"
         r"(?!\[REDACTED\])(?:[^&\s\"'\\<>)}\],;│┃║╭╰─┏┗━╔╚═|]++|\\+/|\|++(?=[^&\s\"'\\<>)}\],;│┃║╭╰─┏┗━╔╚═|]))++",
         re.IGNORECASE,
@@ -810,6 +811,14 @@ _STANDALONE_BASIC_TOKEN_RE = re.compile(
     r"(?=[A-Za-z0-9+/=]{8,})"
     r"([A-Za-z0-9+/]{6,}={0,2})"
     r"(?![A-Za-z0-9+/=_-])"
+)
+_WRAPPED_AUTH_BASIC_RE = re.compile(
+    rf"({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*Basic[ \t]*(?:\r?\n|\\r\\n|\\n)[ \t]*)"
+    r"(?!\[REDACTED\])"
+    r"(?=[A-Za-z0-9+/=]{8,})"
+    r"([A-Za-z0-9+/]{6,}={0,2})"
+    r"(?![A-Za-z0-9+/=_-])",
+    re.IGNORECASE,
 )
 
 
@@ -1974,11 +1983,15 @@ def _scan_wrapped_query_url_secret_spans(
 
 
 def _redact_wrapped_url_query_secrets(text: str) -> str:
-    """Redact query-string and fragment runtime/OAuth tokens split across line wraps in absolute or relative URLs (O(N))."""
+    """Redact query-string and fragment runtime/OAuth tokens split across line wraps (and single-line URL fragments) in O(N)."""
+    has_nl = ("\n" in text) or ("\\n" in text) if text else False
+    has_single_line_frag = bool(
+        text and "://" in text and "#" in text and "=" in text
+    )
     if (
         not text
         or ("?" not in text and not ("#" in text and "=" in text))
-        or (("\n" not in text) and ("\\n" not in text))
+        or (not has_nl and not has_single_line_frag)
     ):
         return text
     spans: list[tuple[int, int]] = []
@@ -2071,7 +2084,7 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
 
     # Pass 2: Relative URLs (`/...?`) scanned backwards from each `?` with disjoint intervals (O(N)).
     prev_q_floor = 0
-    q_search = 0
+    q_search = 0 if (has_nl and "?" in text) else n
     last_rel_end = -1
     last_rel_frag_pos = -1
     outer_rel_cov: list[tuple[int, int]] = []
@@ -4845,6 +4858,9 @@ def _map_nl_span_to_edits(
                 edits.append(
                     (cs_s, cs_e, "[REDACTED]" if idx_s == len(slices) - 1 else "")
                 )
+    elif repl_mode == "clear":
+        for cs_s, cs_e in slices:
+            edits.append((cs_s, cs_e, ""))
     else:
         for idx_s, (cs_s, cs_e) in enumerate(slices):
             edits.append((cs_s, cs_e, "[REDACTED]" if idx_s == 0 else ""))
@@ -5365,6 +5381,8 @@ def _redact_rich_column_run(
     cell_trail_ws: list[int] | None = None,
     cell_raw_widths: list[int] | None = None,
     base_pad: int = 1,
+    is_borderless: bool = False,
+    matched_hdr_indices: list[int] | None = None,
 ) -> None:
     """Detect and map all 4 credential classes across a contiguous logical Rich column run."""
     if not run_cells:
@@ -5587,7 +5605,7 @@ def _redact_rich_column_run(
     # ------------------------------------------------------------------
     # Detector B: Query / Relative URL tokens (including wrapped before `?` & split scheme)
     # ------------------------------------------------------------------
-    if "?" in nl_text:
+    if "?" in nl_text or ("#" in nl_text and "=" in nl_text):
         q_spans: list[tuple[int, int]] = []
         q_line_cache: dict[int, _WrappedLineIndex] = {}
         q_last_slot: list[_WrappedLineIndex | None] = [None]
@@ -5804,7 +5822,8 @@ def _redact_rich_column_run(
             if m_h is None:
                 break
             hdr_li = bisect.bisect_right(line_starts, m_h.start()) - 1
-            val_pos = m_h.end()
+            raw_hdr_end = m_h.end()
+            val_pos = raw_hdr_end
             scan_h = val_pos
             if val_pos >= n_nl:
                 break
@@ -5827,25 +5846,47 @@ def _redact_rich_column_run(
                         red_start = q_vs + m_sc.end()
                 rem_unwrapped = nl_text[red_start:q_ve].replace("\n", "").strip()
                 if rem_unwrapped and rem_unwrapped != "[REDACTED]":
-                    _map_nl_span_to_edits(
-                        nl_map,
-                        red_start,
-                        q_ve,
-                        edits,
-                        repl_mode="first",
-                        line_ends=line_ends,
-                    )
+                    if matched_hdr_indices is not None:
+                        matched_hdr_indices.append(hdr_li)
+                    if is_borderless and red_start > line_ends[hdr_li]:
+                        edits.append(
+                            (run_cells[hdr_li][1], run_cells[hdr_li][1], " [REDACTED]")
+                        )
+                        _map_nl_span_to_edits(
+                            nl_map,
+                            red_start,
+                            q_ve,
+                            edits,
+                            repl_mode="clear",
+                            line_ends=line_ends,
+                        )
+                    else:
+                        _map_nl_span_to_edits(
+                            nl_map,
+                            red_start,
+                            q_ve,
+                            edits,
+                            repl_mode="first",
+                            line_ends=line_ends,
+                        )
                 scan_h = q_close
                 continue
             # Subcase C2: Unquoted header value (possibly space-wrapped onto next line & mid-token folded)
             has_known_scheme = False
             is_param_scheme = False
+            scheme_end_li = hdr_li
             if is_auth_hdr:
                 m_sc = _RICH_COL_KNOWN_SCHEME_PREFIX_RE.match(nl_text, val_pos)
                 if m_sc is not None:
                     has_known_scheme = True
                     scheme_clean = m_sc.group(0).replace("\n", "").strip().lower()
                     is_param_scheme = scheme_clean not in _RICH_TOKEN68_AUTH_SCHEMES
+                    scheme_end_li = (
+                        bisect.bisect_right(
+                            line_starts, max(raw_hdr_end, m_sc.end() - 1)
+                        )
+                        - 1
+                    )
                     val_pos = m_sc.end()
             if val_pos >= n_nl:
                 break
@@ -5932,14 +5973,48 @@ def _redact_rich_column_run(
                 continue
             unwrapped_hdr_val = nl_text[val_pos:final_end].replace("\n", "").strip()
             if unwrapped_hdr_val and unwrapped_hdr_val != "[REDACTED]":
-                _map_nl_span_to_edits(
-                    nl_map,
-                    val_pos,
-                    final_end,
-                    edits,
-                    repl_mode="first",
-                    line_ends=line_ends,
-                )
+                if matched_hdr_indices is not None:
+                    matched_hdr_indices.append(hdr_li)
+                if is_borderless and li > hdr_li:
+                    if (
+                        has_known_scheme
+                        and scheme_end_li > hdr_li
+                        and raw_hdr_end < line_ends[hdr_li]
+                    ):
+                        _map_nl_span_to_edits(
+                            nl_map,
+                            raw_hdr_end,
+                            final_end,
+                            edits,
+                            repl_mode="first",
+                            line_ends=line_ends,
+                        )
+                    else:
+                        edits.append(
+                            (run_cells[hdr_li][1], run_cells[hdr_li][1], " [REDACTED]")
+                        )
+                        clear_from = (
+                            raw_hdr_end
+                            if (has_known_scheme and scheme_end_li > hdr_li)
+                            else val_pos
+                        )
+                        _map_nl_span_to_edits(
+                            nl_map,
+                            clear_from,
+                            final_end,
+                            edits,
+                            repl_mode="clear",
+                            line_ends=line_ends,
+                        )
+                else:
+                    _map_nl_span_to_edits(
+                        nl_map,
+                        val_pos,
+                        final_end,
+                        edits,
+                        repl_mode="first",
+                        line_ends=line_ends,
+                    )
             scan_h = final_end
 
     # ------------------------------------------------------------------
@@ -6191,6 +6266,40 @@ def _parse_rich_row_cells_any(
     return family, cells
 
 
+_RICH_PAIRED_SECRET_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-goog-colab-token",
+        "x-colab-runtime-proxy-token",
+    }
+)
+_RICH_PAIRED_AUTH_SCHEME_RE = re.compile(
+    rf"^({_KNOWN_AUTH_SCHEMES})(?:[ \t]+|$)",
+    re.IGNORECASE,
+)
+
+
+def _rich_line_first_char(s: str) -> str:
+    """Return the first non-whitespace (optionally JSON-escaped \\uXXXX) char of *s*, else `""`."""
+    st = s.lstrip(" \t")
+    if not st:
+        return ""
+    if st[0] == "\\":
+        low = st[:7].lower()
+        if low.startswith("\\\\u") and len(st) >= 7:
+            try:
+                return chr(int(st[3:7], 16))
+            except ValueError:
+                return st[0]
+        if low.startswith("\\u") and len(st) >= 6:
+            try:
+                return chr(int(st[2:6], 16))
+            except ValueError:
+                return st[0]
+    return st[0]
+
+
 def _process_rich_row_sequence(
     text: str,
     rows: list[tuple[int, int]],
@@ -6204,9 +6313,11 @@ def _process_rich_row_sequence(
     block_cols = 0
     block_family = -1
     block_is_gutter = True
+    block_prev_is_top_border = False
+    prev_line_was_top_border = False
 
-    def _flush_block() -> None:
-        nonlocal block_rows, block_cols, block_family, block_is_gutter
+    def _flush_block(*, next_is_mid_rule: bool = False) -> None:
+        nonlocal block_rows, block_cols, block_family, block_is_gutter, block_prev_is_top_border
         if not block_rows:
             return
         if block_family == 4 and len(block_rows) < 2:
@@ -6214,6 +6325,7 @@ def _process_rich_row_sequence(
             block_cols = 0
             block_family = -1
             block_is_gutter = True
+            block_prev_is_top_border = False
             return
         n_rows = len(block_rows)
         # Single O(R * C) precomputation pass: per-column base padding (handling left, right,
@@ -6328,31 +6440,148 @@ def _process_rich_row_sequence(
             first_empty_to_nonempty[r_idx] = fe
             first_unfilled_wrap_col[r_idx] = fu
 
+        is_borderless_block = block_family == 5
+        paired_key_end_rows: set[tuple[int, int]] = set()
+        paired_redactions: list[tuple[int, int, str, int, int]] = []
+        is_header_row_block = False
+        if n_rows == 1 and block_cols >= 3:
+            if block_prev_is_top_border and next_is_mid_rule:
+                is_header_row_block = True
+            elif escape_level == 0:
+                b0_pos = block_rows[0][0][0]
+                cur_ls = text.rfind("\n", 0, b0_pos) + 1
+                cur_le = text.find("\n", block_rows[0][-1][1])
+                if cur_ls > 0 and cur_le != -1:
+                    prev_ls = text.rfind("\n", 0, cur_ls - 1) + 1
+                    nxt_le = text.find("\n", cur_le + 1)
+                    if nxt_le == -1:
+                        nxt_le = len(text)
+                    if (
+                        _rich_line_first_char(text[prev_ls : cur_ls - 1]) in "┌╭┏╔+"
+                        and _rich_line_first_char(text[cur_le + 1 : nxt_le])
+                        in "├┡╠┠┣╞╟─━═+"
+                    ):
+                        is_header_row_block = True
+        if block_cols >= 2:
+            for c_idx in range(block_cols - 1):
+                if is_header_row_block and c_idx > 0:
+                    continue
+                r_i = 0
+                while r_i < n_rows:
+                    k_txt = block_rows[r_i][c_idx][2]
+                    if not k_txt:
+                        r_i += 1
+                        continue
+                    k_norm = k_txt.rstrip(":").strip().lower()
+                    key_end_r = -1
+                    if k_norm in _RICH_PAIRED_SECRET_HEADERS:
+                        key_end_r = r_i
+                    elif len(k_norm) >= 2 and any(
+                        h.startswith(k_norm) for h in _RICH_PAIRED_SECRET_HEADERS
+                    ):
+                        joined_k = k_txt
+                        k_cur = r_i + 1
+                        while k_cur < n_rows and k_cur < r_i + 5:
+                            if any(block_rows[k_cur][p][2] for p in range(c_idx)):
+                                break
+                            nxt_k = block_rows[k_cur][c_idx][2]
+                            if not nxt_k:
+                                break
+                            prev_cell_k = block_rows[k_cur - 1][c_idx]
+                            prev_pad_k = (
+                                prev_cell_k[5]
+                                if col_is_right_just[c_idx]
+                                else prev_cell_k[3]
+                            )
+                            if not (
+                                prev_cell_k[2].endswith("-")
+                                or (
+                                    prev_cell_k[4] > 0
+                                    and prev_pad_k <= col_base_pads[c_idx]
+                                )
+                            ):
+                                break
+                            joined_k = joined_k + nxt_k
+                            jn = joined_k.rstrip(":").strip().lower()
+                            if jn in _RICH_PAIRED_SECRET_HEADERS:
+                                key_end_r = k_cur
+                                k_norm = jn
+                                break
+                            if not any(
+                                h.startswith(jn) for h in _RICH_PAIRED_SECRET_HEADERS
+                            ):
+                                break
+                            k_cur += 1
+                    if key_end_r == -1:
+                        r_i += 1
+                        continue
+                    # If the key cell ends with `:` and its own column continues on the next row
+                    # while column `c_idx + 1` is blank (e.g. wrapped `X-Goog-Colab-Token:\ntok_...`
+                    # inside a middle `Auth` column), it owns its own wrapped value rather than `c_idx + 1`.
+                    if (
+                        block_rows[key_end_r][c_idx][2].endswith(":")
+                        and key_end_r + 1 < n_rows
+                        and bool(block_rows[key_end_r + 1][c_idx][2])
+                        and not block_rows[key_end_r + 1][c_idx + 1][2]
+                        and not any(block_rows[key_end_r + 1][p][2] for p in range(c_idx))
+                    ):
+                        r_i = key_end_r + 1
+                        continue
+                    val_end_r = key_end_r
+                    r_nxt = key_end_r + 1
+                    while r_nxt < n_rows:
+                        if any(block_rows[r_nxt][p][2] for p in range(c_idx + 1)):
+                            break
+                        if not block_rows[r_nxt][c_idx + 1][2]:
+                            break
+                        val_end_r = r_nxt
+                        r_nxt += 1
+                    paired_key_end_rows.add((key_end_r, c_idx))
+                    paired_redactions.append((r_i, val_end_r, k_norm, c_idx, key_end_r))
+                    r_i = val_end_r + 1
+        col_self_hdr_rows: set[tuple[int, int]] = set()
         for col_idx in range(block_cols):
             c_base_pad = col_base_pads[col_idx]
             c_right_just = col_is_right_just[col_idx]
             run: list[tuple[int, int, str]] = []
+            run_row_indices: list[int] = []
             run_other_nonempty: list[bool] = []
             run_trail_ws: list[int] = []
             run_raw_widths: list[int] = []
+
+            def _flush_col_run(
+                _col_idx: int = col_idx,
+                _base_pad: int = c_base_pad,
+            ) -> None:
+                nonlocal run, run_row_indices, run_other_nonempty, run_trail_ws, run_raw_widths
+                if not run:
+                    return
+                hdr_hits: list[int] = []
+                _redact_rich_column_run(
+                    run,
+                    escape_level=escape_level,
+                    edits=edits,
+                    nonempty_other_col=run_other_nonempty,
+                    cell_trail_ws=run_trail_ws,
+                    cell_raw_widths=run_raw_widths,
+                    base_pad=_base_pad,
+                    is_borderless=is_borderless_block,
+                    matched_hdr_indices=hdr_hits,
+                )
+                for hi in hdr_hits:
+                    if 0 <= hi < len(run_row_indices):
+                        col_self_hdr_rows.add((run_row_indices[hi], _col_idx))
+                run = []
+                run_row_indices = []
+                run_other_nonempty = []
+                run_trail_ws = []
+                run_raw_widths = []
+
             for r_idx, r_cells in enumerate(block_rows):
                 cs, ce, c_txt, c_trail, c_rw, c_lead = r_cells[col_idx]
                 c_pad = c_lead if c_right_just else c_trail
                 if not c_txt:
-                    if run:
-                        _redact_rich_column_run(
-                            run,
-                            escape_level=escape_level,
-                            edits=edits,
-                            nonempty_other_col=run_other_nonempty,
-                            cell_trail_ws=run_trail_ws,
-                            cell_raw_widths=run_raw_widths,
-                            base_pad=c_base_pad,
-                        )
-                        run = []
-                        run_other_nonempty = []
-                        run_trail_ws = []
-                        run_raw_widths = []
+                    _flush_col_run()
                     continue
                 has_other_nonempty = row_nonempty_count[r_idx] > 1
                 if run and col_idx > 0 and r_idx > 0:
@@ -6386,49 +6615,69 @@ def _process_rich_row_sequence(
                         ):
                             starts_new_logical_row = True
                     if starts_new_logical_row:
-                        _redact_rich_column_run(
-                            run,
-                            escape_level=escape_level,
-                            edits=edits,
-                            nonempty_other_col=run_other_nonempty,
-                            cell_trail_ws=run_trail_ws,
-                            cell_raw_widths=run_raw_widths,
-                            base_pad=c_base_pad,
-                        )
-                        run = []
-                        run_other_nonempty = []
-                        run_trail_ws = []
-                        run_raw_widths = []
+                        _flush_col_run()
                 run.append((cs, ce, c_txt))
+                run_row_indices.append(r_idx)
                 run_other_nonempty.append(has_other_nonempty)
                 run_trail_ws.append(c_pad)
                 run_raw_widths.append(c_rw)
-            if run:
-                _redact_rich_column_run(
-                    run,
-                    escape_level=escape_level,
-                    edits=edits,
-                    nonempty_other_col=run_other_nonempty,
-                    cell_trail_ws=run_trail_ws,
-                    cell_raw_widths=run_raw_widths,
-                    base_pad=c_base_pad,
+                if (r_idx, col_idx) in paired_key_end_rows:
+                    _flush_col_run()
+            _flush_col_run()
+        for r_i, val_end_r, k_norm, c_idx, _key_end_r in paired_redactions:
+            if (r_i, c_idx) in col_self_hdr_rows:
+                continue
+            val_cells = [
+                block_rows[rv][c_idx + 1]
+                for rv in range(r_i, val_end_r + 1)
+                if block_rows[rv][c_idx + 1][2]
+            ]
+            if val_cells:
+                first_vs, first_ve, first_vtxt = (
+                    val_cells[0][0],
+                    val_cells[0][1],
+                    val_cells[0][2],
                 )
+                is_auth_pair = k_norm in ("authorization", "proxy-authorization")
+                scheme_prefix = ""
+                if is_auth_pair:
+                    m_vp = _RICH_PAIRED_AUTH_SCHEME_RE.match(first_vtxt)
+                    if m_vp is not None:
+                        scheme_prefix = m_vp.group(1)
+                if scheme_prefix:
+                    rest_first = first_vtxt[len(scheme_prefix) :].lstrip()
+                    if rest_first != "[REDACTED]" or len(val_cells) > 1:
+                        edits.append(
+                            (first_vs, first_ve, f"{scheme_prefix} [REDACTED]")
+                        )
+                        for vc in val_cells[1:]:
+                            edits.append((vc[0], vc[1], ""))
+                elif first_vtxt != "[REDACTED]" or len(val_cells) > 1:
+                    edits.append((first_vs, first_ve, "[REDACTED]"))
+                    for vc in val_cells[1:]:
+                        edits.append((vc[0], vc[1], ""))
         block_rows = []
         block_cols = 0
         block_family = -1
         block_is_gutter = True
+        block_prev_is_top_border = False
 
     if not borderless_only:
         for r_start, r_end in rows:
             row_slice = text[r_start:r_end]
+            first_ch = _rich_line_first_char(row_slice)
+            is_top_border = first_ch in "┌╭┏╔+"
+            is_mid_rule = first_ch in "├┡╠┠┣╞╟─━═+"
             if not _has_rich_box_candidate(row_slice):
-                _flush_block()
+                _flush_block(next_is_mid_rule=is_mid_rule)
+                prev_line_was_top_border = is_top_border
                 continue
             parsed = _parse_rich_row_cells_any(
                 text, r_start, r_end, escape_level=escape_level
             )
             if parsed is None:
-                _flush_block()
+                _flush_block(next_is_mid_rule=is_mid_rule)
+                prev_line_was_top_border = is_top_border
                 continue
             family, cells = parsed
             col0_txt = cells[0][2]
@@ -6465,8 +6714,10 @@ def _process_rich_row_sequence(
                 block_family = family
                 block_cols = len(cells)
                 block_is_gutter = col0_is_gutter_cell
+                block_prev_is_top_border = prev_line_was_top_border
             elif not col0_is_gutter_cell:
                 block_is_gutter = False
+            prev_line_was_top_border = False
             block_rows.append(cells)
         _flush_block()
 
@@ -6545,6 +6796,8 @@ def _process_rich_row_sequence(
                         if off >= table_w or (off - gap_start) >= 2:
                             col_spans.append((c_start, gap_start))
                             break
+                    else:
+                        col_spans.append((c_start, table_w))
                 if len(col_spans) >= 2:
                     padded_spans: list[tuple[int, int]] = []
                     for ci, (cs_col, _ce_col) in enumerate(col_spans):
@@ -7622,12 +7875,18 @@ def _redact_colab_secrets(text: str | None) -> str:
         redacted = _redact_proxy_scheme_urls_in_text(redacted)
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
+    has_nl_for_url = ("\n" in redacted) or ("\\n" in redacted)
     if (
-        "?" in redacted or ("#" in redacted and "=" in redacted)
-    ) and (("\n" in redacted) or ("\\n" in redacted)):
+        has_nl_for_url
+        and ("?" in redacted or ("#" in redacted and "=" in redacted))
+    ) or ("://" in redacted and "#" in redacted and "=" in redacted):
         redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
+    if (
+        (("basic" in redacted.lower()) and (("\n" in redacted) or ("\\n" in redacted)))
+    ):
+        redacted = _WRAPPED_AUTH_BASIC_RE.sub(_replace_standalone_basic_token, redacted)
     return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
 
 
@@ -7778,22 +8037,23 @@ def _decode_timeout_stream(data: str | bytes | None) -> str:
 def _combine_colab_diag(stdout: str | None, stderr: str | None, *, max_chars: int = 400) -> str:
     """Combine non-empty stderr and stdout diagnostics without letting stderr warnings mask stdout errors."""
     out_raw = stdout or ""
-    err_raw = (stderr or "").strip()
-    out_lines: list[str] = []
-    for ln in out_raw.splitlines():
-        lower = ln.lower()
-        if any(tok in lower for tok in _COLAB_UPDATE_BANNER_TOKENS):
-            continue
-        stripped = ln.strip()
-        if stripped:
-            out_lines.append(stripped)
-    out_clean = "\n".join(out_lines).strip()
+    err_raw = stderr or ""
+    out_kept = [
+        ln
+        for ln in out_raw.splitlines()
+        if not any(tok in ln.lower() for tok in _COLAB_UPDATE_BANNER_TOKENS)
+    ]
+    out_redacted = _redact_colab_secrets("\n".join(out_kept))
+    out_clean = "\n".join(
+        ln.strip() for ln in out_redacted.splitlines() if ln.strip()
+    )
+    err_clean = _redact_colab_secrets(err_raw).strip()
     parts: list[str] = []
-    if err_raw:
-        parts.append(err_raw)
-    if out_clean and out_clean not in err_raw:
+    if err_clean:
+        parts.append(err_clean)
+    if out_clean and out_clean not in err_clean:
         parts.append(out_clean)
-    combined = _redact_colab_secrets("\n".join(parts).strip())
+    combined = "\n".join(parts).strip()
     if max_chars > 0 and len(combined) > max_chars:
         return combined[-max_chars:]
     return combined
@@ -9710,9 +9970,12 @@ class ColabCliSandbox:
         ]
         if owned_post:
             ep_candidates = owned_post
-            if pre_entries is not None:
-                pre_pairs = {(name, ep) for name, ep, _hw in pre_entries}
-                pre_eps = {ep for _name, ep, _hw in pre_entries}
+            if pre_entries is not None or pre_eps:
+                pre_pairs = (
+                    {(name, ep) for name, ep, _hw in pre_entries}
+                    if pre_entries is not None
+                    else set()
+                )
                 newly_created = [
                     (name, ep, hw)
                     for name, ep, hw in owned_post
@@ -9727,7 +9990,11 @@ class ColabCliSandbox:
                     )
                     return False
                 ep_candidates = newly_created
-            elif sess_name == self.config.session_name and not self._ephemeral_state_file:
+            if (
+                pre_entries is None
+                and sess_name == self.config.session_name
+                and not self._ephemeral_state_file
+            ):
                 logger.warning(
                     "Timed-out `colab new -s %s` with unavailable pre-snapshot; "
                     "refusing to stop potentially pre-existing named session and rotating session name.",
@@ -9816,7 +10083,7 @@ class ColabCliSandbox:
         if pre_entries is None:
             return True
 
-        pre_all_eps = {ep for _name, ep, _hw in pre_entries}
+        pre_all_eps = set(pre_eps)
         new_orphans = [
             (ep, hw)
             for name, ep, hw in post_entries
@@ -10839,22 +11106,78 @@ class ColabCliSandbox:
     def _make_binding_verifier(
         self, sess_name: str, *, expected_in_file: bool | None = None
     ) -> Callable[[], None]:
-        exp = (
-            bool(getattr(self, "_bootstrap_ep_in_file_map", {}).get(sess_name, False))
-            if expected_in_file is None
-            else bool(expected_in_file)
-        )
+        with self._session_lock:
+            exp = (
+                bool(getattr(self, "_bootstrap_ep_in_file_map", {}).get(sess_name, False))
+                if expected_in_file is None
+                else bool(expected_in_file)
+            )
+            exp_ep = self._session_endpoints.get(sess_name)
+            exp_sf = self._state_file
+            exp_ephemeral = bool(self._ephemeral_state_file)
+            exp_gen = self._session_generation
+            exp_active = self._active_session
         return lambda: self._verify_bootstrap_session_binding(
-            sess_name, expected_in_file=exp
+            sess_name,
+            expected_in_file=exp,
+            expected_ep=exp_ep,
+            expected_state_file=exp_sf,
+            expected_ephemeral=exp_ephemeral,
+            expected_generation=exp_gen,
+            expected_active=exp_active,
         )
 
     def _verify_bootstrap_session_binding(
-        self, sess_name: str, *, expected_in_file: bool = False
+        self,
+        sess_name: str,
+        *,
+        expected_in_file: bool = False,
+        expected_ep: object = _UNSET_STATE,
+        expected_state_file: object = _UNSET_STATE,
+        expected_ephemeral: bool | None = None,
+        expected_generation: int | None = None,
+        expected_active: object = _UNSET_STATE,
     ) -> None:
-        """Verify shared non-ephemeral store still maps *sess_name* to our owned endpoint."""
-        if self._ephemeral_state_file:
+        """Verify immutable session snapshot and shared non-ephemeral store binding."""
+        with self._session_lock:
+            cur_gen = self._session_generation
+            cur_ephemeral = bool(self._ephemeral_state_file)
+            cur_sf = self._state_file
+            live_ep = self._session_endpoints.get(sess_name)
+            cur_active = self._active_session
+        if expected_generation is not None and cur_gen != expected_generation:
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} generation drifted "
+                f"(expected {expected_generation}, found {cur_gen})"
+            )
+        if expected_ephemeral is not None and cur_ephemeral != expected_ephemeral:
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} ephemeral state flag drifted "
+                f"(expected {expected_ephemeral}, found {cur_ephemeral})"
+            )
+        if expected_state_file is not _UNSET_STATE and cur_sf != expected_state_file:
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} state file drifted "
+                f"(expected {expected_state_file!r}, found {cur_sf!r})"
+            )
+        if (
+            expected_active is not _UNSET_STATE
+            and expected_active == sess_name
+            and cur_active != sess_name
+        ):
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} is no longer active "
+                f"(found {cur_active!r})"
+            )
+        owned_ep = live_ep if expected_ep is _UNSET_STATE else expected_ep
+        if expected_ep is not _UNSET_STATE and live_ep != owned_ep:
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} endpoint binding drifted "
+                f"(expected {owned_ep!r}, found {live_ep!r})"
+            )
+        if cur_ephemeral:
             return
-        sf_kind = _classify_state_file_path(self._state_file)
+        sf_kind = _classify_state_file_path(cur_sf)
         if sf_kind == "unreadable":
             raise _SessionLostDuringBootstrapError(
                 f"Colab shared state store for {sess_name!r} is unreadable; "
@@ -10867,9 +11190,8 @@ class ColabCliSandbox:
                     "(expected existing session entry)"
                 )
             return
-        owned_ep = self._session_endpoints.get(sess_name)
-        cur_ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
-        confirmed_absent = _state_file_confirmed_absent(self._state_file, sess_name)
+        cur_ep = _read_session_endpoint_from_state_file(cur_sf, sess_name)
+        confirmed_absent = _state_file_confirmed_absent(cur_sf, sess_name)
         if not owned_ep:
             if cur_ep is not None or not confirmed_absent or expected_in_file:
                 raise _SessionLostDuringBootstrapError(
@@ -10953,9 +11275,7 @@ class ColabCliSandbox:
                     exit_marker="__RC_PKG_EXIT__",
                     remote_timeout_sec=max(60, int(pkg_timeout) - 30),
                 )
-                self._verify_bootstrap_session_binding(
-                    sess_name, expected_in_file=expected_in_file
-                )
+                boot_verify()
                 try:
                     cp_pkg = self._exec_inline_python(
                         sess_name,
@@ -11002,9 +11322,7 @@ class ColabCliSandbox:
                 exit_marker="__RC_SETUP_EXIT__",
                 remote_timeout_sec=max(60, int(setup_timeout) - 30),
             )
-            self._verify_bootstrap_session_binding(
-                sess_name, expected_in_file=expected_in_file
-            )
+            boot_verify()
             try:
                 cp_set = self._exec_inline_python(
                     sess_name,
@@ -11106,6 +11424,7 @@ class ColabCliSandbox:
                             sess_name = self._ensure_session()
                             sess_gen = self._session_generation
                             bound_session = (sess_name, sess_gen)
+                            exec_verify = self._make_binding_verifier(sess_name)
                             if not self.config.reuse_session:
                                 self._ephemeral_busy_session = bound_session
                         except BaseException:
@@ -11150,7 +11469,6 @@ class ColabCliSandbox:
                     getattr(self._upload_file, "__func__", None)
                     is ColabCliSandbox._upload_file
                 )
-                exec_verify = self._make_binding_verifier(sess_name)
                 try:
                     if is_real_upload:
                         cp_up = self._upload_file(

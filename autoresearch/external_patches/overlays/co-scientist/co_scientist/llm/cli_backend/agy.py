@@ -76,6 +76,116 @@ _PLAIN_ERR_STATUS_RE = re.compile(
     r")(?![a-z0-9_])",
     re.I,
 )
+_GO_RPC_ERR_CODE_RE = re.compile(
+    r"(?<![a-z0-9_])rpc[ \t]+error:[ \t]*code[ \t]*=[ \t]*([A-Za-z_]+)",
+    re.I,
+)
+_GO_GRPC_STATUS_NAME_MAP: dict[str, str] = {
+    "deadlineexceeded": "DEADLINE_EXCEEDED",
+    "deadline_exceeded": "DEADLINE_EXCEEDED",
+    "unavailable": "UNAVAILABLE",
+    "resourceexhausted": "RESOURCE_EXHAUSTED",
+    "resource_exhausted": "RESOURCE_EXHAUSTED",
+    "internal": "INTERNAL",
+    "invalidargument": "INVALID_ARGUMENT",
+    "invalid_argument": "INVALID_ARGUMENT",
+    "unauthenticated": "UNAUTHENTICATED",
+    "permissiondenied": "PERMISSION_DENIED",
+    "permission_denied": "PERMISSION_DENIED",
+    "notfound": "NOT_FOUND",
+    "not_found": "NOT_FOUND",
+    "failedprecondition": "FAILED_PRECONDITION",
+    "failed_precondition": "FAILED_PRECONDITION",
+    "unimplemented": "UNIMPLEMENTED",
+}
+_GRPC_INT_STATUS_MAP: dict[int, str] = {
+    3: "INVALID_ARGUMENT",
+    4: "DEADLINE_EXCEEDED",
+    5: "NOT_FOUND",
+    7: "PERMISSION_DENIED",
+    8: "RESOURCE_EXHAUSTED",
+    9: "FAILED_PRECONDITION",
+    12: "UNIMPLEMENTED",
+    13: "INTERNAL",
+    14: "UNAVAILABLE",
+    16: "UNAUTHENTICATED",
+}
+_PRINT_TIMEOUT_PHRASE_RE = re.compile(
+    r"(?<![a-z0-9_])print[ \t]+timeout[ \t]+after\b",
+    re.I,
+)
+_AGY_STDERR_PRINT_TIMEOUT_RE = re.compile(
+    r"(?m)^[ \t]*\[agy\][ \t]+print[ \t]+timeout[ \t]+after\b",
+    re.I,
+)
+_GO_HTTP_TRANSPORT_TRANSIENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:Get|Post|Put|Delete|Patch|Head)[ \t]+"
+    r'(?:"[^"\r\n]+"|\\"[^"\\\r\n]+\\")'
+    r":[ \t]*(?:unexpected[ \t]+)?EOF"
+    r"|dial[ \t]+tcp[46]?(?:[: \t][^\r\n]{1,160})?:[ \t]*i/o[ \t]+timeout"
+    r")(?![A-Za-z0-9_])",
+    re.I,
+)
+
+
+def _extract_go_rpc_status(text: str) -> str:
+    """Return canonical SNAKE_CASE gRPC status from the last `rpc error: code = ...` match, or `""`."""
+    if not text or "rpc" not in text.lower():
+        return ""
+    found = ""
+    for m in _GO_RPC_ERR_CODE_RE.finditer(text):
+        mapped = _GO_GRPC_STATUS_NAME_MAP.get(m.group(1).lower())
+        if mapped:
+            found = mapped
+    return found
+
+
+def _is_transient_err_text(text: str) -> bool:
+    """Return True iff *text* matches shared retry transient heuristics or Go HTTP transport errors."""
+    return bool(text) and (
+        is_transient(text)
+        or _GO_HTTP_TRANSPORT_TRANSIENT_RE.search(text) is not None
+    )
+
+
+def _coerce_int_error_code(val: Any) -> int | None:
+    """Parse an integer HTTP/gRPC error code from int/integral float/numeric str, else None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s.isascii():
+            num_part = s[1:] if s.startswith("+") else s
+            if num_part.isdigit():
+                trimmed = num_part.lstrip("0") or "0"
+                if len(trimmed) <= 4:
+                    return int(trimmed)
+    return None
+
+
+def _apply_native_error_code_fields(target: dict[str, Any]) -> None:
+    """Map native `agy` `(error_code, code_kind)` fields onto canonical `code`/`status`."""
+    ec_int = _coerce_int_error_code(target.get("error_code"))
+    if ec_int is None:
+        return
+    ck = str(target.get("code_kind") or "").strip().lower()
+    if ck == "grpc":
+        mapped_status = _GRPC_INT_STATUS_MAP.get(ec_int)
+        if mapped_status and _norm_err_identity(target.get("status")) in (
+            "",
+            *_GENERIC_WRAPPER_STATUSES,
+        ):
+            target["status"] = mapped_status
+    elif (
+        (ck == "http" and ec_int != 0 and not (200 <= ec_int < 300))
+        or (not ck and 400 <= ec_int <= 599)
+    ) and not _norm_err_code(target.get("code")):
+        target["code"] = ec_int
 _HTTP_CODES_ALT = r"400|401|403|404|422|429|502|503|504|529"
 _HTTP_CODE_WITH_REASON_ALT = (
     r"400(?=(?:\s*:\s*|\s+)(?:bad\s+request|client\s+error)(?![a-z0-9_]))"
@@ -151,6 +261,9 @@ _PRINT_TIMEOUT_DIAG_KEYS: tuple[str, ...] = (
     "details",
     "message",
     "msg",
+    "short_error",
+    "error_code",
+    "code_kind",
 )
 _TRUNCATED_UNPARSED = object()
 _MAX_DIAG_DEPTH = 64
@@ -160,10 +273,13 @@ _ERROR_RESULT_DIAG_KEYS: tuple[str, ...] = (
     "detail",
     "details",
     "code",
+    "error_code",
+    "code_kind",
     "reason",
     "retryable",
     "message",
     "msg",
+    "short_error",
     "finished_reason",
     "finish_reason",
 )
@@ -194,12 +310,12 @@ def _match_bracket_tag_prefix(text: str) -> re.Match[str] | None:
         return None
     return m
 _TRANSIENT_ERR_STATUSES: frozenset[str] = frozenset(
-    {"unavailable", "resource_exhausted", "deadline_exceeded"}
+    {"unavailable", "resource_exhausted", "deadline_exceeded", "internal"}
 )
 _TRANSIENT_ERR_REASONS: frozenset[str] = frozenset(
     {"rate_limit", "quota_exceeded", "overloaded"}
 )
-_TRANSIENT_ERR_CODES: frozenset[str] = frozenset({"429", "502", "503", "504", "529"})
+_TRANSIENT_ERR_CODES: frozenset[str] = frozenset({"429", "500", "502", "503", "504", "529"})
 _TERMINAL_CLIENT_ERR_STATUSES: frozenset[str] = frozenset(
     {
         "invalid_argument",
@@ -259,7 +375,7 @@ def _extract_error_excerpt(text: str, max_chars: int = 400) -> str:
         if len(joined) <= max_chars:
             return joined
         rate_limit_lines = [ln for ln in signal_lines if _RATE_LIMIT_SIGNAL_RE.search(ln)]
-        transient_lines = [ln for ln in signal_lines if is_transient(ln)]
+        transient_lines = [ln for ln in signal_lines if _is_transient_err_text(ln)]
         if rate_limit_lines:
             pick = rate_limit_lines[-1]
         elif transient_lines:
@@ -404,12 +520,15 @@ def _is_agy_result_payload(obj: Any) -> bool:
 _AGY_SPLIT_ERROR_META_KEYS: frozenset[str] = frozenset(
     {
         "code",
+        "error_code",
+        "code_kind",
         "reason",
         "retryable",
         "detail",
         "details",
         "msg",
         "message",
+        "short_error",
         "error",
         "severity",
         "level",
@@ -746,9 +865,15 @@ def _is_truncated_non_error_json_log(body: str) -> bool:
         has_non_err_level = True
     if not has_non_err_level:
         return False
-    if "code" in fields or "status" in fields or "retryable" in fields:
+    if (
+        "code" in fields
+        or "error_code" in fields
+        or "code_kind" in fields
+        or "status" in fields
+        or "retryable" in fields
+    ):
         return False
-    for ek in ("error", "detail", "details"):
+    for ek in ("error", "detail", "details", "short_error"):
         if ek in fields and not _is_benign_truncated_error_val(fields[ek]):
             return False
     for rk in ("reason", "finish_reason", "finished_reason"):
@@ -776,10 +901,11 @@ def _is_truncated_response_json(body: str) -> bool:
             lv = fields[lk]
             if not isinstance(lv, str) or lv.strip().lower() not in _NON_ERROR_LOG_LEVELS:
                 return False
-    if "code" in fields:
-        cv = fields["code"]
-        if cv is _TRUNCATED_UNPARSED or _has_structured_err_code_or_reason({"code": cv}):
-            return False
+    for ck in ("code", "error_code"):
+        if ck in fields:
+            cv = fields[ck]
+            if cv is _TRUNCATED_UNPARSED or _has_structured_err_code_or_reason({ck: cv}):
+                return False
     if "retryable" in fields:
         return False
     status_sv = fields.get("status")
@@ -798,7 +924,7 @@ def _is_truncated_response_json(body: str) -> bool:
                 return False
         elif not _is_benign_truncated_error_val(ev_r):
             return False
-    for mk in ("message", "msg"):
+    for mk in ("message", "msg", "short_error"):
         if mk not in fields:
             continue
         mv_r = fields[mk]
@@ -809,7 +935,7 @@ def _is_truncated_response_json(body: str) -> bool:
                     unesc_m = _unescape_truncated_json_str(tail_l).strip()
                     if unesc_m and (
                         _synthesize_text_err_meta(unesc_m) is not None
-                        or is_transient(unesc_m)
+                        or _is_transient_err_text(unesc_m)
                     ):
                         return False
                 elif tail_l.startswith("{"):
@@ -828,7 +954,10 @@ def _is_truncated_response_json(body: str) -> bool:
         elif (
             isinstance(mv_r, str)
             and mv_r.strip()
-            and (_synthesize_text_err_meta(mv_r) is not None or is_transient(mv_r))
+            and (
+                _synthesize_text_err_meta(mv_r) is not None
+                or _is_transient_err_text(mv_r)
+            )
         ) or (isinstance(mv_r, (dict, list)) and _has_structured_err_detail(mv_r)):
             return False
     if "status" in fields and (
@@ -2223,7 +2352,7 @@ def _is_empty_diag_container(val: Any, *, depth: int = 0) -> bool:
         if not val:
             return True
         for k, v in val.items():
-            if k not in ("error", "detail", "details", "message", "msg"):
+            if k not in ("error", "detail", "details", "message", "msg", "short_error"):
                 return False
             if not _is_empty_diag_container(v, depth=depth + 1):
                 return False
@@ -2667,7 +2796,16 @@ def _sanitize_diag_tree(
             return None, True, True
         has_fatal_outer = _has_non_benign_finish_reason(val)
         if not has_fatal_outer:
-            for fk in ("status", "code", "reason", "retryable", "level", "severity"):
+            for fk in (
+                "status",
+                "code",
+                "error_code",
+                "code_kind",
+                "reason",
+                "retryable",
+                "level",
+                "severity",
+            ):
                 fv = val.get(fk)
                 if fv is not None and (not isinstance(fv, str) or fv.strip() != ""):
                     has_fatal_outer = True
@@ -2698,7 +2836,7 @@ def _sanitize_diag_tree(
                     continue
                 out[k] = sv
                 has_remaining_diag = True
-            elif k in ("message", "msg"):
+            elif k in ("message", "msg", "short_error"):
                 if v is None or (isinstance(v, str) and not v.strip()):
                     continue
                 if isinstance(v, (dict, list)):
@@ -3389,12 +3527,16 @@ def _synthesize_text_err_meta(text: str) -> dict[str, Any] | None:
     if not body:
         return None
     low = body.lower()
-    if "print_timeout" in low:
+    if "print_timeout" in low or _PRINT_TIMEOUT_PHRASE_RE.search(low):
         return {"reason": "print_timeout", "retryable": False}
     synth: dict[str, Any] = {}
-    status_matches = list(_PLAIN_ERR_STATUS_RE.finditer(body))
-    if status_matches:
-        synth["status"] = status_matches[-1].group(1).upper()
+    rpc_status = _extract_go_rpc_status(body)
+    if rpc_status:
+        synth["status"] = rpc_status
+    else:
+        status_matches = list(_PLAIN_ERR_STATUS_RE.finditer(body))
+        if status_matches:
+            synth["status"] = status_matches[-1].group(1).upper()
     strong_codes = [
         next(g for g in m.groups() if g is not None)
         for m in _STRONG_HTTP_CODE_RE.finditer(body)
@@ -3595,17 +3737,18 @@ def _normalize_err_meta(
         if k in ("detail", "details"):
             if v is not None and (not isinstance(v, str) or v.strip()):
                 outer[k] = v
-        elif k in ("message", "msg"):
+        elif k in ("message", "msg", "short_error"):
             if v is None or (isinstance(v, str) and not v.strip()):
                 continue
             outer[k] = v
         else:
             outer[k] = v
+    _apply_native_error_code_fields(outer)
     outer_detail_vals: dict[str, Any] = {
         dk: outer[dk] for dk in ("detail", "details") if dk in outer
     }
     outer_msg_vals: dict[str, Any] = {
-        mk: outer[mk] for mk in ("message", "msg") if mk in outer
+        mk: outer[mk] for mk in ("message", "msg", "short_error") if mk in outer
     }
     nested_meta: dict[str, Any] | None = None
     for nk in nested_keys:
@@ -3652,7 +3795,7 @@ def _normalize_err_meta(
         )
         if not known:
             for k, v in sub.items():
-                if skip_msg_keys and k in ("message", "msg"):
+                if skip_msg_keys and k in ("message", "msg", "short_error"):
                     continue
                 if k == "retryable":
                     if (
@@ -3704,7 +3847,7 @@ def _normalize_err_meta(
             if _norm_err_identity(det_meta.get("reason")) == "print_timeout":
                 saw_child_pt = True
             _merge_sub_meta(merged, det_meta, sub_key=dk)
-    for mk in ("message", "msg"):
+    for mk in ("message", "msg", "short_error"):
         if mk not in outer_msg_vals:
             continue
         msg_val = merged.get(mk)
@@ -4098,7 +4241,7 @@ def _extract_truncated_array_error_items(
                 if cleaned_s and (
                     is_error_key
                     or _synthesize_text_err_meta(cleaned_s) is not None
-                    or is_transient(cleaned_s)
+                    or _is_transient_err_text(cleaned_s)
                     or _text_has_actionable_print_timeout(
                         cleaned_s, depth=depth + 1
                     )
@@ -4148,7 +4291,7 @@ def _extract_truncated_array_error_items(
             if cleaned_e and (
                 is_error_key
                 or _synthesize_text_err_meta(cleaned_e) is not None
-                or is_transient(cleaned_e)
+                or _is_transient_err_text(cleaned_e)
                 or _text_has_actionable_print_timeout(cleaned_e, depth=depth + 1)
                 or _text_has_actionable_deadline_exceeded(
                     cleaned_e, depth=depth + 1
@@ -4393,7 +4536,7 @@ def _extract_truncated_json_error_diag(
             )
             if cleaned_tail:
                 complete_root[trunc_key] = cleaned_tail
-    elif trunc_key in ("message", "msg") and trunc_tail:
+    elif trunc_key in ("message", "msg", "short_error") and trunc_tail:
         tail_l = trunc_tail.lstrip()
         if tail_l.startswith("{"):
             _sub_meta, sub_diag = _extract_truncated_json_error_diag(
@@ -4457,7 +4600,7 @@ def _extract_truncated_json_error_diag(
                 and (
                     inside_err_field
                     or _synthesize_text_err_meta(complete_root[mk]) is not None
-                    or is_transient(complete_root[mk])
+                    or _is_transient_err_text(complete_root[mk])
                     or _text_has_actionable_print_timeout(
                         complete_root[mk], depth=depth + 1
                     )
@@ -4478,7 +4621,7 @@ def _extract_truncated_json_error_diag(
                     )
                 )
             )
-            for mk in ("message", "msg")
+            for mk in ("message", "msg", "short_error")
         )
     )
     has_non_benign_err = (
@@ -4511,9 +4654,9 @@ def _extract_truncated_json_error_diag(
                 isinstance(complete_root.get(mk), str)
                 and (
                     _synthesize_text_err_meta(complete_root[mk]) is not None
-                    or is_transient(complete_root[mk])
+                    or _is_transient_err_text(complete_root[mk])
                 )
-                for mk in ("message", "msg")
+                for mk in ("message", "msg", "short_error")
             )
         )
     )
@@ -4741,27 +4884,28 @@ def _diag_obj_has_detail(diag_obj: dict[str, Any]) -> bool:
 
 
 def _has_structured_err_code_or_reason(target: dict[str, Any]) -> bool:
-    """Return True iff *target* carries a non-OK structured `code` or `reason`."""
-    code = target.get("code")
-    if _is_finite_number(code):
-        if isinstance(code, float) and not code.is_integer():
-            return True
-        if code != 0 and not (200 <= code < 300):
-            return True
-    elif isinstance(code, str):
-        cs = code.strip().lower()
-        if cs and cs not in ("ok", "success"):
-            is_ok_num = False
-            if cs.isascii():
-                num_part = cs[1:] if cs.startswith("+") else cs
-                if num_part.isdigit():
-                    trimmed = num_part.lstrip("0") or "0"
-                    if len(trimmed) <= 3:
-                        n = int(trimmed)
-                        if n == 0 or 200 <= n < 300:
-                            is_ok_num = True
-            if not is_ok_num:
+    """Return True iff *target* carries a non-OK structured `code`/`error_code` or `reason`."""
+    for ck in ("code", "error_code"):
+        code = target.get(ck)
+        if _is_finite_number(code):
+            if isinstance(code, float) and not code.is_integer():
                 return True
+            if code != 0 and not (200 <= code < 300):
+                return True
+        elif isinstance(code, str):
+            cs = code.strip().lower()
+            if cs and cs not in ("ok", "success"):
+                is_ok_num = False
+                if cs.isascii():
+                    num_part = cs[1:] if cs.startswith("+") else cs
+                    if num_part.isdigit():
+                        trimmed = num_part.lstrip("0") or "0"
+                        if len(trimmed) <= 3:
+                            n = int(trimmed)
+                            if n == 0 or 200 <= n < 300:
+                                is_ok_num = True
+                if not is_ok_num:
+                    return True
     reason = target.get("reason")
     if isinstance(reason, str):
         rs = reason.strip().lower()
@@ -4802,7 +4946,7 @@ def _has_structured_err_detail(val: Any, *, depth: int = 0) -> bool:
             return True
         if "details" in val and _has_structured_err_detail(val.get("details"), depth=depth + 1):
             return True
-        for mk in ("message", "msg"):
+        for mk in ("message", "msg", "short_error"):
             msg = val.get(mk)
             if isinstance(msg, (dict, list)):
                 if not _is_empty_diag_container(
@@ -4922,7 +5066,7 @@ def _extract_error_result_diag(
                 continue
             diag_obj[k] = sv
             continue
-        if k in ("message", "msg"):
+        if k in ("message", "msg", "short_error"):
             if isinstance(v, str):
                 cleaned_m = _strip_non_error_log_text(v, strip_response_keys=True)
                 if cleaned_m:
@@ -5005,6 +5149,8 @@ _SANITIZE_TRUNC_INTERESTING_KEYS: frozenset[str] = frozenset(
         "event",
         "type",
         "code",
+        "error_code",
+        "code_kind",
         "reason",
         "retryable",
         "error",
@@ -5012,6 +5158,7 @@ _SANITIZE_TRUNC_INTERESTING_KEYS: frozenset[str] = frozenset(
         "details",
         "message",
         "msg",
+        "short_error",
         "finish_reason",
         "finished_reason",
     }
@@ -5149,14 +5296,14 @@ def _sanitize_truncated_json_fragment(
     tail_san_val: Any = None
     if t_key and t_tail and t_key not in ("response", "structured_output"):
         tail_l = t_tail.lstrip()
-        if t_key in ("error", "detail", "details", "message", "msg"):
+        if t_key in ("error", "detail", "details", "message", "msg", "short_error"):
             if tail_l.startswith('"'):
                 cleaned_t = _sanitize_truncated_diag_str_tail(tail_l, depth=depth + 1)
                 if cleaned_t:
-                    if t_key in ("message", "msg") and has_root_resp:
+                    if t_key in ("message", "msg", "short_error") and has_root_resp:
                         if (
                             _synthesize_text_err_meta(cleaned_t) is not None
-                            or is_transient(cleaned_t)
+                            or _is_transient_err_text(cleaned_t)
                             or _text_has_actionable_print_timeout(
                                 cleaned_t, depth=depth + 1
                             )
@@ -5213,21 +5360,21 @@ def _sanitize_truncated_json_fragment(
     if has_root_resp:
         preserved: dict[str, Any] = {}
         if isinstance(san_rf, dict):
-            for mk in ("message", "msg"):
+            for mk in ("message", "msg", "short_error"):
                 mv = san_rf.get(mk)
                 if (
                     isinstance(mv, str)
                     and mv.strip()
                     and (
                         _synthesize_text_err_meta(mv) is not None
-                        or is_transient(mv)
+                        or _is_transient_err_text(mv)
                         or _text_has_actionable_print_timeout(mv, depth=depth + 1)
                         or _text_has_actionable_deadline_exceeded(mv, depth=depth + 1)
                     )
                 ):
                     preserved[mk] = mv
         if (
-            t_key in ("error", "detail", "details", "message", "msg")
+            t_key in ("error", "detail", "details", "message", "msg", "short_error")
             and tail_san_val is not None
         ):
             preserved[t_key] = tail_san_val
@@ -5951,7 +6098,14 @@ def _classify_with_meta(
         if _is_transient_err_identity(meta):
             return CliRetryableError(err_msg)
     probe = err_msg if classify_text is None else classify_text
-    if is_transient(probe):
+    rpc_status = _extract_go_rpc_status(probe)
+    if rpc_status:
+        rpc_low = rpc_status.lower()
+        if rpc_low in _TERMINAL_CLIENT_ERR_STATUSES:
+            return CliBackendError(err_msg)
+        if rpc_low in _TRANSIENT_ERR_STATUSES:
+            return CliRetryableError(err_msg)
+    if _is_transient_err_text(probe):
         return CliRetryableError(err_msg)
     return CliBackendError(err_msg)
 
@@ -6471,7 +6625,9 @@ class AgyCliProvider(AgentCliProvider):
             detail = _append_active_meta_summary(detail, agy_err_meta)
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
-            is_print_timeout = _has_print_timeout_signal(
+            is_print_timeout = bool(
+                _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+            ) or _has_print_timeout_signal(
                 agy_err_reason=agy_err_reason,
                 raw_error=agy_err_meta,
                 agy_err_meta=agy_err_meta,
@@ -6591,6 +6747,9 @@ class AgyCliProvider(AgentCliProvider):
         stderr_deadline = (
             _text_has_actionable_deadline_exceeded(stderr_diag) and empty_output
         )
+        stderr_print_timeout = bool(
+            _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+        )
         agy_err_timeout = (
             agy_err_status == "DEADLINE_EXCEEDED"
             or agy_err_reason == "print_timeout"
@@ -6610,6 +6769,7 @@ class AgyCliProvider(AgentCliProvider):
             or has_payload_error
             or has_structured_error
             or stderr_deadline
+            or stderr_print_timeout
             or agy_err_timeout
             or actionable_agy_err
         ):
@@ -6665,6 +6825,9 @@ class AgyCliProvider(AgentCliProvider):
             stderr_deadline = (
                 _text_has_actionable_deadline_exceeded(stderr_diag) and empty_output
             )
+            stderr_print_timeout = bool(
+                _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+            )
             agy_err_timeout = (
                 agy_err_status == "DEADLINE_EXCEEDED"
                 or agy_err_reason == "print_timeout"
@@ -6692,7 +6855,7 @@ class AgyCliProvider(AgentCliProvider):
             active_raw_error_str = (
                 "" if payload_superseded else (raw_error_str or payload_fallback_str)
             )
-            is_print_timeout = _has_print_timeout_signal(
+            is_print_timeout = stderr_print_timeout or _has_print_timeout_signal(
                 finished_reason=finished_reason,
                 agy_err_reason=agy_err_reason,
                 raw_error=None if raw_error_is_warning else raw_error_sanitized,
@@ -6700,7 +6863,12 @@ class AgyCliProvider(AgentCliProvider):
                 extra_err_meta=[stdout_agy_err_text, stderr_agy_err_text],
                 stderr=stderr_diag,
             )
-            if is_timeout_reason or stderr_deadline or agy_err_timeout:
+            if (
+                is_timeout_reason
+                or stderr_deadline
+                or stderr_print_timeout
+                or agy_err_timeout
+            ):
                 primary_to = str(
                     active_raw_error_str
                     or stdout_agy_err_text
@@ -6730,7 +6898,11 @@ class AgyCliProvider(AgentCliProvider):
                 else:
                     detail = _extract_error_excerpt(primary_to, 800)
                 detail = _append_active_meta_summary(detail, agy_err_meta)
-                reason_tag = finished_reason or agy_err_reason or "deadline_exceeded"
+                reason_tag = (
+                    finished_reason
+                    or agy_err_reason
+                    or ("print_timeout" if stderr_print_timeout else "deadline_exceeded")
+                )
                 err_msg = (
                     f"agy timed out (finished_reason={reason_tag}, status={status}, exit={returncode}): {detail}"
                 )

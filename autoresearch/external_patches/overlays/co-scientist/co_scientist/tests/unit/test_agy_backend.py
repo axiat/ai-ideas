@@ -7583,3 +7583,245 @@ def test_round21_remediation_and_scaling_gates(tmp_path: Path) -> None:
         with pytest.raises(CliBackendError) as exc_huge:
             _p(huge_so, huge_se, huge_rc)
         assert not isinstance(exc_huge.value, CliRetryableError)
+
+
+def test_agy_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
+    """R22 pragmatic P1 regressions: P1-R2, P1-A2, P1-A3, P1-A4, and P1-A5."""
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.27')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+    cap_txt = tmp_path / "r22_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "r22_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    def _p(
+        stdout: str, stderr: str = "", rc: int = 3, *, stream: bool = False
+    ) -> Any:
+        return provider.parse_outcome(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=rc,
+            capture_dir=cap_stream if stream else cap_txt,
+        )
+
+    # ------------------------------------------------------------------
+    # P1-R2: Native `agy 1.5.27` fields (`short_error`, `error_code`, `code_kind`)
+    # ------------------------------------------------------------------
+    with pytest.raises(CliRetryableError):
+        _p(
+            "",
+            'AGY_ERROR:\n{"short_error":"Internal server error","status":"INTERNAL","error_code":500,"code_kind":"http",',
+            3,
+        )
+
+    with pytest.raises(CliBackendError) as exc_r2_pt:
+        _p(
+            '{"status":"SUCCESS","response":"partial"}',
+            'AGY_ERROR: {"short_error":"print timeout after 1ms with the turn still in progress; the response is partial",',
+            0,
+        )
+    assert not isinstance(exc_r2_pt.value, CliRetryableError), str(exc_r2_pt.value)
+
+    # Mid-string truncated `short_error` print timeout also fails closed as terminal.
+    with pytest.raises(CliBackendError) as exc_r2_pt_mid:
+        _p(
+            '{"status":"SUCCESS","response":"partial"}',
+            'AGY_ERROR: {"short_error":"print timeout after 1ms with',
+            0,
+        )
+    assert not isinstance(exc_r2_pt_mid.value, CliRetryableError)
+
+    with pytest.raises(CliRetryableError) as exc_r2_429:
+        _p(
+            '{"status":"SUCCESS","response":"partial"}',
+            'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429)",',
+            0,
+        )
+    assert (
+        backoff_seconds(1, str(exc_r2_429.value), CliRetryPolicy(), jitter=1) == 30.0
+    )
+
+    with pytest.raises(CliBackendError) as exc_r2_401:
+        _p(
+            "",
+            'AGY_ERROR: {"short_error":"Auth failed after 503","error_code":401,"code_kind":"http"}',
+            3,
+        )
+    assert not isinstance(exc_r2_401.value, CliRetryableError), str(exc_r2_401.value)
+
+    with pytest.raises(CliRetryableError):
+        _p(
+            "",
+            'AGY_ERROR: {"short_error":"Backend error","error_code":14,"code_kind":"grpc"}',
+            3,
+        )
+
+    # All 10 canonical gRPC integer status codes via `(error_code, code_kind="grpc")`.
+    for grpc_code in (4, 8, 13, 14):
+        with pytest.raises(CliRetryableError) as exc_grpc_ret:
+            _p(
+                "",
+                json.dumps(
+                    {
+                        "short_error": "Transient gRPC failure",
+                        "error_code": grpc_code,
+                        "code_kind": "grpc",
+                    }
+                ),
+                3,
+            )
+        if grpc_code == 8:
+            assert (
+                backoff_seconds(1, str(exc_grpc_ret.value), CliRetryPolicy(), jitter=1)
+                == 30.0
+            )
+    for grpc_code in (3, 5, 7, 9, 12, 16):
+        with pytest.raises(CliBackendError) as exc_grpc_term:
+            _p(
+                "",
+                'AGY_ERROR: '
+                + json.dumps(
+                    {
+                        "short_error": "Failed after 503",
+                        "error_code": grpc_code,
+                        "code_kind": "grpc",
+                    }
+                ),
+                3,
+            )
+        assert not isinstance(exc_grpc_term.value, CliRetryableError), grpc_code
+
+    # ------------------------------------------------------------------
+    # P1-A2: Anchored `[agy] print timeout after ...` stderr line with exit 0 SUCCESS
+    # ------------------------------------------------------------------
+    pt_stderr = "[agy] print timeout after 1m0s with turn in progress; returning partial output\n"
+    for so_a2, is_stream_a2 in (
+        ('{"status":"SUCCESS","response":""}', False),
+        ('{"status":"SUCCESS","response":"partial answer"}', False),
+        ('{"event":"result","result":{"status":"SUCCESS","response":"partial answer"}}\n', True),
+    ):
+        with pytest.raises(CliBackendError) as exc_a2:
+            _p(so_a2, pt_stderr, 0, stream=is_stream_a2)
+        assert not isinstance(exc_a2.value, CliRetryableError), (so_a2, str(exc_a2.value))
+
+    # Non-anchored mid-line mention and benign info JSON log MUST NOT trigger false timeout.
+    assert (
+        _p(
+            '{"status":"SUCCESS","response":"ok"}',
+            "note: [agy] print timeout after 1m0s is documented\n",
+            0,
+        ).text
+        == "ok"
+    )
+    assert (
+        _p(
+            '{"status":"SUCCESS","response":"ok"}',
+            '{"level":"info","msg":"sample\\n[agy] print timeout after 1m0s"}\n',
+            0,
+        ).text
+        == "ok"
+    )
+
+    # ------------------------------------------------------------------
+    # P1-A3: Go CamelCase gRPC errors (`rpc error: code = ...`)
+    # ------------------------------------------------------------------
+    with pytest.raises(CliRetryableError):
+        _p(
+            "",
+            "AGY_ERROR: rpc error: code = DeadlineExceeded desc = context deadline exceeded",
+            3,
+        )
+    with pytest.raises(CliRetryableError):
+        _p("", "rpc error: code = Unavailable desc = transport is closing", 3)
+
+    # Terminal PermissionDenied MUST NOT retry on "503" in `desc` across bare, AGY_ERROR, and payload.
+    for so_pd, se_pd in (
+        ("", "rpc error: code = PermissionDenied desc = failed after 503"),
+        ("", "AGY_ERROR: rpc error: code = PermissionDenied desc = failed after 503"),
+        (
+            '{"status":"ERROR","error":"rpc error: code = PermissionDenied desc = failed after 503"}',
+            "",
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_pd:
+            _p(so_pd, se_pd, 3)
+        assert not isinstance(exc_pd.value, CliRetryableError), (so_pd, se_pd)
+
+    for go_name in ("DeadlineExceeded", "Unavailable", "ResourceExhausted", "Internal"):
+        with pytest.raises(CliRetryableError):
+            _p("", f"rpc error: code = {go_name} desc = transient failure", 3)
+    for go_name in (
+        "InvalidArgument",
+        "Unauthenticated",
+        "PermissionDenied",
+        "NotFound",
+        "FailedPrecondition",
+        "Unimplemented",
+    ):
+        with pytest.raises(CliBackendError) as exc_go_term:
+            _p("", f"rpc error: code = {go_name} desc = failed after 503", 3)
+        assert not isinstance(exc_go_term.value, CliRetryableError), go_name
+
+    # ------------------------------------------------------------------
+    # P1-A4: Go HTTP transport `Post "...": EOF` and `dial tcp ...: i/o timeout`
+    # ------------------------------------------------------------------
+    for transport_so in (
+        '{"status":"ERROR","error":"request failed: Post \\"https://upstream.example/streamGenerateContent\\": EOF"}',
+        '{"status":"ERROR","error":"request failed: Get \\"https://upstream.example/models\\": unexpected EOF"}',
+        '{"status":"ERROR","error":{"message":"Post \\"https://upstream.example/streamGenerateContent\\": EOF"}}',
+        '{"status":"ERROR","error":"dial tcp 142.250.1.1:443: i/o timeout"}',
+        '{"status":"ERROR","error":"dial tcp [2607:f8b0:4005:80b::200e]:443: i/o timeout"}',
+    ):
+        with pytest.raises(CliRetryableError):
+            _p(transport_so, "", 3)
+
+    # Explicit `retryable: false` and terminal client code still win over transport text.
+    for term_transport_so in (
+        '{"status":"ERROR","retryable":false,"error":"dial tcp 142.250.1.1:443: i/o timeout"}',
+        '{"status":"ERROR","code":401,"error":"Post \\"https://upstream.example/streamGenerateContent\\": EOF"}',
+    ):
+        with pytest.raises(CliBackendError) as exc_t_term:
+            _p(term_transport_so, "", 3)
+        assert not isinstance(exc_t_term.value, CliRetryableError), term_transport_so
+
+    # ------------------------------------------------------------------
+    # P1-A5: Verbatim Gemini API HTTP 500 `INTERNAL` JSON
+    # ------------------------------------------------------------------
+    gemini_500 = (
+        '{"error":{"code":500,"status":"INTERNAL",'
+        '"message":"An internal error has occurred. Please retry."}}'
+    )
+    with pytest.raises(CliRetryableError):
+        _p(gemini_500, "", 3)
+    with pytest.raises(CliRetryableError):
+        _p("", f"AGY_ERROR: {gemini_500}", 3)
+    with pytest.raises(CliBackendError) as exc_500_nr:
+        _p(
+            '{"error":{"code":500,"status":"INTERNAL","retryable":false,"message":"An internal error has occurred."}}',
+            "",
+            3,
+        )
+    assert not isinstance(exc_500_nr.value, CliRetryableError)
+
+    # Preservation of test_agy_backend.py:3784 non-result tail `{"code":500,"ok":false}` non-hijack.
+    with pytest.raises(CliRetryableError) as exc_no_hijack_500:
+        _p('{"status":"ERROR","code":429}\n{"code":500,"ok":false}\ncleanup', "", 1)
+    assert (
+        backoff_seconds(1, str(exc_no_hijack_500.value), CliRetryPolicy(), jitter=1)
+        == 30.0
+    )
