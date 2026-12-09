@@ -15773,3 +15773,287 @@ def test_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
         and "Finished" in out_b8_prose
         and "0.9437" in out_b8_prose
     ), out_b8_prose
+
+
+def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
+    """R23 P1 regressions: wrapped paired-key peer columns (P1-1), MINIMAL continuation & 1-row/show_lines tables (P1-4), and wrapped Authorization: Basic (P1-6)."""
+    import io
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.experiment.colab_cli_sandbox import _redact_colab_secrets
+
+    def _render_tbl(
+        cols: list[str],
+        rows: list[tuple[str, ...]],
+        box_style: box.Box,
+        width: int,
+        *,
+        show_lines: bool = False,
+        overflow: str = "ellipsis",
+    ) -> str:
+        buf = io.StringIO()
+        c = Console(file=buf, width=width, force_terminal=False, color_system=None)
+        t = Table(box=box_style, show_lines=show_lines)
+        for col in cols:
+            t.add_column(col, overflow=overflow)
+        for row in rows:
+            t.add_row(*row)
+        c.print(t)
+        return buf.getvalue()
+
+    def _assert_variants(
+        label: str,
+        raw: str,
+        *,
+        forbidden: tuple[str, ...],
+        required: tuple[str, ...],
+    ) -> None:
+        for kind, payload in (
+            ("raw", raw),
+            ("1x", json.dumps({"stderr": raw})),
+            ("1x_utf8", json.dumps({"stderr": raw}, ensure_ascii=False)),
+            ("2x", json.dumps({"outer": json.dumps({"stderr": raw})})),
+        ):
+            out = _redact_colab_secrets(payload)
+            for sec in forbidden:
+                assert sec not in out, (label, kind, sec, out)
+            for keep in required:
+                assert keep in out, (label, kind, keep, out)
+            assert _redact_colab_secrets(out) == out, (label, kind, "not idempotent", out)
+
+    # ------------------------------------------------------------------
+    # P1-1: Wrapped self-contained header in 3-col and 2-col tables across all 5 styles
+    # ------------------------------------------------------------------
+    styles_p1 = (
+        ("SIMPLE", box.SIMPLE),
+        ("SQUARE", box.SQUARE),
+        ("HEAVY_HEAD", box.HEAVY_HEAD),
+        ("ROUNDED", box.ROUNDED),
+        ("MINIMAL", box.MINIMAL),
+    )
+    for sname, bstyle in styles_p1:
+        raw_3c = _render_tbl(
+            ["Stage", "Auth", "Loss"],
+            [
+                (
+                    "distributed validation epoch",
+                    "X-Goog-Colab-Token: gcp9A2pRs7wF3xJ8",
+                    "validation loss 0.9437",
+                )
+            ],
+            bstyle,
+            72,
+        )
+        _assert_variants(
+            f"P1-1 3-col {sname}",
+            raw_3c,
+            forbidden=("gcp9A2pRs7wF3xJ8",),
+            required=("validation loss", "0.9437"),
+        )
+        raw_2c = _render_tbl(
+            ["Auth", "Loss"],
+            [
+                (
+                    "X-Goog-Colab-Token: gcp9A2pRs7wF3xJ8",
+                    "validation loss summary 0.9437",
+                )
+            ],
+            bstyle,
+            52,
+        )
+        _assert_variants(
+            f"P1-1 2-col {sname}",
+            raw_2c,
+            forbidden=("gcp9A2pRs7wF3xJ8",),
+            required=("validation loss summary", "0.9437"),
+        )
+        # Positive controls: paired 2-col `Header | Value` tables (with and without trailing colons)
+        for ctrl_rows, ctrl_forb, ctrl_req in (
+            (
+                [("X-Goog-Colab-Token:", "tok1"), ("X-Other-Header:", "val2")],
+                ("tok1",),
+                ("val2",),
+            ),
+            (
+                [("X-Goog-Colab-Token", "tok1"), ("X-Other-Header", "val2")],
+                ("tok1",),
+                ("val2",),
+            ),
+            (
+                [
+                    ("X-Goog-Colab-Token", "ya29.ExampleCredential"),
+                    ("X-Other-Header", "val2"),
+                ],
+                ("ya29.ExampleCredential",),
+                ("val2",),
+            ),
+        ):
+            raw_ctrl = _render_tbl(["Header", "Value"], ctrl_rows, bstyle, 72)
+            _assert_variants(
+                f"P1-1 ctrl {sname} {ctrl_rows[0][0]}",
+                raw_ctrl,
+                forbidden=ctrl_forb,
+                required=ctrl_req,
+            )
+
+    raw_bearer_3c = _render_tbl(
+        ["Stage", "Auth", "Loss"],
+        [
+            (
+                "distributed validation epoch",
+                "Authorization: Bearer gcp9A2pRs7wF3xJ8",
+                "validation loss 0.9437",
+            )
+        ],
+        box.SIMPLE,
+        60,
+    )
+    _assert_variants(
+        "P1-1 3-col SIMPLE Bearer w=60",
+        raw_bearer_3c,
+        forbidden=("gcp9A2pRs7wF3xJ8",),
+        required=("validation loss", "0.9437"),
+    )
+
+    # ------------------------------------------------------------------
+    # P1-4: Physical MINIMAL blank-col-0 continuations (4a) + 1-row/show_lines=True tables (4b)
+    # ------------------------------------------------------------------
+    for mname, mstyle in (
+        ("MINIMAL", box.MINIMAL),
+        ("MINIMAL_HEAVY_HEAD", box.MINIMAL_HEAVY_HEAD),
+        ("MINIMAL_DOUBLE_HEAD", box.MINIMAL_DOUBLE_HEAD),
+    ):
+        for ov in ("ellipsis", "fold"):
+            raw_4a = _render_tbl(
+                ["#", "Auth", "Metric"],
+                [
+                    (
+                        "1",
+                        "X-Goog-Colab-Token: tok_1111122222_TAIL_SECRET",
+                        "0.9437 best_epoch_value",
+                    )
+                ],
+                mstyle,
+                52,
+                overflow=ov,
+            )
+            _assert_variants(
+                f"P1-4a {mname} {ov}",
+                raw_4a,
+                forbidden=("tok_1111122222", "TAIL_", "ECRET"),
+                required=("0.9437", "best_epoch_value"),
+            )
+
+    for sname4b, bstyle4b in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("HORIZONTALS", box.HORIZONTALS),
+        ("MINIMAL", box.MINIMAL),
+        ("MINIMAL_HEAVY_HEAD", box.MINIMAL_HEAVY_HEAD),
+        ("MINIMAL_DOUBLE_HEAD", box.MINIMAL_DOUBLE_HEAD),
+    ):
+        raw_1row = _render_tbl(
+            ["Header", "Value"],
+            [("X-Goog-Colab-Token", "tok_SINGLE_ROW_SECRET_999")],
+            bstyle4b,
+            80,
+        )
+        _assert_variants(
+            f"P1-4b 1-row {sname4b}",
+            raw_1row,
+            forbidden=("tok_SINGLE_ROW_SECRET_999",),
+            required=("Header", "Value"),
+        )
+        raw_sl1 = _render_tbl(
+            ["Header", "Value"],
+            [
+                ("X-Goog-Colab-Token", "tok_SINGLE_ROW_SECRET_999"),
+                ("Other", "ok"),
+            ],
+            bstyle4b,
+            80,
+            show_lines=True,
+        )
+        _assert_variants(
+            f"P1-4b show_lines r1 {sname4b}",
+            raw_sl1,
+            forbidden=("tok_SINGLE_ROW_SECRET_999",),
+            required=("Other", "ok"),
+        )
+        raw_sl2 = _render_tbl(
+            ["Header", "Value"],
+            [
+                ("Other", "ok"),
+                ("X-Goog-Colab-Token", "tok_ROW2_SECRET_999"),
+            ],
+            bstyle4b,
+            80,
+            show_lines=True,
+        )
+        _assert_variants(
+            f"P1-4b show_lines r2 {sname4b}",
+            raw_sl2,
+            forbidden=("tok_ROW2_SECRET_999",),
+            required=("Other", "ok"),
+        )
+        # Post-table prose immediately after 1-row table MUST remain intact and not break redaction.
+        _assert_variants(
+            f"P1-4b 1-row+prose {sname4b}",
+            raw_1row + "Training finished with validation loss 0.42\n",
+            forbidden=("tok_SINGLE_ROW_SECRET_999",),
+            required=("Training finished with validation loss 0.42",),
+        )
+
+    # Negative controls: standalone non-table prose containing `│` or `────────` stays untouched.
+    for neg_prose in (
+        "epoch 1 │ val_loss=0.42\n",
+        "────────\nstatus ok\n",
+        "epoch 1 │ val_loss=0.42\n────────\nstatus ok\n",
+    ):
+        assert _redact_colab_secrets(neg_prose) == neg_prose, neg_prose
+
+    # ------------------------------------------------------------------
+    # P1-6: Console-wrapped `Authorization`/`Proxy-Authorization: Basic` across widths 20..80 (raw, 1x, 2x JSON)
+    # ------------------------------------------------------------------
+    def _render_console_line(msg: str, width: int) -> str:
+        buf = io.StringIO()
+        Console(file=buf, width=width, force_terminal=False, color_system=None).print(msg)
+        return buf.getvalue()
+
+    proxy_tunnel_raw = _render_console_line(
+        "Colab proxy tunnel failed while sending authenticated request Authorization: Basic YWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+        80,
+    )
+    _assert_variants(
+        "P1-6 proxy tunnel w=80",
+        proxy_tunnel_raw,
+        forbidden=("YWxpY2U6c3VwZXJzZWNyZXQxMjM=", "YWxp", "c3Vw", "MjM="),
+        required=("Basic", "[REDACTED]"),
+    )
+
+    for hdr_name in ("Authorization", "Proxy-Authorization"):
+        msg_p6 = f"Request failed with {hdr_name}: Basic YWxpY2U6c3VwZXJzZWNyZXQxMjM="
+        for w_p6 in range(20, 81):
+            raw_p6 = _render_console_line(msg_p6, w_p6)
+            _assert_variants(
+                f"P1-6 {hdr_name} w={w_p6}",
+                raw_p6,
+                forbidden=("YWxp", "c3Vw", "ZXQx", "MjM="),
+                required=("Basic", "[REDACTED]"),
+            )
+
+    # Negative controls: benign `Basic` phrases and non-token line after `Authorization: Basic\n`
+    for neg_b6 in (
+        "Basic ResNet50",
+        "Basic auth failed",
+        "Authorization: Basic\nval_loss=0.1234",
+        "Proxy-Authorization: Basic\nval_loss=0.1234",
+    ):
+        for payload_neg in (
+            neg_b6,
+            json.dumps({"stderr": neg_b6}),
+            json.dumps({"outer": json.dumps({"stderr": neg_b6})}),
+        ):
+            assert _redact_colab_secrets(payload_neg) == payload_neg, payload_neg

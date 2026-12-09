@@ -137,14 +137,18 @@ _GO_IO_TIMEOUT_SUFFIX_RE = re.compile(
 
 
 def _extract_go_rpc_status(text: str) -> str:
-    """Return canonical SNAKE_CASE gRPC status from the last `rpc error: code = ...` match, or `""`."""
+    """Return canonical SNAKE_CASE gRPC status from the outermost `rpc error: code = ...` on the last matching line, or `""`."""
     if not text or "rpc" not in text.lower():
         return ""
     found = ""
-    for m in _GO_RPC_ERR_CODE_RE.finditer(text):
-        mapped = _GO_GRPC_STATUS_NAME_MAP.get(m.group(1).lower())
-        if mapped:
-            found = mapped
+    for ln in text.splitlines():
+        if "rpc" not in ln.lower():
+            continue
+        for m in _GO_RPC_ERR_CODE_RE.finditer(ln):
+            mapped = _GO_GRPC_STATUS_NAME_MAP.get(m.group(1).lower())
+            if mapped:
+                found = mapped
+                break
     return found
 
 
@@ -202,9 +206,17 @@ def _apply_native_error_code_fields(target: dict[str, Any]) -> None:
         mapped_status = _GRPC_INT_STATUS_MAP.get(ec_int)
         if mapped_status:
             cur_status = _norm_err_identity(target.get("status"))
-            if cur_status in ("", *_GENERIC_WRAPPER_STATUSES) or (
-                mapped_status.lower() in _TERMINAL_CLIENT_ERR_STATUSES
-                and cur_status not in _TERMINAL_CLIENT_ERR_STATUSES
+            mapped_low = mapped_status.lower()
+            if (
+                cur_status in ("", *_GENERIC_WRAPPER_STATUSES)
+                or (
+                    mapped_low in _TERMINAL_CLIENT_ERR_STATUSES
+                    and cur_status not in _TERMINAL_CLIENT_ERR_STATUSES
+                )
+                or (
+                    mapped_low == "resource_exhausted"
+                    and cur_status in _TRANSIENT_ERR_STATUSES
+                )
             ):
                 target["status"] = mapped_status
     elif (
@@ -3150,21 +3162,32 @@ def _err_meta_identities_conflict(
     )
 
 
-def _val_has_print_timeout(val: Any, *, depth: int = 0) -> bool:
+def _val_has_print_timeout(
+    val: Any, *, depth: int = 0, allow_unanchored_pt: bool = False
+) -> bool:
     """Check ONLY diagnostic fields (never `response`/`structured_output`) for `print_timeout`."""
     if val is None or isinstance(val, bool) or depth > _MAX_DIAG_DEPTH:
         return False
     if isinstance(val, str):
-        return _text_has_actionable_print_timeout(val, depth=depth + 1)
+        return _text_has_actionable_print_timeout(
+            val, depth=depth + 1, allow_unanchored_pt=allow_unanchored_pt
+        )
     if isinstance(val, list):
-        return any(_val_has_print_timeout(it, depth=depth + 1) for it in val)
+        return any(
+            _val_has_print_timeout(
+                it, depth=depth + 1, allow_unanchored_pt=allow_unanchored_pt
+            )
+            for it in val
+        )
     if isinstance(val, dict):
         if not _has_non_benign_finish_reason(val) and (
             _is_non_error_json_log(val) or _is_warning_err_meta(val)
         ):
             return False
         for k in _PRINT_TIMEOUT_DIAG_KEYS:
-            if k in val and _val_has_print_timeout(val[k], depth=depth + 1):
+            if k in val and _val_has_print_timeout(
+                val[k], depth=depth + 1, allow_unanchored_pt=True
+            ):
                 return True
         return False
     return False
@@ -3828,9 +3851,10 @@ def _normalize_err_meta(
         allow_child_pt_override: bool = True,
         sub_key: str = "",
     ) -> None:
-        known = _has_known_id(
+        target_base = (
             {k: v for k, v in target.items() if k != sub_key} if sub_key else target
         )
+        known = _has_known_id(target_base)
         if not known:
             for k, v in sub.items():
                 if skip_msg_keys and k in ("message", "msg", "short_error"):
@@ -3851,6 +3875,38 @@ def _normalize_err_meta(
                 ) or not _norm_err_identity(target.get(k)):
                     target[k] = v
             return
+        if (
+            _norm_err_identity(target_base.get("status")) == "internal"
+            and not _is_terminal_client_err_identity(target_base)
+            and not _is_print_timeout_meta(target_base)
+            and not _norm_err_code(target_base.get("code"))
+            and not _norm_err_identity(target_base.get("reason"))
+        ):
+            sub_status_norm = _norm_err_identity(sub.get("status"))
+            sub_code_norm = _norm_err_code(sub.get("code"))
+            sub_reason_norm = _norm_err_identity(sub.get("reason"))
+            sub_is_term = _is_terminal_client_err_identity(sub)
+            sub_is_rl = (
+                sub_status_norm == "resource_exhausted"
+                or sub_code_norm in ("429", "529")
+                or sub_reason_norm in _TRANSIENT_ERR_REASONS
+            )
+            if sub_is_term or sub_is_rl:
+                if (
+                    sub_status_norm in _TERMINAL_CLIENT_ERR_STATUSES
+                    or (sub_is_rl and sub_status_norm == "resource_exhausted")
+                ):
+                    target["status"] = sub["status"]
+                if (
+                    sub_code_norm in _TERMINAL_CLIENT_ERR_CODES
+                    or (sub_is_rl and sub_code_norm in ("429", "529"))
+                ) and not _norm_err_code(target.get("code")):
+                    target["code"] = sub["code"]
+                if (
+                    sub_reason_norm in _TERMINAL_CLIENT_ERR_REASONS
+                    or (sub_is_rl and sub_reason_norm in _TRANSIENT_ERR_REASONS)
+                ) and not _norm_err_identity(target.get("reason")):
+                    target["reason"] = sub["reason"]
         if isinstance(sub.get("retryable"), bool) and "retryable" not in target:
             sub_ret = sub["retryable"]
             if (
@@ -4281,7 +4337,7 @@ def _extract_truncated_array_error_items(
                     or _synthesize_text_err_meta(cleaned_s) is not None
                     or _is_transient_err_text(cleaned_s)
                     or _text_has_actionable_print_timeout(
-                        cleaned_s, depth=depth + 1
+                        cleaned_s, depth=depth + 1, allow_unanchored_pt=True
                     )
                     or _text_has_actionable_deadline_exceeded(
                         cleaned_s, depth=depth + 1
@@ -4330,7 +4386,9 @@ def _extract_truncated_array_error_items(
                 is_error_key
                 or _synthesize_text_err_meta(cleaned_e) is not None
                 or _is_transient_err_text(cleaned_e)
-                or _text_has_actionable_print_timeout(cleaned_e, depth=depth + 1)
+                or _text_has_actionable_print_timeout(
+                    cleaned_e, depth=depth + 1, allow_unanchored_pt=True
+                )
                 or _text_has_actionable_deadline_exceeded(
                     cleaned_e, depth=depth + 1
                 )
@@ -4347,7 +4405,12 @@ def _truncated_array_has_signal(
     if depth > _MAX_DIAG_DEPTH or not arr_body:
         return False
     arr_low = arr_body.lower()
-    if signal not in arr_low and "\\u" not in arr_low:
+    if (
+        not _has_actionable_signal_text(
+            arr_body, arr_low, signal, allow_unanchored_pt=True
+        )
+        and "\\u" not in arr_low
+    ):
         return False
     s = arr_body.strip()
     if not s.startswith("["):
@@ -4371,11 +4434,15 @@ def _truncated_array_has_signal(
             if rem.startswith('"'):
                 inner = _unescape_truncated_json_str(rem)
                 if signal == "print_timeout":
-                    return _text_has_actionable_print_timeout(inner, depth=depth + 1)
+                    return _text_has_actionable_print_timeout(
+                        inner, depth=depth + 1, allow_unanchored_pt=True
+                    )
                 return _text_has_actionable_deadline_exceeded(inner, depth=depth + 1)
-            return signal in rem.lower()
+            return _has_actionable_signal_text(
+                rem, rem.lower(), signal, allow_unanchored_pt=True
+            )
         if signal == "print_timeout":
-            if _val_has_print_timeout(elem, depth=depth + 1):
+            if _val_has_print_timeout(elem, depth=depth + 1, allow_unanchored_pt=True):
                 return True
         elif _val_has_deadline_exceeded(elem, depth=depth + 1):
             return True
@@ -4390,7 +4457,12 @@ def _truncated_diag_has_signal(
     if depth > _MAX_DIAG_DEPTH or not body:
         return False
     body_low = body.lower()
-    if signal not in body_low and "\\u" not in body_low:
+    if (
+        not _has_actionable_signal_text(
+            body, body_low, signal, allow_unanchored_pt=True
+        )
+        and "\\u" not in body_low
+    ):
         return False
     if _is_truncated_non_error_json_log(body) or _is_truncated_response_json(body):
         return False
@@ -4418,7 +4490,12 @@ def _truncated_diag_has_signal(
         elif (
             trunc_key == "result"
             and trunc_tail
-            and (signal in trunc_tail.lower() or "\\u" in trunc_tail.lower())
+            and (
+                _has_actionable_signal_text(
+                    trunc_tail, trunc_tail.lower(), signal, allow_unanchored_pt=True
+                )
+                or "\\u" in trunc_tail.lower()
+            )
             and trunc_tail.strip().startswith("{")
             and _truncated_diag_has_signal(
                 trunc_tail.strip(), signal, depth=depth + 1
@@ -4443,7 +4520,12 @@ def _truncated_diag_has_signal(
     if (
         trunc_key in _PRINT_TIMEOUT_DIAG_KEYS
         and trunc_tail
-        and (signal in trunc_tail.lower() or "\\u" in trunc_tail.lower())
+        and (
+            _has_actionable_signal_text(
+                trunc_tail, trunc_tail.lower(), signal, allow_unanchored_pt=True
+            )
+            or "\\u" in trunc_tail.lower()
+        )
     ):
         tail_s = trunc_tail.strip()
         if tail_s.startswith("{"):
@@ -4453,9 +4535,13 @@ def _truncated_diag_has_signal(
         if tail_s.startswith('"'):
             inner = _unescape_truncated_json_str(tail_s)
             if signal == "print_timeout":
-                return _text_has_actionable_print_timeout(inner, depth=depth + 1)
+                return _text_has_actionable_print_timeout(
+                    inner, depth=depth + 1, allow_unanchored_pt=True
+                )
             return _text_has_actionable_deadline_exceeded(inner, depth=depth + 1)
-        return signal in tail_s.lower()
+        return _has_actionable_signal_text(
+            tail_s, tail_s.lower(), signal, allow_unanchored_pt=True
+        )
     return False
 
 
@@ -4640,7 +4726,7 @@ def _extract_truncated_json_error_diag(
                     or _synthesize_text_err_meta(complete_root[mk]) is not None
                     or _is_transient_err_text(complete_root[mk])
                     or _text_has_actionable_print_timeout(
-                        complete_root[mk], depth=depth + 1
+                        complete_root[mk], depth=depth + 1, allow_unanchored_pt=True
                     )
                     or _text_has_actionable_deadline_exceeded(
                         complete_root[mk], depth=depth + 1
@@ -5343,7 +5429,7 @@ def _sanitize_truncated_json_fragment(
                             _synthesize_text_err_meta(cleaned_t) is not None
                             or _is_transient_err_text(cleaned_t)
                             or _text_has_actionable_print_timeout(
-                                cleaned_t, depth=depth + 1
+                                cleaned_t, depth=depth + 1, allow_unanchored_pt=True
                             )
                             or _text_has_actionable_deadline_exceeded(
                                 cleaned_t, depth=depth + 1
@@ -5406,7 +5492,9 @@ def _sanitize_truncated_json_fragment(
                     and (
                         _synthesize_text_err_meta(mv) is not None
                         or _is_transient_err_text(mv)
-                        or _text_has_actionable_print_timeout(mv, depth=depth + 1)
+                        or _text_has_actionable_print_timeout(
+                            mv, depth=depth + 1, allow_unanchored_pt=True
+                        )
                         or _text_has_actionable_deadline_exceeded(mv, depth=depth + 1)
                     )
                 ):
@@ -6153,25 +6241,38 @@ def _classify_with_meta(
     return CliBackendError(err_msg)
 
 
-def _has_actionable_signal_text(text: str, text_low: str, signal: str) -> bool:
+def _has_actionable_signal_text(
+    text: str, text_low: str, signal: str, *, allow_unanchored_pt: bool = False
+) -> bool:
     """Return True iff *text* matches *signal* or its canonical native `agy`/Go phrasing."""
     if signal in text_low:
         return True
     if signal == "print_timeout":
-        return _PRINT_TIMEOUT_PHRASE_RE.search(text_low) is not None
+        if allow_unanchored_pt:
+            return _PRINT_TIMEOUT_PHRASE_RE.search(text_low) is not None
+        return _AGY_STDERR_PRINT_TIMEOUT_RE.search(text) is not None
     if signal == "deadline_exceeded":
         return _extract_go_rpc_status(text) == "DEADLINE_EXCEEDED"
     return False
 
 
 def _text_has_actionable_signal(
-    text: str, signal: str, *, depth: int = 0
+    text: str,
+    signal: str,
+    *,
+    depth: int = 0,
+    allow_unanchored_pt: bool = False,
 ) -> bool:
     """Return True iff *text* contains *signal* (`print_timeout`/`deadline_exceeded`) outside warnings, response, and non-diagnostic JSON."""
     if depth > _MAX_DIAG_DEPTH or not text:
         return False
     text_low = text.lower()
-    if not _has_actionable_signal_text(text, text_low, signal) and "\\u" not in text_low:
+    if (
+        not _has_actionable_signal_text(
+            text, text_low, signal, allow_unanchored_pt=True
+        )
+        and "\\u" not in text_low
+    ):
         return False
     cleaned = _strip_non_error_log_text(
         text, depth=depth + 1, strip_response_keys=True
@@ -6180,7 +6281,9 @@ def _text_has_actionable_signal(
         return False
     cleaned_low = cleaned.lower()
     if (
-        not _has_actionable_signal_text(cleaned, cleaned_low, signal)
+        not _has_actionable_signal_text(
+            cleaned, cleaned_low, signal, allow_unanchored_pt=True
+        )
         and "\\u" not in cleaned_low
     ):
         return False
@@ -6197,7 +6300,9 @@ def _text_has_actionable_signal(
                 probe_stripped, signal, depth=depth + 1
             )
     if "{" in cleaned and (
-        _has_actionable_signal_text(cleaned, cleaned_low, signal)
+        _has_actionable_signal_text(
+            cleaned, cleaned_low, signal, allow_unanchored_pt=True
+        )
         or "\\u" in cleaned_low
     ):
         # Strip unclosed outer JSON fragments BEFORE scanning complete nested dicts so
@@ -6261,12 +6366,24 @@ def _text_has_actionable_signal(
                 cur = c_end
             rem.append(cleaned[cur:])
             cleaned = "".join(rem)
-    return _has_actionable_signal_text(cleaned, cleaned.lower(), signal)
+    return _has_actionable_signal_text(
+        cleaned,
+        cleaned.lower(),
+        signal,
+        allow_unanchored_pt=allow_unanchored_pt,
+    )
 
 
-def _text_has_actionable_print_timeout(text: str, *, depth: int = 0) -> bool:
+def _text_has_actionable_print_timeout(
+    text: str, *, depth: int = 0, allow_unanchored_pt: bool = False
+) -> bool:
     """Return True iff *text* contains `print_timeout` outside warnings and non-diagnostic/response JSON."""
-    return _text_has_actionable_signal(text, "print_timeout", depth=depth)
+    return _text_has_actionable_signal(
+        text,
+        "print_timeout",
+        depth=depth,
+        allow_unanchored_pt=allow_unanchored_pt,
+    )
 
 
 def _val_has_deadline_exceeded(val: Any, *, depth: int = 0) -> bool:
@@ -6307,7 +6424,9 @@ def _has_print_timeout_signal(
     """Detect non-retryable `print_timeout` from structured/error fields only (never response prose)."""
     if finished_reason == "print_timeout" or agy_err_reason == "print_timeout":
         return True
-    for err_obj in (raw_error, agy_err_meta, extra_err_meta):
+    if raw_error and _val_has_print_timeout(raw_error, allow_unanchored_pt=True):
+        return True
+    for err_obj in (agy_err_meta, extra_err_meta):
         if err_obj and _val_has_print_timeout(err_obj):
             return True
     if _text_has_actionable_print_timeout(stderr):

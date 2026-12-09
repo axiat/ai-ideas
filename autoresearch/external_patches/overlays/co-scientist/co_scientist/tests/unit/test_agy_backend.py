@@ -7891,3 +7891,168 @@ def test_agy_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
     # Plain-text `AGY_ERROR: HTTP 500 Internal error` is retryable.
     with pytest.raises(CliRetryableError):
         _p("", "AGY_ERROR: HTTP 500 Internal error", 3)
+
+
+def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) -> None:
+    """R23 P1 regressions: INTERNAL sub-meta/error_code promotion, raw-stderr print-timeout anchoring, and nested Go RPC status."""
+    from co_scientist.llm.cli_backend.agy import _val_has_print_timeout
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.27')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+    cap_txt = tmp_path / "r23_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "r23_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    def _p(
+        stdout: str, stderr: str = "", rc: int = 3, *, stream: bool = False
+    ) -> Any:
+        return provider.parse_outcome(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=rc,
+            capture_dir=cap_stream if stream else cap_txt,
+        )
+
+    # ------------------------------------------------------------------
+    # P1-2: INTERNAL wrapper status promotes terminal & rate-limit sub-meta / error_code
+    # ------------------------------------------------------------------
+    for se_term in (
+        'AGY_ERROR: {"status":"INTERNAL","short_error":"rpc error: code = PermissionDenied desc = access denied"}',
+        'AGY_ERROR: {"status":"INTERNAL","message":"rpc error: code = PermissionDenied desc = access denied"}',
+        'AGY_ERROR: {"status":"INTERNAL","short_error":"HTTP 401 Unauthorized"}',
+        'AGY_ERROR: {"status":"INTERNAL","error_code":401,"code_kind":"http","short_error":"unauthorized"}',
+        'AGY_ERROR: {"status":"INTERNAL","error_code":16,"code_kind":"grpc","short_error":"unauthenticated"}',
+    ):
+        with pytest.raises(CliBackendError) as exc_p2_term:
+            _p("", se_term, 1)
+        assert not isinstance(exc_p2_term.value, CliRetryableError), (
+            se_term,
+            str(exc_p2_term.value),
+        )
+
+    for se_rl in (
+        'AGY_ERROR: {"status":"INTERNAL","error_code":8,"code_kind":"grpc","short_error":"rpc error: code = ResourceExhausted desc = quota"}',
+        'AGY_ERROR: {"status":"INTERNAL","error_code":8,"code_kind":"grpc","short_error":"rpc error: code = ResourceExhausted desc = quota',
+        'AGY_ERROR: {"status":"INTERNAL","short_error":"rpc error: code = ResourceExhausted desc = quota"}',
+    ):
+        with pytest.raises(CliRetryableError) as exc_p2_rl:
+            _p("", se_rl, 3)
+        assert (
+            backoff_seconds(1, str(exc_p2_rl.value), CliRetryPolicy(), jitter=1)
+            == 30.0
+        ), (se_rl, str(exc_p2_rl.value))
+
+    # Negative control: verbatim Gemini 500 INTERNAL remains retryable.
+    with pytest.raises(CliRetryableError):
+        _p(
+            '{"error":{"code":500,"status":"INTERNAL","message":"An internal error has occurred. Please retry."}}',
+            "",
+            3,
+        )
+
+    # ------------------------------------------------------------------
+    # P1-3: Unanchored raw stderr `print timeout after` mentions never hijack retryable faults
+    # ------------------------------------------------------------------
+    for so_p3, se_p3, rc_p3, stream_p3 in (
+        (
+            '{"status":"SUCCESS","response":"partial"}',
+            'level=info msg="previous stderr: [agy] print timeout after 60s"\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            0,
+            False,
+        ),
+        (
+            '{"event":"result","result":{"status":"SUCCESS","response":"partial"}}\n',
+            'level=info msg="previous stderr: [agy] print timeout after 60s"\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            0,
+            True,
+        ),
+        (
+            "",
+            'level=info msg="previous stderr: [agy] print timeout after 60s"\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            3,
+            False,
+        ),
+        (
+            '{"status":"SUCCESS","response":"partial"}',
+            'note: [agy] print timeout after 1m0s is documented\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            0,
+            False,
+        ),
+        (
+            "",
+            'note: [agy] print timeout after 1m0s is documented\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            3,
+            False,
+        ),
+        (
+            "",
+            'note: previous run hit print timeout after 30s\nPost "https://api.example.com": EOF',
+            1,
+            False,
+        ),
+    ):
+        with pytest.raises(CliRetryableError):
+            _p(so_p3, se_p3, rc_p3, stream=stream_p3)
+
+    # Positive controls: anchored stderr `[agy] print timeout after` and structured `short_error` stay terminal.
+    for so_pt_ok in (
+        '{"status":"SUCCESS","response":""}',
+        '{"status":"SUCCESS","response":"partial"}',
+    ):
+        with pytest.raises(CliBackendError) as exc_pt_anch:
+            _p(
+                so_pt_ok,
+                "[agy] print timeout after 1m0s with turn in progress; returning partial output\n",
+                0,
+            )
+        assert not isinstance(exc_pt_anch.value, CliRetryableError), so_pt_ok
+
+    for se_pt_struct in (
+        'AGY_ERROR: {"short_error":"print timeout after 1ms with the turn still in progress; the response is partial"}',
+        'AGY_ERROR: {"short_error":"print timeout after 1ms with the turn still in progress; the response is partial",',
+    ):
+        with pytest.raises(CliBackendError) as exc_pt_struct:
+            _p('{"status":"SUCCESS","response":"partial"}', se_pt_struct, 0)
+        assert not isinstance(exc_pt_struct.value, CliRetryableError), se_pt_struct
+
+    assert _val_has_print_timeout({"short_error": "print timeout after 1ms"}) is True
+    assert _val_has_print_timeout({"response": "print timeout after 1ms"}) is False
+
+    # ------------------------------------------------------------------
+    # P1-5: Nested Go `rpc error: code = ...` keeps outermost status on last matching line
+    # ------------------------------------------------------------------
+    nested_rpc = (
+        "rpc error: code = PermissionDenied desc = authorization check failed: "
+        "rpc error: code = Unavailable desc = policy service unavailable"
+    )
+    for se_p5 in (
+        nested_rpc,
+        f'AGY_ERROR: {{"status":"ERROR","short_error":"{nested_rpc}"}}',
+    ):
+        with pytest.raises(CliBackendError) as exc_p5:
+            _p("", se_p5, 1)
+        assert not isinstance(exc_p5.value, CliRetryableError), (se_p5, str(exc_p5.value))
+
+    # Positive control: multi-line stderr still uses the last matching line (`Unavailable`).
+    with pytest.raises(CliRetryableError):
+        _p(
+            "",
+            "rpc error: code = PermissionDenied desc = earlier attempt\n"
+            "rpc error: code = Unavailable desc = later attempt",
+            1,
+        )
