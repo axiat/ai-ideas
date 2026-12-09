@@ -16460,3 +16460,244 @@ def test_r24_auth_tab_borderless_fold_grouped_cowrap_and_trailing_prose() -> Non
                         forbidden=("tok_SECRET_R24_B2_999",),
                         required=req_2,
                     )
+
+    # ------------------------------------------------------------------
+    # Review-hardening regressions for B3, B1a, B1b, B1c, B2 edge cases
+    # ------------------------------------------------------------------
+    # B3: tab-separated quoted auth headers, custom scheme + tab, and quoted JSON Basic\t preservation.
+    tok_b3q = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    _assert_variants(
+        "B3 single-quoted tab colon",
+        f"Authorization:\t'{tok_b3q}'",
+        forbidden=(tok_b3q,),
+        required=("[REDACTED]",),
+    )
+    _assert_variants(
+        "B3 single-quoted Basic+tab",
+        f"Authorization:\t'Basic\t{tok_b3q}'",
+        forbidden=(tok_b3q,),
+        required=("Basic", "[REDACTED]"),
+    )
+    for raw_b3_1x, req_b3_1x in (
+        (f'Authorization:\t"{tok_b3q}"', "[REDACTED]"),
+        (f'Authorization:\t"Bearer\t{tok_b3q}"', "Bearer"),
+    ):
+        for payload_1x in (raw_b3_1x, json.dumps({"stderr": raw_b3_1x})):
+            out_1x = _redact_colab_secrets(payload_1x)
+            assert tok_b3q not in out_1x and req_b3_1x in out_1x, (raw_b3_1x, out_1x)
+            assert _redact_colab_secrets(out_1x) == out_1x
+    q_basic_tab = json.dumps({"Authorization": f"Basic\t{tok_b3q}"})
+    out_q_bt = _redact_colab_secrets(q_basic_tab)
+    assert tok_b3q not in out_q_bt and "Basic\\t[REDACTED]" in out_q_bt, out_q_bt
+    assert _redact_colab_secrets(out_q_bt) == out_q_bt
+    q_basic_empty = json.dumps({"Authorization": "Basic\t"})
+    assert _redact_colab_secrets(q_basic_empty) == q_basic_empty
+    _assert_variants(
+        "B3 custom scheme+tab preserves next tab-delimited header",
+        f"Authorization: CustomScheme\t{tok_b3q} Host:\texample.com",
+        forbidden=(tok_b3q,),
+        required=("[REDACTED]", "example.com"),
+    )
+
+    # B1a: expand=True wide-gutter preserves adjacent non-metric row; short trailing INFO stays out of fold.
+    for bname, bstyle in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("HORIZONTALS", box.HORIZONTALS),
+    ):
+        tbl_exp = Table(box=bstyle, expand=True)
+        tbl_exp.add_column("Auth")
+        tbl_exp.add_column("Loss")
+        tbl_exp.add_row("X-Goog-Colab-Token: tok_SHORT123", "0.12")
+        tbl_exp.add_row("epoch_summary_text", "0.11")
+        buf_exp = io.StringIO()
+        Console(file=buf_exp, width=80, force_terminal=False).print(tbl_exp)
+        _assert_variants(
+            f"B1a expand wide-gutter {bname}",
+            buf_exp.getvalue(),
+            forbidden=("tok_SHORT123",),
+            required=("epoch_summary_text", "0.11"),
+        )
+        tbl_se = Table(box=bstyle, show_edge=False, padding=(0, 2))
+        tbl_se.add_column("Auth", width=23, overflow="fold")
+        tbl_se.add_column("Loss", width=10, overflow="fold")
+        tbl_se.add_row(f"X-Goog-Colab-Token: {tok_b1a}", "epoch_0001\nstep_00100\nval_loss=0")
+        buf_se = io.StringIO()
+        Console(file=buf_se, width=45, force_terminal=False).print(tbl_se)
+        _assert_variants(
+            f"B1a show_edge=False pad2 {bname}",
+            buf_se.getvalue(),
+            forbidden=("e3pJh5Wb0dCsY", "eyJhbGciOi"),
+            required=("epoch_0001", "step_00100"),
+        )
+        tbl_inf = Table(box=bstyle)
+        tbl_inf.add_column("Auth", overflow="fold")
+        tbl_inf.add_column("Loss", overflow="fold")
+        tbl_inf.add_row(f"X-Goog-Colab-Token: {tok_b1a}", "0.12")
+        buf_inf = io.StringIO()
+        Console(file=buf_inf, width=28, force_terminal=False).print(tbl_inf)
+        _assert_variants(
+            f"B1a fold+short INFO {bname}",
+            buf_inf.getvalue().rstrip() + "\nINFO\n",
+            forbidden=("e3pJh5Wb0dCsY", "eyJhbGciOi", "7vKe3p"),
+            required=("0.12", "INFO"),
+        )
+
+    # B1b: wrapped 3-col/2-col with digitless/lowercase tokens + wrapped val_loss, plus grouped multiword/Bearer.
+    for tok_w in ("tok_SECRET", "tok_secret_key", "mysecrettoken", "secretkey"):
+        for bname, bstyle in (
+            ("SQUARE", box.SQUARE),
+            ("SIMPLE", box.SIMPLE),
+            ("MINIMAL", box.MINIMAL),
+        ):
+            tbl_w = Table(box=bstyle)
+            tbl_w.add_column("Stage", overflow="fold")
+            tbl_w.add_column("Auth", max_width=20, overflow="fold")
+            tbl_w.add_column("Loss", max_width=10, overflow="fold")
+            tbl_w.add_row("train", f"X-Goog-Colab-Token: {tok_w}", "val_loss=0.1234")
+            buf_w = io.StringIO()
+            Console(file=buf_w, width=55, force_terminal=False).print(tbl_w)
+            _assert_variants(
+                f"B1b wrap3 digitless {bname} {tok_w}",
+                buf_w.getvalue(),
+                forbidden=(tok_w,),
+                required=("val_loss=0", ".1234"),
+            )
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        tbl_mw = Table(box=bstyle)
+        tbl_mw.add_column("Stage")
+        tbl_mw.add_column("Header")
+        tbl_mw.add_column("Value")
+        tbl_mw.add_row("train", "X-Goog-Colab-Token:", "tok_SECRET_MW extra")
+        tbl_mw.add_row("", "Connection", "keep-alive")
+        buf_mw = io.StringIO()
+        Console(file=buf_mw, width=120, force_terminal=False).print(tbl_mw)
+        _assert_variants(
+            f"B1b grouped multiword Connection {bname}",
+            buf_mw.getvalue(),
+            forbidden=("tok_SECRET_MW",),
+            required=("Connection", "keep-alive"),
+        )
+        tbl_ab = Table(box=bstyle)
+        tbl_ab.add_column("Stage")
+        tbl_ab.add_column("Header")
+        tbl_ab.add_column("Value")
+        tbl_ab.add_row("train", "Authorization:", "Bearer tok_SECRET_AB")
+        tbl_ab.add_row("", "CustomHeader1", "val_ok_ab")
+        buf_ab = io.StringIO()
+        Console(file=buf_ab, width=120, force_terminal=False).print(tbl_ab)
+        _assert_variants(
+            f"B1b grouped Bearer CustomHeader1 {bname}",
+            buf_ab.getvalue(),
+            forbidden=("tok_SECRET_AB",),
+            required=("Bearer [REDACTED]", "CustomHeader1", "val_ok_ab"),
+        )
+
+    # B1c: simultaneous Stage + Header + Value wrap, Digest whitespace co-wrap, and 4-col co-wrap.
+    long_tok_c = "tok_9f8e7d6c5b4a3210_7vKe3pJh5Wb0dCsY"
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for hdr_w in ("X-Goog-Colab-Token", "X-Colab-Runtime-Proxy-Token:"):
+            tbl_3w = Table(box=bstyle)
+            tbl_3w.add_column("Stage", max_width=8, overflow="fold")
+            tbl_3w.add_column("Header", max_width=10, overflow="fold")
+            tbl_3w.add_column("Value", max_width=14, overflow="fold")
+            tbl_3w.add_row("train_stage_alpha_run", hdr_w, long_tok_c)
+            tbl_3w.add_row("eval", "", "val_loss=0.1234")
+            buf_3w = io.StringIO()
+            Console(file=buf_3w, width=48, force_terminal=False).print(tbl_3w)
+            _assert_variants(
+                f"B1c 3-way wrap {bname} {hdr_w}",
+                buf_3w.getvalue(),
+                forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
+                required=("eval", "val_loss=0.123"),
+            )
+        tbl_dg = Table(box=bstyle)
+        tbl_dg.add_column("Stage", max_width=10, overflow="fold")
+        tbl_dg.add_column("Header", overflow="fold")
+        tbl_dg.add_column("Value", max_width=22, overflow="fold")
+        tbl_dg.add_row(
+            "train_stage_alpha",
+            "Authorization",
+            f"Digest username=alice response={long_tok_c}",
+        )
+        tbl_dg.add_row("eval", "", "val_loss=0.1234")
+        buf_dg = io.StringIO()
+        Console(file=buf_dg, width=60, force_terminal=False).print(tbl_dg)
+        _assert_variants(
+            f"B1c Digest space co-wrap {bname}",
+            buf_dg.getvalue(),
+            forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
+            required=("Digest [REDACTED]", "eval", "val_loss=0.1234"),
+        )
+    tbl_4c = Table(box=box.SQUARE)
+    tbl_4c.add_column("Run", max_width=6, overflow="fold")
+    tbl_4c.add_column("Stage", max_width=8, overflow="fold")
+    tbl_4c.add_column("Header", max_width=12, overflow="fold")
+    tbl_4c.add_column("Value", max_width=14, overflow="fold")
+    tbl_4c.add_row("run_001_exp", "train_stage_a", "X-Goog-Colab-Token", long_tok_c)
+    tbl_4c.add_row("run_02", "eval", "", "val_loss=0.1234")
+    buf_4c = io.StringIO()
+    Console(file=buf_4c, width=56, force_terminal=False).print(tbl_4c)
+    _assert_variants(
+        "B1c 4-col co-wrap",
+        buf_4c.getvalue(),
+        forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
+        required=("run_02", "eval", "val_loss=0.123"),
+    )
+
+    # B2: 3-col borderless + short trailing log bridging col 0|1, HORIZONTALS show_header=False + 4-col prose,
+    # and double-spaced body cell preservation.
+    for bname, bstyle in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("SIMPLE_HEAVY", box.SIMPLE_HEAVY),
+    ):
+        tbl_b23 = Table(box=bstyle)
+        tbl_b23.add_column("Stage")
+        tbl_b23.add_column("Header")
+        tbl_b23.add_column("Value")
+        tbl_b23.add_row("train", "X-Goog-Colab-Token", long_tok_c)
+        buf_b23 = io.StringIO()
+        Console(file=buf_b23, width=100, force_terminal=False).print(tbl_b23)
+        base_b23 = buf_b23.getvalue().rstrip()
+        for trail_s in ("INFO ok", "INFO epoch 1 done", "  INFO ok", "INFO"):
+            _assert_variants(
+                f"B2 3-col {bname} {trail_s!r}",
+                base_b23 + "\n" + trail_s + "\n",
+                forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
+                required=(trail_s,),
+            )
+    tbl_nh = Table(box=box.HORIZONTALS, show_header=False)
+    tbl_nh.add_column("Header")
+    tbl_nh.add_column("Value")
+    tbl_nh.add_row("X-Goog-Colab-Token", long_tok_c)
+    tbl_nh.add_row("Status", "ok")
+    buf_nh = io.StringIO()
+    Console(file=buf_nh, width=60, force_terminal=False).print(tbl_nh)
+    _assert_variants(
+        "B2 HORIZONTALS show_header=False after 4-col prose",
+        "INFO   step 1   epoch 2   done\n" + buf_nh.getvalue(),
+        forbidden=("9f8e7d6c", "7vKe3pJh"),
+        required=("INFO   step 1   epoch 2   done", "Status", "ok"),
+    )
+    tbl_ds = Table(box=box.SIMPLE)
+    tbl_ds.add_column("Header")
+    tbl_ds.add_column("Value")
+    tbl_ds.add_row("foo  bar", "ok")
+    tbl_ds.add_row("X-Goog-Colab-Token", long_tok_c)
+    buf_ds = io.StringIO()
+    Console(file=buf_ds, width=70, force_terminal=False).print(tbl_ds)
+    _assert_variants(
+        "B2 double-spaced cell body",
+        buf_ds.getvalue().rstrip() + "\nINFO done\n",
+        forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
+        required=("foo  bar", "INFO done"),
+    )

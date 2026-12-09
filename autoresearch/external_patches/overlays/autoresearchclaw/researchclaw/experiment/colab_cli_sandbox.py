@@ -580,8 +580,9 @@ _KNOWN_AUTH_SCHEMES = (
     r"Negotiate|NTLM|HOBA|Mutual|SCRAM-SHA-256|SCRAM-SHA-1|vapid|DPoP|"
     r"Bot|MAC|Hawk|Signature|Key|Session)"
 )
+_WRAP_HS_PAT = r"(?:[ \t]|\\\\t|\\t)"
 _AUTH_SCHEME_OPT = (
-    rf"(?:{_KNOWN_AUTH_SCHEMES}[ \t]+|(?!{_KNOWN_AUTH_SCHEMES}[ \t]+))"
+    rf"(?:{_KNOWN_AUTH_SCHEMES}{_WRAP_HS_PAT}+|(?!{_KNOWN_AUTH_SCHEMES}{_WRAP_HS_PAT}+))"
 )
 _BENIGN_LOG_KEYS = (
     r"(?:status|status_code|http_status|code|rc|method|host|path|url|err|error|"
@@ -629,7 +630,7 @@ _AUTH_UNKNOWN_CONT = (
     r'"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
     r"|(?!\[REDACTED\])"
-    r"(?![A-Za-z][A-Za-z0-9_-]*[ \t]*:(?:[ \t]|$))"
+    rf"(?![A-Za-z][A-Za-z0-9_-]*{_WRAP_HS_PAT}*:(?:{_WRAP_HS_PAT}|$))"
     rf"(?!{_ANY_URI_SCHEME}://)"
     rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]*(?=[\s\"'\\<>)}}\],;]|$))"
     rf"(?:{_AUTH_PARAM}|{_AUTH_UNQUOTED_TOK})"
@@ -641,7 +642,7 @@ _AUTH_VAL_UNKNOWN = (
     + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
-    + r"|[A-Za-z0-9_][A-Za-z0-9_./-]*(?:[ \t]+"
+    + rf"|[A-Za-z0-9_][A-Za-z0-9_./-]*(?:{_WRAP_HS_PAT}+"
     + _AUTH_UNKNOWN_CONT
     + r")+(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
@@ -664,13 +665,12 @@ _AUTH_VAL_TOKEN68 = (
     _AUTH_SINGLE_TOKEN + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM_NON_METRIC + r")*"
 )
 _ESC_WS_OR_NON_WORD_LB = r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9_-]))"
-_WRAP_HS_PAT = r"(?:[ \t]|\\\\t|\\t)"
 _AUTH_HEADER_RE = re.compile(
-    rf'({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
+    rf'({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization["\']?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
-    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[\"']?[ \t]*[:=][ \t]*'{_AUTH_SCHEME_OPT})"
+    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[\"']?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*'{_AUTH_SCHEME_OPT})"
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
-    rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
+    rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
     rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*{_TOKEN68_AUTH_SCHEMES}{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
@@ -6517,6 +6517,37 @@ _RICH_PAIRED_AUTH_SCHEME_RE = re.compile(
 _RICH_HTTP_HEADER_LABEL_RE = re.compile(
     r"^(?:X-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|[A-Z][a-z]+(?:-[A-Z][a-z0-9]+)+)$"
 )
+_RICH_SINGLE_WORD_HTTP_HEADERS: frozenset[str] = frozenset(
+    {
+        "accept",
+        "age",
+        "allow",
+        "connection",
+        "cookie",
+        "date",
+        "dnt",
+        "etag",
+        "expect",
+        "expires",
+        "forwarded",
+        "from",
+        "host",
+        "http2",
+        "link",
+        "location",
+        "origin",
+        "pragma",
+        "range",
+        "referer",
+        "server",
+        "te",
+        "trailer",
+        "upgrade",
+        "vary",
+        "via",
+        "warning",
+    }
+)
 _RICH_VERSION_LABEL_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
 
 
@@ -6762,7 +6793,10 @@ def _process_rich_row_sequence(
                         joined_k = k_txt
                         k_cur = r_i + 1
                         while k_cur < n_rows and k_cur < r_i + 5:
-                            if any(block_rows[k_cur][p][2] for p in range(c_idx)):
+                            if any(block_rows[k_cur][p][2] for p in range(c_idx)) and (
+                                first_empty_to_nonempty[k_cur] < c_idx
+                                or first_unfilled_wrap_col[k_cur] < c_idx
+                            ):
                                 break
                             nxt_k = block_rows[k_cur][c_idx][2]
                             if not nxt_k:
@@ -6811,6 +6845,7 @@ def _process_rich_row_sequence(
                     next_same_col_is_hdr_label = bool(
                         next_same_col_s.endswith(":")
                         or next_same_col_norm in _RICH_PAIRED_SECRET_HEADERS
+                        or next_same_col_norm in _RICH_SINGLE_WORD_HTTP_HEADERS
                         or _RICH_HTTP_HEADER_LABEL_RE.match(next_same_col_s) is not None
                         or (
                             next_same_col_s.endswith("-")
@@ -6829,9 +6864,8 @@ def _process_rich_row_sequence(
                             key_cell_txt.endswith(":")
                             and not next_same_col_is_hdr_label
                         ):
-                            next_adj_nonempty = bool(
-                                block_rows[key_end_r + 1][c_idx + 1][2]
-                            )
+                            next_adj_txt = block_rows[key_end_r + 1][c_idx + 1][2]
+                            next_adj_nonempty = bool(next_adj_txt)
                             adj_cur_txt = block_rows[key_end_r][c_idx + 1][2]
                             adj_is_auth_val = bool(
                                 k_norm in ("authorization", "proxy-authorization")
@@ -6841,6 +6875,68 @@ def _process_rich_row_sequence(
                             adj_is_multiword = (
                                 (" " in adj_cur_txt or "\t" in adj_cur_txt)
                                 and not adj_is_auth_val
+                            )
+                            adj_joined = adj_cur_txt + next_adj_txt
+                            adj_is_non_secret_metric = bool(
+                                adj_cur_txt
+                                and not adj_is_auth_val
+                                and (
+                                    (
+                                        _PURE_NUMERIC_SCALAR_CELL_RE.match(adj_cur_txt)
+                                        is not None
+                                        and not adj_cur_txt.isdigit()
+                                    )
+                                    or _NUMERIC_METRIC_LINE_RE.match(adj_cur_txt)
+                                    is not None
+                                    or _COLON_METRIC_RE.match(adj_cur_txt) is not None
+                                    or _RICH_PLAIN_STATUS_CELL_RE.match(adj_cur_txt)
+                                    is not None
+                                    or _is_non_auth_scalar_metric_kv(
+                                        adj_cur_txt, allow_param=False
+                                    )
+                                    or _is_non_auth_benign_log_kv(
+                                        adj_cur_txt, allow_param=False
+                                    )
+                                    or (
+                                        next_adj_txt
+                                        and (
+                                            (
+                                                _PURE_NUMERIC_SCALAR_CELL_RE.match(
+                                                    adj_joined
+                                                )
+                                                is not None
+                                                and not adj_joined.isdigit()
+                                            )
+                                            or _NUMERIC_METRIC_LINE_RE.match(adj_joined)
+                                            is not None
+                                            or _is_non_auth_scalar_metric_kv(
+                                                adj_joined, allow_param=False
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            key_cell = block_rows[key_end_r][c_idx]
+                            key_pad = (
+                                key_cell[5]
+                                if col_is_right_just[c_idx]
+                                else key_cell[3]
+                            )
+                            key_bp = col_base_pads[c_idx]
+                            fw_end_k = 0
+                            while fw_end_k < len(next_same_col_s) and next_same_col_s[
+                                fw_end_k
+                            ] not in (" ", "\t"):
+                                fw_end_k += 1
+                            key_fits_next_word = bool(
+                                key_pad > key_bp
+                                and 1
+                                + _rich_display_width(
+                                    next_same_col_s[:fw_end_k],
+                                    escape_level=escape_level,
+                                    unescape_json=True,
+                                )
+                                <= key_pad - key_bp
                             )
                             nxt_single_tok = (
                                 " " not in next_same_col_s
@@ -6867,7 +6963,8 @@ def _process_rich_row_sequence(
                                     and len(next_same_col_s) >= 8
                                 )
                                 or (
-                                    nxt_single_tok
+                                    not adj_is_auth_val
+                                    and nxt_single_tok
                                     and len(next_same_col_s) >= 10
                                     and (
                                         (
@@ -6899,11 +6996,35 @@ def _process_rich_row_sequence(
                                 )
                             )
                             is_self_cont_row = (
-                                not next_adj_nonempty or looks_like_cont_val
+                                not next_adj_nonempty
+                                or looks_like_cont_val
+                                or (adj_is_non_secret_metric and not key_fits_next_word)
                             )
                     if is_self_cont_row:
                         r_i = key_end_r + 1
                         continue
+                    is_auth_pair_hdr = k_norm in ("authorization", "proxy-authorization")
+                    first_pair_val = next(
+                        (
+                            block_rows[rv][c_idx + 1][2]
+                            for rv in range(r_i, key_end_r + 1)
+                            if block_rows[rv][c_idx + 1][2]
+                        ),
+                        "",
+                    )
+                    m_first_sc = (
+                        _RICH_PAIRED_AUTH_SCHEME_RE.match(first_pair_val)
+                        if is_auth_pair_hdr
+                        else None
+                    )
+                    is_auth_param_pair = bool(
+                        is_auth_pair_hdr
+                        and (
+                            m_first_sc is None
+                            or m_first_sc.group(1).lower()
+                            not in _RICH_TOKEN68_AUTH_SCHEMES
+                        )
+                    )
                     val_end_r = key_end_r
                     r_nxt = key_end_r + 1
                     while r_nxt < n_rows:
@@ -6929,16 +7050,35 @@ def _process_rich_row_sequence(
                             val_bp = col_base_pads[c_idx + 1]
                             m_sc = (
                                 _RICH_PAIRED_AUTH_SCHEME_RE.match(prev_v_cell[2])
-                                if k_norm in ("authorization", "proxy-authorization")
+                                if is_auth_pair_hdr
                                 else None
                             )
                             prev_v_is_scheme_only = bool(
                                 m_sc is not None
                                 and not prev_v_cell[2][m_sc.end() :].strip()
                             )
+                            val_space_wrapped = False
+                            if prev_v_pad > val_bp and (
+                                is_auth_pair_hdr or " " in prev_v_cell[2]
+                            ):
+                                v_fw_end = 0
+                                while v_fw_end < len(nxt_val_txt) and nxt_val_txt[
+                                    v_fw_end
+                                ] not in (" ", "\t"):
+                                    v_fw_end += 1
+                                val_space_wrapped = (
+                                    1
+                                    + _rich_display_width(
+                                        nxt_val_txt[:v_fw_end],
+                                        escape_level=escape_level,
+                                        unescape_json=True,
+                                    )
+                                    > prev_v_pad - val_bp
+                                )
                             if (
                                 prev_v_pad > val_bp
                                 and not prev_v_is_scheme_only
+                                and not val_space_wrapped
                                 and not prev_v_cell[2].endswith(
                                     ("-", "/", "=", "_", ".", ",", ":")
                                 )
@@ -6948,6 +7088,7 @@ def _process_rich_row_sequence(
                                 [prev_v_cell[2], nxt_val_txt],
                                 1,
                                 is_first_value_line=prev_v_is_scheme_only,
+                                allow_param=is_auth_param_pair,
                                 nonempty_other_col=[True, True],
                             ):
                                 break
@@ -7203,19 +7344,21 @@ def _process_rich_row_sequence(
     # Borderless Rich tables (`SIMPLE`, `SIMPLE_HEAD`, `SIMPLE_HEAVY`, `HORIZONTALS`):
     # triggered strictly by a standalone horizontal rule (`─`/`━`/`═`, len >= 8) followed by
     # display-width-aligned body rows separated by >= 2-column vertical whitespace gutters.
-    def _has_two_borderless_cols(occ: list[bool], width: int) -> bool:
+    def _count_borderless_cols(occ: list[bool], width: int) -> int:
+        cols = 0
         off = 0
         while off < width and not occ[off]:
             off += 1
         while off < width:
+            cols += 1
             while off < width and occ[off]:
                 off += 1
             gap_start = off
             while off < width and not occ[off]:
                 off += 1
-            if off < width and (off - gap_start) >= 2:
-                return True
-        return False
+            if off < width and (off - gap_start) < 2:
+                cols -= 1
+        return cols
 
     n_seq = len(rows)
     ri = 0
@@ -7224,8 +7367,11 @@ def _process_rich_row_sequence(
         if not _is_rich_hrule_line(text, rs, re_, escape_level=escape_level):
             ri += 1
             continue
-        rule_w = _rich_display_width(
-            text[rs:re_].rstrip("\r"), escape_level=escape_level, unescape_json=True
+        rule_w, rule_toks = _map_rich_line_display_cols(
+            text, rs, re_, escape_level=escape_level
+        )
+        rule_lead = next(
+            (c0 for c0, _c1, _ts, _te, is_ws in rule_toks if not is_ws), 0
         )
         header_mapped: list[tuple[int, int, int, list[tuple[int, int, int, int, bool]]]] = []
         if ri > 0:
@@ -7240,7 +7386,13 @@ def _process_rich_row_sequence(
                 h_w, h_toks = _map_rich_line_display_cols(
                     text, hs, he, escape_level=escape_level
                 )
-                if 0 < h_w <= rule_w + 2:
+                h_first_col = next(
+                    (c0 for c0, _c1, _ts, _te, is_ws in h_toks if not is_ws),
+                    rule_lead,
+                )
+                if 0 < h_w <= rule_w + 2 and (
+                    rule_lead == 0 or h_first_col >= rule_lead
+                ):
                     header_mapped.append((hs, he, h_w, h_toks))
         occ_lim = rule_w + 2
         occ_so_far = [False] * occ_lim
@@ -7250,7 +7402,9 @@ def _process_rich_row_sequence(
                     lim = c1 if c1 < occ_lim else occ_lim
                     for c_idx in range(c0, lim):
                         occ_so_far[c_idx] = True
-        had_two_cols = _has_two_borderless_cols(occ_so_far, rule_w)
+        header_cols = _count_borderless_cols(occ_so_far, rule_w)
+        min_borderless_cols = header_cols if header_cols >= 2 else 2
+        had_min_cols = header_cols >= min_borderless_cols
         body_end_i = ri + 1
         body_groups: list[
             list[tuple[int, int, int, list[tuple[int, int, int, int, bool]]]]
@@ -7307,7 +7461,7 @@ def _process_rich_row_sequence(
                                         lim_n = c1 if c1 < len(n_only_occ) else len(n_only_occ)
                                         for c_idx in range(c0, lim_n):
                                             n_only_occ[c_idx] = True
-                                n_ok = _has_two_borderless_cols(n_only_occ, n_w)
+                                n_ok = _count_borderless_cols(n_only_occ, n_w) >= 2
                             if n_ok:
                                 probe_occ = list(occ_so_far)
                                 for c0, c1, _ts, _te, is_ws in n_toks:
@@ -7315,7 +7469,10 @@ def _process_rich_row_sequence(
                                         lim = c1 if c1 < occ_lim else occ_lim
                                         for c_idx in range(c0, lim):
                                             probe_occ[c_idx] = True
-                                if _has_two_borderless_cols(probe_occ, max(rule_w, n_w)):
+                                if (
+                                    _count_borderless_cols(probe_occ, max(rule_w, n_w))
+                                    >= min_borderless_cols
+                                ):
                                     body_groups.append(cur_group)
                                     cur_group = []
                                     body_end_i += 1
@@ -7326,7 +7483,12 @@ def _process_rich_row_sequence(
             )
             if b_w <= 0 or b_w > rule_w + 2:
                 break
-            if (cur_group or body_groups) and had_two_cols:
+            b_first_col = next(
+                (c0 for c0, _c1, _ts, _te, is_ws in b_toks if not is_ws), rule_lead
+            )
+            if (cur_group or body_groups) and rule_lead > 0 and b_first_col < rule_lead:
+                break
+            if (cur_group or body_groups) and had_min_cols:
                 flipped: list[int] = []
                 for c0, c1, _ts, _te, is_ws in b_toks:
                     if not is_ws:
@@ -7335,8 +7497,10 @@ def _process_rich_row_sequence(
                             if not occ_so_far[c_idx]:
                                 occ_so_far[c_idx] = True
                                 flipped.append(c_idx)
-                if flipped and not _has_two_borderless_cols(
-                    occ_so_far, max(rule_w, b_w)
+                if (
+                    flipped
+                    and _count_borderless_cols(occ_so_far, max(rule_w, b_w))
+                    < min_borderless_cols
                 ):
                     for c_idx in flipped:
                         occ_so_far[c_idx] = False
@@ -7350,7 +7514,10 @@ def _process_rich_row_sequence(
                     lim = c1 if c1 < occ_lim else occ_lim
                     for c_idx in range(c0, lim):
                         occ_so_far[c_idx] = True
-            had_two_cols = _has_two_borderless_cols(occ_so_far, max(rule_w, b_w))
+            had_min_cols = (
+                _count_borderless_cols(occ_so_far, max(rule_w, b_w))
+                >= min_borderless_cols
+            )
             body_end_i += 1
         if cur_group:
             body_groups.append(cur_group)
@@ -7388,6 +7555,8 @@ def _process_rich_row_sequence(
                 if len(col_spans) >= 2:
                     padded_spans: list[tuple[int, int]] = []
                     borderless_gutters: list[int] = []
+                    edge_pad = min(4, max(0, col_spans[0][0] - rule_lead))
+                    gutter_cap = max(3, 2 * edge_pad + 1)
                     for ci, (cs_col, ce_col) in enumerate(col_spans):
                         span_end_col = (
                             col_spans[ci + 1][0]
@@ -7396,7 +7565,9 @@ def _process_rich_row_sequence(
                         )
                         padded_spans.append((cs_col, span_end_col))
                         borderless_gutters.append(
-                            span_end_col - ce_col if ci + 1 < len(col_spans) else 1
+                            min(span_end_col - ce_col, gutter_cap)
+                            if ci + 1 < len(col_spans)
+                            else 1
                         )
                     for grp in body_groups:
                         borderless_rows: list[
