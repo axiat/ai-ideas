@@ -647,20 +647,17 @@ _AUTH_PARAM_NON_METRIC_RFC = (
 _AUTH_BRIDGE_PARAM = (
     rf"(?:host|port|method|path|url)=(?![^&\s\"'\\<>)}}\],;]*==){_AUTH_UNQUOTED_TOK}(?=[\s\"'\\<>)}}\],;]|$)"
 )
-_AUTH_PARAM_LIST_TAIL = (
-    r"(?:(?:[ \t]*+,[ \t]*+"
-    + _AUTH_BRIDGE_PARAM
-    + r")*+[ \t]*+,[ \t]*+"
-    + _AUTH_PARAM_NON_METRIC_RFC
-    + r")*"
+_AUTH_SPACE_BRIDGE_PARAM = (
+    rf"(?:host|port|method|path|url|ts|timestamp)=(?![^&\s\"'\\<>)}}\],;]*==){_AUTH_UNQUOTED_TOK}(?=[\s\"'\\<>)}}\],;]|$)"
 )
-_AUTH_PARAM_LIST_TAIL_PLUS = (
-    r"(?:(?:[ \t]*+,[ \t]*+"
+_AUTH_COMMA_STEP = (
+    r"(?:[ \t]*+,(?:[ \t]|\\\\t|\\t)*+"
     + _AUTH_BRIDGE_PARAM
-    + r")*+[ \t]*+,[ \t]*+"
+    + r")*+[ \t]*+,(?:[ \t]|\\\\t|\\t)*+"
     + _AUTH_PARAM_NON_METRIC_RFC
-    + r")+"
 )
+_AUTH_PARAM_LIST_TAIL = r"(?:" + _AUTH_COMMA_STEP + r")*"
+_AUTH_PARAM_LIST_TAIL_PLUS = r"(?:" + _AUTH_COMMA_STEP + r")+"
 _AUTH_VAL_KNOWN = (
     r"(?:"
     + _AUTH_PARAM
@@ -691,12 +688,15 @@ _AUTH_TAB_NON_CRED_LA = (
     rf"Phase|Trial|Fold|Seed|Train|Eval|Val|Test|Model|Dataset|Metric|Loss|Acc|Status)"
     rf"(?:[_.-](?:[0-9]++|v[0-9]++|[a-z]{{1,12}}|[A-Z]))++(?=$|[{_AUTH_TOK_EXCL}])))"
     rf"(?![A-Za-z_][A-Za-z0-9_.-]*+=(?!=)(?:[^{_AUTH_TOK_EXCL}]|"
-    r'(?:\\\\\\"|\\"|["\'])(?![,}\]\s]|$)))'
+    r'\\\\\\"(?!(?:[,}\])\s>;"]|\\"(?=[,}\])\s>;"]|$)|$))|\\"(?![,}\])\s>;"]|$)|"(?![,}\])\s>;]|$)|\x27(?![,}\])\s>;]|$)))'
 )
 _AUTH_TAB_CRED_LA = (
     _AUTH_TAB_NON_CRED_LA
     + r"(?:"
     r"(?:tok_|sk_|pk_|rp_|sec_|ghp_|gho_|glpat-|xox[baprs]-|ya29\.|(?-i:eyJ|AKIA|AIza))"
+    rf"|(?=[A-Za-z0-9+/_-]{{2}}==(?=$|[{_AUTH_TOK_EXCL}]))"
+    rf"|(?=[A-Za-z0-9+/_-]{{3}}=(?=$|[{_AUTH_TOK_EXCL}]))"
+    r"(?:(?=[A-Za-z_-]*+[0-9+/])|(?-i:(?=[a-z0-9+/_-]*+[A-Z])(?=[A-Z0-9+/_-]*+[a-z])))"
     rf"|(?=[^{_AUTH_TOK_EXCL}]{{8}})"
     r"(?:"
     rf"(?=[^{_AUTH_TOK_EXCL}0-9]*+[0-9])(?=[^{_AUTH_TOK_EXCL}A-Za-z]*+[A-Za-z])"
@@ -735,33 +735,50 @@ _AUTH_UNKNOWN_TAB_CONT = (
     + rf"(?:{_AUTH_TAB_PARAM}|{_AUTH_TAB_CRED_LA}{_AUTH_UNQUOTED_TOK})"
     r")"
 )
+_AUTH_SPACE_STEP = (
+    r"(?: ++"
+    + _AUTH_SPACE_BRIDGE_PARAM
+    + r")*+ ++"
+    + _AUTH_UNKNOWN_CONT
+)
+_AUTH_UNKNOWN_MIXED_TAIL = (
+    r"(?:"
+    + _AUTH_COMMA_STEP
+    + r"|"
+    + _AUTH_SPACE_STEP
+    + r")*"
+)
 _AUTH_TAB_BRANCH_BODY = (
     r"(?:"
     + _AUTH_UNKNOWN_TAB_CONT
-    + r"(?: ++"
-    + _AUTH_UNKNOWN_CONT
-    + r")*"
-    + _AUTH_PARAM_LIST_TAIL
+    + _AUTH_UNKNOWN_MIXED_TAIL
     + r"|"
     + rf"(?:{_AUTH_PARAM_NON_METRIC_RFC}|{_AUTH_BRIDGE_PARAM})"
-    + _AUTH_PARAM_LIST_TAIL_PLUS
+    + r"(?:"
+    + _AUTH_COMMA_STEP
+    + r"|(?: ++"
+    + _AUTH_SPACE_BRIDGE_PARAM
+    + r")*+ ++"
+    + _AUTH_TAB_PARAM
+    + r")"
+    + _AUTH_UNKNOWN_MIXED_TAIL
     + r")"
 )
 _AUTH_VAL_UNKNOWN = (
     r"(?:"
     + _AUTH_PARAM
-    + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
-    + r")*"
+    + _AUTH_PARAM_LIST_TAIL
     + r"|[A-Za-z0-9_][A-Za-z0-9_./-]*+ ++(?:"
     + _AUTH_UNKNOWN_CONT
-    + r"(?: ++"
-    + _AUTH_UNKNOWN_CONT
-    + r")*"
-    + _AUTH_PARAM_LIST_TAIL
+    + _AUTH_UNKNOWN_MIXED_TAIL
     + r"|"
-    + rf"(?:{_AUTH_PARAM_NON_METRIC_RFC}|{_AUTH_BRIDGE_PARAM})"
-    + _AUTH_PARAM_LIST_TAIL_PLUS
+    + _AUTH_SPACE_BRIDGE_PARAM
+    + r"(?:"
+    + _AUTH_COMMA_STEP
+    + r"|"
+    + _AUTH_SPACE_STEP
+    + r")"
+    + _AUTH_UNKNOWN_MIXED_TAIL
     + r")"
     + r"|[A-Za-z0-9_][A-Za-z0-9_./-]*+ *+(?:\t|\\\\t|\\t)(?:[ \t]|\\\\t|\\t)*+"
     + _AUTH_TAB_BRANCH_BODY
@@ -6645,10 +6662,20 @@ _RICH_HTTP_HEADER_LABEL_RE = re.compile(
     r"X-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*"
     r"|[A-Z][a-z]+(?:-[A-Z][a-z0-9]+)+"
     r"|(?!(?:sk|pk|tok|rp|ghp|gho|glpat|xox[baprs])-)"
-    r"(?:x-[a-z][a-z0-9]{0,19}(?:-[a-z0-9]{1,20})+"
-    r"|x-[a-z]{2,20}"
-    r"|[a-z]{2,20}(?:-(?:[a-z]{1,20}|md5|sha\d+|v\d+))+)"
+    r"(?:x-(?:[a-z0-9]{1,20}(?:-[a-z0-9]{1,20})+|[a-z]{2,20})"
+    r"|(?:accept|access-control|alt|b3|cache|cdn|cf|content|cross-origin|early|"
+    r"expect|fastly|fly|grpc|http2|if|keep|last|max|ot|permissions|proxy|"
+    r"referrer|retry|sec|server|set|strict|timing|trace|transfer|upgrade|user|"
+    r"www)(?:-[a-z0-9]{1,20})+)"
     r")$"
+)
+_RICH_HTTP2_PSEUDO_HEADERS: frozenset[str] = frozenset(
+    {":authority", ":method", ":path", ":protocol", ":scheme", ":status"}
+)
+_RICH_LOWER_SNAKE_LABEL_RE = re.compile(
+    r"^(?!(?:tok|sk|pk|rp|sec|ghp|gho)_)"
+    r"(?!.*(?:secret|token|passwd|password|credential|bearer|oauth|apikey|api_key))"
+    r"[a-z]{2,16}(?:_[a-z]{2,16}){1,2}$"
 )
 _RICH_SINGLE_WORD_HTTP_HEADERS: frozenset[str] = frozenset(
     {
@@ -6732,12 +6759,17 @@ _RICH_COMMON_FIELD_LABELS: frozenset[str] = frozenset(
         "accuracy",
     }
 )
-_RICH_ROW_STAGE_LABEL_START_RE = re.compile(
+_RICH_CORE_ROW_STAGE_START_RE = re.compile(
     r"^(?:eval|test|val|validation|train|training|infer|inference|dev|"
-    r"bench|benchmark|metric|metrics|result|results|summary|status|score|"
-    r"loss|acc|accuracy|step|epoch|iter|batch|phase|stage|run|trial|fold|"
-    r"check|verify|report|output|final|setup|teardown|cleanup|init)"
+    r"bench|benchmark|result|results|summary|check|verify|report|setup|"
+    r"teardown|cleanup|init|predict|deploy|export)"
     r"(?:$|[_.\s/-]|[0-9])",
+    re.IGNORECASE,
+)
+_RICH_EXT_ROW_STAGE_START_RE = re.compile(
+    r"^(?:(?:metric|metrics|status|score|loss|acc|accuracy|output|final)"
+    r"(?:$|[_.\s/-]|[0-9])"
+    r"|(?:step|epoch|iter|batch|phase|stage|run|trial|fold)(?:[_./-]|[0-9]))",
     re.IGNORECASE,
 )
 _RICH_SECRET_TOKEN_PREFIXES: tuple[str, ...] = (
@@ -6807,8 +6839,8 @@ def _rich_cell_looks_like_secret_token(s: str) -> bool:
     return False
 
 
-def _rich_has_closing_pair_quote(s: str, delim: str) -> bool:
-    """Return True iff *s* contains an unescaped closing *delim* quote."""
+def _rich_has_closing_pair_quote(s: str, delim: str, *, leading_bs: int = 0) -> bool:
+    """Return True iff *s* contains an unescaped closing *delim* quote (accounting for *leading_bs*)."""
     if not s or not delim:
         return False
     if delim == "'":
@@ -6832,10 +6864,21 @@ def _rich_has_closing_pair_quote(s: str, delim: str) -> bool:
         while j >= 0 and s[j] == "\\":
             bs += 1
             j -= 1
+        if j < 0:
+            bs += leading_bs
         if bs % mod == rem:
             return True
         i = idx + 1
     return False
+
+
+def _rich_trailing_backslashes(s: str, *, prev_bs: int = 0) -> int:
+    """Return trailing backslash count at the end of *s*, carrying *prev_bs* if *s* is all backslashes."""
+    k = len(s) - 1
+    while k >= 0 and s[k] == "\\":
+        k -= 1
+    cnt = len(s) - 1 - k
+    return prev_bs + cnt if k < 0 else cnt
 
 
 def _rich_leading_pair_quote_delim(s: str) -> str:
@@ -7178,6 +7221,7 @@ def _process_rich_row_sequence(
                     next_same_col_norm = next_same_col_s.rstrip(":").strip().lower()
                     next_same_col_is_hdr_label = bool(
                         next_same_col_s.endswith(":")
+                        or next_same_col_s.lower() in _RICH_HTTP2_PSEUDO_HEADERS
                         or next_same_col_norm in _RICH_PAIRED_SECRET_HEADERS
                         or next_same_col_norm in _RICH_SINGLE_WORD_HTTP_HEADERS
                         or _RICH_HTTP_HEADER_LABEL_RE.match(next_same_col_s) is not None
@@ -7192,7 +7236,12 @@ def _process_rich_row_sequence(
                     )
                     is_self_cont_row = False
                     if key_end_r + 1 < n_rows and next_same_col_txt:
-                        if next_same_col_txt.lstrip().startswith(":"):
+                        if (
+                            not key_cell_txt.endswith(":")
+                            and next_same_col_txt.lstrip().startswith(":")
+                            and next_same_col_s.lower()
+                            not in _RICH_HTTP2_PSEUDO_HEADERS
+                        ):
                             is_self_cont_row = True
                         elif (
                             key_cell_txt.endswith(":")
@@ -7217,14 +7266,22 @@ def _process_rich_row_sequence(
                                 else ""
                             )
                             adj_url_joined = adj_joined
+                            if key_end_r > r_i:
+                                adj_url_joined = "".join(
+                                    block_rows[rv][c_idx + 1][2]
+                                    for rv in range(r_i, key_end_r + 2)
+                                    if block_rows[rv][c_idx + 1][2]
+                                )
+                            adj_first_txt = block_rows[r_i][c_idx + 1][2]
                             if (
                                 next_adj_txt
-                                and adj_cur_txt[:4].lower() == "http"
+                                and adj_first_txt[:4].lower() == "http"
                                 and key_end_r + 2 < n_rows
                                 and block_rows[key_end_r + 2][c_idx + 1][2]
                             ):
                                 adj_url_joined = (
-                                    adj_joined + block_rows[key_end_r + 2][c_idx + 1][2]
+                                    adj_url_joined
+                                    + block_rows[key_end_r + 2][c_idx + 1][2]
                                 )
 
                             def _matches_non_secret_cell(cand: str) -> bool:
@@ -7304,6 +7361,8 @@ def _process_rich_row_sequence(
                                 _RICH_TITLECASE_LABEL_RE.match(next_same_col_s)
                                 is not None
                                 or next_same_col_norm in _RICH_COMMON_FIELD_LABELS
+                                or _RICH_LOWER_SNAKE_LABEL_RE.match(next_same_col_s)
+                                is not None
                             )
                             adj_looks_like_secret = _rich_cell_looks_like_secret_token(
                                 adj_cur_txt
@@ -7407,7 +7466,7 @@ def _process_rich_row_sequence(
                                     and not adj_looks_like_secret
                                     and not key_fits_next_word
                                     and not next_same_col_is_titlecase_label
-                                    and (not adj_fits_next_word or adj_is_prose_wrap)
+                                    and adj_is_prose_wrap
                                 )
                                 or (
                                     prev_cols_wrapped
@@ -7447,6 +7506,7 @@ def _process_rich_row_sequence(
                     val_end_r = key_end_r
                     in_quoted_pair_val = False
                     pair_quote_delim = ""
+                    pair_quote_trailing_bs = 0
                     if first_pair_val:
                         fp_after_sc = (
                             first_pair_val[m_first_sc.end() :].lstrip()
@@ -7459,6 +7519,9 @@ def _process_rich_row_sequence(
                         ):
                             in_quoted_pair_val = True
                             pair_quote_delim = fp_delim
+                            pair_quote_trailing_bs = _rich_trailing_backslashes(
+                                fp_after_sc[len(fp_delim) :]
+                            )
                     r_nxt = key_end_r + 1
                     while r_nxt < n_rows:
                         if block_rows[r_nxt][c_idx][2]:
@@ -7572,14 +7635,33 @@ def _process_rich_row_sequence(
                                                     ):
                                                         in_quoted_pair_val = True
                                                         pair_quote_delim = sp_delim
+                                                        pair_quote_trailing_bs = (
+                                                            _rich_trailing_backslashes(
+                                                                sp_nxt_txt[
+                                                                    len(sp_delim) :
+                                                                ]
+                                                            )
+                                                        )
                                                     else:
                                                         in_quoted_pair_val = False
                                                         pair_quote_delim = ""
-                                            elif in_quoted_pair_val and _rich_has_closing_pair_quote(
-                                                sp_nxt_txt, pair_quote_delim
-                                            ):
-                                                in_quoted_pair_val = False
-                                                pair_quote_delim = ""
+                                                        pair_quote_trailing_bs = 0
+                                            elif in_quoted_pair_val:
+                                                if _rich_has_closing_pair_quote(
+                                                    sp_nxt_txt,
+                                                    pair_quote_delim,
+                                                    leading_bs=pair_quote_trailing_bs,
+                                                ):
+                                                    in_quoted_pair_val = False
+                                                    pair_quote_delim = ""
+                                                    pair_quote_trailing_bs = 0
+                                                else:
+                                                    pair_quote_trailing_bs = (
+                                                        _rich_trailing_backslashes(
+                                                            sp_nxt_txt,
+                                                            prev_bs=pair_quote_trailing_bs,
+                                                        )
+                                                    )
                                             val_end_r = r_nxt + 1
                                             r_nxt += 2
                                             continue
@@ -7665,46 +7747,51 @@ def _process_rich_row_sequence(
                                         else j_prev_cell_la[3]
                                     )
                                 )
-                                j_prev_other_filled = all(
-                                    bool(block_rows[j_la - 1][p][2])
-                                    and (
+                                j_prev_other_wrapped = bool(
+                                    j_la == r_nxt
+                                    or (
+                                        first_empty_to_nonempty[j_la] >= c_idx
+                                        and first_unfilled_wrap_col[j_la] >= c_idx
+                                    )
+                                )
+                                j_other_is_new_row_start = False
+                                for p in range(c_idx):
+                                    p_cur_o = block_rows[j_la][p][2]
+                                    if not p_cur_o:
+                                        continue
+                                    p_prev_o = block_rows[j_la - 1][p][2]
+                                    if not p_prev_o or p_prev_o.endswith(
+                                        ("_", "-", "/", ".")
+                                    ):
+                                        continue
+                                    if _RICH_CORE_ROW_STAGE_START_RE.match(p_cur_o):
+                                        j_other_is_new_row_start = True
+                                        break
+                                    p_prev_o_pad = (
                                         block_rows[j_la - 1][p][5]
                                         if col_is_right_just[p]
                                         else block_rows[j_la - 1][p][3]
                                     )
-                                    <= col_base_pads[p]
-                                    for p in range(c_idx)
-                                    if block_rows[j_la][p][2]
-                                )
-                                j_other_is_new_row_start = any(
-                                    bool(block_rows[j_la - 1][p][2])
-                                    and not block_rows[j_la - 1][p][2].endswith(
-                                        ("_", "-", "/", ".")
+                                    p_fill_pad = (
+                                        col_base_pads[p]
+                                        if is_borderless_block
+                                        else min(col_base_pads[p], col_min_lead[p])
                                     )
-                                    and _RICH_ROW_STAGE_LABEL_START_RE.match(
-                                        block_rows[j_la][p][2]
-                                    )
-                                    is not None
-                                    for p in range(c_idx)
-                                    if block_rows[j_la][p][2]
+                                    if (
+                                        p_prev_o_pad <= p_fill_pad
+                                        and _RICH_EXT_ROW_STAGE_START_RE.match(p_cur_o)
+                                        is not None
+                                    ):
+                                        j_other_is_new_row_start = True
+                                        break
+                                j_cur_val_cell = block_rows[j_la][c_idx + 1]
+                                j_cur_val_pad = (
+                                    j_cur_val_cell[5]
+                                    if col_is_right_just[c_idx + 1]
+                                    else j_cur_val_cell[3]
                                 )
-                                j_cur_other_continues = bool(
-                                    not j_other_is_new_row_start
-                                    and j_la + 1 < n_rows
-                                    and not block_rows[j_la + 1][c_idx][2]
-                                    and any(
-                                        block_rows[j_la][p][2]
-                                        and block_rows[j_la + 1][p][2]
-                                        and (
-                                            block_rows[j_la][p][5]
-                                            if col_is_right_just[p]
-                                            else block_rows[j_la][p][3]
-                                        )
-                                        <= col_base_pads[p]
-                                        for p in range(c_idx)
-                                    )
-                                )
-                                j_next_val_continues = bool(
+                                j_next_val_continues = False
+                                if (
                                     j_la + 1 < n_rows
                                     and not block_rows[j_la + 1][c_idx][2]
                                     and block_rows[j_la + 1][c_idx + 1][2]
@@ -7718,6 +7805,63 @@ def _process_rich_row_sequence(
                                             and first_unfilled_wrap_col[j_la + 1]
                                             >= c_idx
                                         )
+                                    )
+                                ):
+                                    jn_txt = block_rows[j_la + 1][c_idx + 1][2]
+                                    if j_cur_val_pad <= val_bp:
+                                        j_next_val_continues = True
+                                    else:
+                                        jn_fw = 0
+                                        while jn_fw < len(jn_txt) and jn_txt[
+                                            jn_fw
+                                        ] not in (" ", "\t"):
+                                            jn_fw += 1
+                                        jn_does_not_fit = (
+                                            1
+                                            + _rich_display_width(
+                                                jn_txt[:jn_fw],
+                                                escape_level=escape_level,
+                                                unescape_json=True,
+                                            )
+                                            > j_cur_val_pad - val_bp
+                                        )
+                                        if jn_does_not_fit and not (
+                                            _PURE_NUMERIC_SCALAR_CELL_RE.match(jn_txt)
+                                            is not None
+                                            or _RICH_PLAIN_STATUS_CELL_RE.match(jn_txt)
+                                            is not None
+                                            or _is_non_auth_scalar_metric_kv(
+                                                jn_txt, allow_param=is_auth_param_pair
+                                            )
+                                            or _is_non_auth_benign_log_kv(
+                                                jn_txt, allow_param=is_auth_param_pair
+                                            )
+                                        ):
+                                            j_next_val_continues = True
+                                j_cur_other_continues = bool(
+                                    not j_other_is_new_row_start
+                                    and j_la + 1 < n_rows
+                                    and not block_rows[j_la + 1][c_idx][2]
+                                    and (
+                                        j_cur_val_pad <= val_bp
+                                        or not block_rows[j_la + 1][c_idx + 1][2]
+                                        or j_next_val_continues
+                                    )
+                                    and first_empty_to_nonempty[j_la + 1] >= c_idx
+                                    and any(
+                                        block_rows[j_la][p][2]
+                                        and block_rows[j_la + 1][p][2]
+                                        and (
+                                            (
+                                                block_rows[j_la][p][5]
+                                                if col_is_right_just[p]
+                                                else block_rows[j_la][p][3]
+                                            )
+                                            <= col_base_pads[p]
+                                            or first_unfilled_wrap_col[j_la + 1]
+                                            >= c_idx
+                                        )
+                                        for p in range(c_idx)
                                     )
                                 )
                                 j_has_cont_proof = bool(
@@ -7778,7 +7922,7 @@ def _process_rich_row_sequence(
                                             j_val_is_digit_tail = True
                                 j_suppress_other = bool(
                                     j_prev_pad <= val_bp
-                                    and j_prev_other_filled
+                                    and j_prev_other_wrapped
                                     and not j_other_is_new_row_start
                                     and (
                                         j_val_is_digit_tail
@@ -7833,19 +7977,69 @@ def _process_rich_row_sequence(
                                     ):
                                         in_quoted_pair_val = True
                                         pair_quote_delim = nxt_delim
+                                        pair_quote_trailing_bs = (
+                                            _rich_trailing_backslashes(
+                                                nxt_val_txt[len(nxt_delim) :]
+                                            )
+                                        )
                                     else:
                                         in_quoted_pair_val = False
                                         pair_quote_delim = ""
-                            elif in_quoted_pair_val and _rich_has_closing_pair_quote(
-                                nxt_val_txt, pair_quote_delim
-                            ):
-                                in_quoted_pair_val = False
-                                pair_quote_delim = ""
-                        elif in_quoted_pair_val and _rich_has_closing_pair_quote(
-                            nxt_val_txt, pair_quote_delim
-                        ):
-                            in_quoted_pair_val = False
-                            pair_quote_delim = ""
+                                        pair_quote_trailing_bs = 0
+                            elif in_quoted_pair_val:
+                                if _rich_has_closing_pair_quote(
+                                    nxt_val_txt,
+                                    pair_quote_delim,
+                                    leading_bs=pair_quote_trailing_bs,
+                                ):
+                                    in_quoted_pair_val = False
+                                    pair_quote_delim = ""
+                                    pair_quote_trailing_bs = 0
+                                else:
+                                    pair_quote_trailing_bs = _rich_trailing_backslashes(
+                                        nxt_val_txt, prev_bs=pair_quote_trailing_bs
+                                    )
+                        else:
+                            prev_v_txt_e = block_rows[r_nxt - 1][c_idx + 1][2]
+                            m_sc_e = (
+                                _RICH_PAIRED_AUTH_SCHEME_RE.match(prev_v_txt_e)
+                                if is_auth_pair_hdr
+                                else None
+                            )
+                            prev_v_e_scheme_only = bool(
+                                m_sc_e is not None
+                                and not prev_v_txt_e[m_sc_e.end() :].strip()
+                            )
+                            if prev_v_e_scheme_only:
+                                nxt_delim = _rich_leading_pair_quote_delim(nxt_val_txt)
+                                if nxt_delim:
+                                    if not _rich_has_closing_pair_quote(
+                                        nxt_val_txt[len(nxt_delim) :], nxt_delim
+                                    ):
+                                        in_quoted_pair_val = True
+                                        pair_quote_delim = nxt_delim
+                                        pair_quote_trailing_bs = (
+                                            _rich_trailing_backslashes(
+                                                nxt_val_txt[len(nxt_delim) :]
+                                            )
+                                        )
+                                    else:
+                                        in_quoted_pair_val = False
+                                        pair_quote_delim = ""
+                                        pair_quote_trailing_bs = 0
+                            elif in_quoted_pair_val:
+                                if _rich_has_closing_pair_quote(
+                                    nxt_val_txt,
+                                    pair_quote_delim,
+                                    leading_bs=pair_quote_trailing_bs,
+                                ):
+                                    in_quoted_pair_val = False
+                                    pair_quote_delim = ""
+                                    pair_quote_trailing_bs = 0
+                                else:
+                                    pair_quote_trailing_bs = _rich_trailing_backslashes(
+                                        nxt_val_txt, prev_bs=pair_quote_trailing_bs
+                                    )
                         val_end_r = r_nxt
                         r_nxt += 1
                     paired_key_end_rows.add((key_end_r, c_idx))
