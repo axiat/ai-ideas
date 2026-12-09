@@ -17321,3 +17321,463 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
                     forbidden=("tok_secret", "9876543210"),
                     required=("eval", neg_val, "[REDACTED]"),
                 )
+
+
+def test_r26_p1_colab_rfc_params_custom_tab_eval_metrics_and_http2_grouped() -> None:
+    """Round 26 regressions: RFC/unknown auth params, CustomScheme\\t, P1-4 eval preservation & quote reset, and P1-1 HTTP/2 lowercase grouped tables."""
+    import io
+    import time
+
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.experiment.colab_cli_sandbox import _redact_colab_secrets
+
+    def _assert_variants(
+        label: str,
+        raw: str,
+        *,
+        forbidden: tuple[str, ...],
+        required: tuple[str, ...],
+        eval_line_check: tuple[str, str] | None = None,
+    ) -> None:
+        for kind, payload in (
+            ("raw", raw),
+            ("1x", json.dumps({"stderr": raw})),
+            ("1x_utf8", json.dumps({"stderr": raw}, ensure_ascii=False)),
+            ("2x", json.dumps({"outer": json.dumps({"stderr": raw})})),
+        ):
+            out = _redact_colab_secrets(payload)
+            decoded = (
+                out
+                if kind == "raw"
+                else (
+                    json.loads(out)["stderr"]
+                    if kind.startswith("1x")
+                    else json.loads(json.loads(out)["outer"])["stderr"]
+                )
+            )
+            for sec in forbidden:
+                assert sec not in out and sec not in decoded, (label, kind, sec, out)
+            for keep in required:
+                assert keep in decoded, (label, kind, keep, decoded)
+            if eval_line_check is not None:
+                ev_lines = [ln for ln in decoded.splitlines() if eval_line_check[0] in ln]
+                assert ev_lines and eval_line_check[1] in ev_lines[0], (
+                    label,
+                    kind,
+                    eval_line_check,
+                    decoded,
+                )
+            assert _redact_colab_secrets(out) == out, (label, kind, "not idempotent", out)
+
+    def _render_tbl(
+        rows: list[tuple[str, str, str]],
+        *,
+        bstyle: box.Box,
+        widths: tuple[int, int, int] | None = None,
+        expand: bool = False,
+        width: int = 90,
+    ) -> str:
+        tbl = Table(box=bstyle, expand=expand)
+        for idx, col in enumerate(("Stage", "Header", "Value")):
+            if widths is not None:
+                tbl.add_column(col, width=widths[idx], overflow="fold")
+            else:
+                tbl.add_column(col)
+        for row in rows:
+            tbl.add_row(*row)
+        buf = io.StringIO()
+        Console(file=buf, width=width, force_terminal=False).print(tbl)
+        return buf.getvalue()
+
+    # ------------------------------------------------------------------
+    # 1. P1-2 RFC & unknown-scheme numeric/host auth params + metric controls
+    # ------------------------------------------------------------------
+    for lbl, raw_rfc, forb_rfc in (
+        (
+            "Digest nc",
+            'Authorization: Digest username="alice", realm="colab", nc=00000001, response="deadbeef12345678"',
+            ("deadbeef12345678",),
+        ),
+        (
+            "Digest host",
+            'Authorization: Digest username="alice", host=api.example.com, response="deadbeef12345678"',
+            ("deadbeef12345678",),
+        ),
+        (
+            "Signature created/expires",
+            'Authorization: Signature keyId="my-rsa-key", algorithm="rsa-sha256", created=1618884473, expires=1618884773, signature="c2lnbmF0dXJlX3NlY3JldF85OTk="',
+            ("c2lnbmF0dXJlX3NlY3JldF85OTk=",),
+        ),
+        (
+            "OAuth timestamp/version",
+            'Authorization: OAuth oauth_consumer_key="ck", oauth_timestamp=1700000000, oauth_version=1.0, oauth_signature="sig_secret"',
+            ("sig_secret",),
+        ),
+        (
+            "Hawk unquoted ts",
+            'Authorization: Hawk id="dh37", ts=1353832234, nonce="n1", mac="secret_mac"',
+            ("secret_mac",),
+        ),
+        (
+            "MAC unquoted ts",
+            'Authorization: MAC id="h480", ts=1336363200, nonce="n1", mac="secret_mac"',
+            ("secret_mac",),
+        ),
+        (
+            "SCRAM-SHA-256 i=4096",
+            "Authorization: SCRAM-SHA-256 r=nonce, i=4096, p=secret_proof",
+            ("secret_proof",),
+        ),
+        (
+            "CustomAuth nc",
+            'Authorization: CustomAuth realm="colab", nc=00000001, response="deadbeef12345678"',
+            ("deadbeef12345678",),
+        ),
+        (
+            "CustomAuth ts",
+            'Authorization: CustomAuth id="abc", ts=1353832234, mac="secret_mac_value_99"',
+            ("secret_mac_value_99",),
+        ),
+        (
+            "CustomAuth host",
+            'Authorization: CustomAuth key="k1", host=api.example.com, sig="secret_sig_999"',
+            ("secret_sig_999",),
+        ),
+        (
+            "CustomAuth leading host",
+            'Authorization: CustomAuth host=api.example.com, sig="secret_sig_999"',
+            ("secret_sig_999",),
+        ),
+        (
+            "CustomAuth leading ts",
+            'Authorization: CustomAuth ts=1353832234, mac="secret_mac_value_99"',
+            ("secret_mac_value_99",),
+        ),
+    ):
+        _assert_variants(f"R26-RFC {lbl}", raw_rfc, forbidden=forb_rfc, required=("[REDACTED]",))
+
+    for lbl, raw_mc, forb_mc, req_mc in (
+        (
+            "Bearer tab val_loss",
+            "Authorization: Bearer\ttok_SECRET_R26, val_loss=0.1234\tstatus=ok",
+            ("tok_SECRET_R26",),
+            ("Bearer", "[REDACTED]", "val_loss=0.1234", "status=ok"),
+        ),
+        (
+            "Digest tab val_loss",
+            'Authorization: Digest\tusername="alice", val_loss=0.1234\tstatus=ok',
+            ("alice",),
+            ("Digest", "[REDACTED]", "val_loss=0.1234", "status=ok"),
+        ),
+        (
+            "Digest nc then val_loss",
+            'Authorization: Digest\tusername="alice", nc=00000001, host=api.example.com, response="deadbeef", val_loss=0.1234\tstatus=ok',
+            ("deadbeef",),
+            ("Digest", "[REDACTED]", "val_loss=0.1234", "status=ok"),
+        ),
+        (
+            "Digest trailing host preserved",
+            'Authorization: Digest username="alice", response="deadbeef", host=api.example.com',
+            ("deadbeef",),
+            ("Digest", "[REDACTED]", "host=api.example.com"),
+        ),
+        (
+            "CustomAuth trailing host preserved",
+            'Authorization: CustomAuth key="k1", host=api.example.com',
+            ("k1",),
+            ("[REDACTED]", "host=api.example.com"),
+        ),
+        (
+            "opaque tab metrics",
+            "epoch=4\tAuthorization: fixtureopaquealpha\tval_loss=0.1234\tstatus: ok",
+            ("fixtureopaquealpha",),
+            ("epoch=4", "[REDACTED]", "val_loss=0.1234", "status: ok"),
+        ),
+        (
+            "acc/loss/step_time_ms",
+            "Proxy-Authorization: fixtureopaquealpha\tacc=0.95\tloss=0.12\tstep_time_ms=42.5",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "acc=0.95", "loss=0.12", "step_time_ms=42.5"),
+        ),
+    ):
+        _assert_variants(f"R26-MetricCtrl {lbl}", raw_mc, forbidden=forb_mc, required=req_mc)
+
+    # ------------------------------------------------------------------
+    # 2. P1-2 CustomScheme\t padded Base64, tok_...=, comma params, space params + TSV controls + ReDoS
+    # ------------------------------------------------------------------
+    for lbl, raw_ct, forb_ct in (
+        ("b64 single pad", "Authorization: CustomScheme\tZml4dHVyZUNyZWQ=", ("Zml4dHVyZUNyZWQ",)),
+        ("b64 double pad", "Authorization: CustomScheme\tYWxpY2U6c2VjcmV0==", ("YWxpY2U6c2VjcmV0",)),
+        ("tok_ trailing =", "Authorization: CustomScheme\ttok_abc12345=", ("tok_abc12345",)),
+        ("sk_ trailing ==", "Authorization: CustomScheme\tsk_live_abc123==", ("sk_live_abc123",)),
+        (
+            "comma user/response",
+            "Authorization: CustomScheme\tuser=alice, response=deadbeef12345678",
+            ("deadbeef12345678",),
+        ),
+        (
+            "comma id/mac",
+            'Authorization: CustomScheme\tid="dh37fgj492je", mac="6R4rV5iE+NPoym+WwjeHzjA="',
+            ("6R4rV5iE+NPoym+WwjeHzjA=",),
+        ),
+        (
+            "comma client_id/sig",
+            "Authorization: CustomScheme\tclient_id=c1, sig=secret_sig_999",
+            ("secret_sig_999",),
+        ),
+        (
+            "comma cnonce/response",
+            'Authorization: CustomScheme\tcnonce="abc", response="deadbeef1234"',
+            ("deadbeef1234",),
+        ),
+        (
+            "comma opaque/digest",
+            'Authorization: CustomScheme\topaque="xyz", digest="deadbeef1234"',
+            ("deadbeef1234",),
+        ),
+        (
+            "comma foo/token",
+            "Authorization: CustomScheme\tfoo=bar, token=tok_SECRET_999",
+            ("tok_SECRET_999",),
+        ),
+        (
+            "space realm response",
+            'Authorization: CustomScheme\trealm="colab" response="deadbeef12345678"',
+            ("deadbeef12345678",),
+        ),
+        (
+            "space Credential Signature",
+            "Authorization: CustomScheme\tCredential=AKIA1234567890 Signature=abcdef0123456789",
+            ("AKIA1234567890", "abcdef0123456789"),
+        ),
+        (
+            "space quoted pair",
+            'Authorization: CustomScheme\t"tok1_PART" "tok2_SECRET_999"',
+            ("tok1_PART", "tok2_SECRET_999"),
+        ),
+    ):
+        _assert_variants(f"R26-CustomTab {lbl}", raw_ct, forbidden=forb_ct, required=("[REDACTED]",))
+
+    for tsv_field in (
+        "INFO\ttraining_done",
+        "checkpoint_saved",
+        "step_100",
+        "epoch_010",
+        "checkpoint_v2",
+        "/tmp/ckpt.pt",
+        "127.0.0.1",
+        "v1.2.3.4",
+        "2026-12-09T12:00:00Z",
+        "Worker_A",
+        "model=resnet50",
+        'model="resnet50"',
+        "dataset=cifar10",
+        "checkpoint=saved",
+        "val_loss=nan",
+        "foo=bar",
+        "val_loss=0.1234",
+    ):
+        req_fields = tuple(p for p in tsv_field.split("\t") if p)
+        _assert_variants(
+            f"R26-TSV {tsv_field}",
+            f"Authorization: fixtureopaquealpha\t{tsv_field}",
+            forbidden=("fixtureopaquealpha",),
+            required=("[REDACTED]", *req_fields),
+        )
+
+    for raw_host, sec_host in (
+        ("Authorization: CustomScheme\tZml4dHVyZUNyZWQ= Host:\texample.com", "Zml4dHVyZUNyZWQ"),
+        ('Authorization: CustomScheme\t"tok1_PART" Host:\texample.com', "tok1_PART"),
+    ):
+        _assert_variants(
+            f"R26-Host {sec_host}",
+            raw_host,
+            forbidden=(sec_host,),
+            required=("[REDACTED]", "Host:", "example.com"),
+        )
+
+    for redos_p in (
+        "Authorization: opaque" + "\t" * 40000 + "checkpoint_saved",
+        "Authorization: opaque" + " " * 40000 + "status=401",
+        "Authorization: CustomScheme\ta=b" + " " * 40000 + "x",
+        'Authorization: Digest username="a"' + ", host=api.example.com" * 20000,
+        'Authorization: \\\\\\"' + "\\" * 40000 + "x",
+    ):
+        t0 = time.perf_counter()
+        _redact_colab_secrets(redos_p)
+        assert time.perf_counter() - t0 < 1.5
+
+    # ------------------------------------------------------------------
+    # 3. P1-4 unwrapped metrics, wrapped eval_phase_2, punctuation suffixes, quote reset, & OAuthSp vw=8..28
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for st0, st1 in (("train", "eval"), ("alpha", "beta")):
+            for metric_val in ("42", "200", "1.234", "95.2%", ".1234"):
+                raw_u = _render_tbl(
+                    [(st0, "X-Goog-Colab-Token", "tok_SECRET_12345"), (st1, "", metric_val)],
+                    bstyle=bstyle,
+                )
+                _assert_variants(
+                    f"R26-P1-4 unwrapped {bname} {st0}/{st1} {metric_val}",
+                    raw_u,
+                    forbidden=("tok_SECRET_12345",),
+                    required=("[REDACTED]", metric_val),
+                    eval_line_check=(st1, metric_val),
+                )
+
+        for st0, st1 in (("train", "eval_phase_2"), ("alpha", "beta_phase_2")):
+            for metric_val in ("0.1234", "ok"):
+                raw_ep = _render_tbl(
+                    [(st0, "X-Goog-Colab-Token", "tok_SECRET_12345"), (st1, "", metric_val)],
+                    bstyle=bstyle,
+                    widths=(5, 19, 16),
+                )
+                _assert_variants(
+                    f"R26-P1-4 wrapped-stage {bname} {st0}/{st1} {metric_val}",
+                    raw_ep,
+                    forbidden=("tok_SECRET_12345",),
+                    required=("[REDACTED]",),
+                    eval_line_check=(st1[:5], metric_val),
+                )
+
+        for sfx in ("=", "==", "-", "_", "/", ".", ","):
+            tok_sfx = "tok_SECRET_12345" + sfx
+            for w_opt in (None, (8, 19, 24), (8, 19, len(tok_sfx))):
+                for metric_val in ("0.1234", "ok"):
+                    raw_sfx = _render_tbl(
+                        [("train", "X-Goog-Colab-Token", tok_sfx), ("eval", "", metric_val)],
+                        bstyle=bstyle,
+                        widths=w_opt,
+                    )
+                    _assert_variants(
+                        f"R26-P1-4 sfx={sfx!r} {bname} w={w_opt} {metric_val}",
+                        raw_sfx,
+                        forbidden=("tok_SECRET_12345",),
+                        required=("[REDACTED]",),
+                        eval_line_check=("eval", metric_val),
+                    )
+
+        # Quoted Bearer reset after closing quote on exact-width aligned row
+        raw_bq_reset = _render_tbl(
+            [
+                (
+                    "train_stage_abcdefghijkl",
+                    "Authorization",
+                    'Bearer "1234567890123456789012345678"',
+                ),
+                ("eval", "", '"quoted_note"'),
+            ],
+            bstyle=bstyle,
+            widths=(8, 19, 15),
+        )
+        _assert_variants(
+            f"R26-P1-4 BearerQ quote reset {bname}",
+            raw_bq_reset,
+            forbidden=("123456", "567890"),
+            required=("Bearer [REDACTED]", "eval", '"quoted_note"'),
+            eval_line_check=("eval", '"quoted_note"'),
+        )
+
+        # OAuthSp (space inside quoted realm) sweep across vw=8..28
+        for vw in range(8, 29):
+            raw_osp = _render_tbl(
+                [
+                    (
+                        "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta",
+                        "Authorization",
+                        'OAuth realm="my colab", oauth_consumer_key="ck1234", oauth_token="ot_secret_999", oauth_signature="sig_secret_888"',
+                    ),
+                    ("eval", "", "val_loss=0.1234"),
+                ],
+                bstyle=bstyle,
+                widths=(8, 19, vw),
+            )
+            _assert_variants(
+                f"R26-P1-4 OAuthSp {bname} vw={vw}",
+                raw_osp,
+                forbidden=("ck12", "ot_s", "999", "sig_", "888"),
+                required=("eval", "val_loss", "[REDACTED]"),
+            )
+
+    # ------------------------------------------------------------------
+    # 4. P1-1 grouped 3-col lowercase HTTP/2 headers & field labels
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for hdr_r1 in (
+            "X-Goog-Colab-Token:",
+            "X-Colab-Runtime-Proxy-Token:",
+            "x-goog-colab-token:",
+            "Authorization:",
+        ):
+            for r2_hdr, r2_val in (
+                ("content-type", "application/json; charset=utf-8"),
+                ("user-agent", "curl/8.0"),
+                ("x-request-id", "req_99"),
+                ("x-b3-traceid", "trace_42"),
+                ("status", "ok"),
+                ("method", "GET"),
+                ("endpoint", "/v1/run"),
+                ("model", "resnet50"),
+                ("run_id", "r_42"),
+                ("gpu", "T4"),
+                ("timeout", "30s"),
+                ("region", "us-west1"),
+                ("user_id", "u_12"),
+                ("custom_meta", "val_ok"),
+            ):
+                raw_h2 = _render_tbl(
+                    [("train", hdr_r1, "tok_SECRET_HTTP2_99"), ("", r2_hdr, r2_val)],
+                    bstyle=bstyle,
+                    width=120,
+                )
+                _assert_variants(
+                    f"R26-P1-1 {bname} {hdr_r1} {r2_hdr}",
+                    raw_h2,
+                    forbidden=("tok_SECRET_HTTP2_99",),
+                    required=(r2_hdr, r2_val, "[REDACTED]"),
+                )
+        # Plain lowercase opaque secret beside HTTP/2 & field labels (expand=False/True)
+        for expand_opt in (False, True):
+            for r2_hdr, r2_val in (
+                ("content-type", "application/json"),
+                ("status", "ok"),
+                ("model", "resnet50"),
+                ("run_id", "r_42"),
+            ):
+                raw_op = _render_tbl(
+                    [("train", "X-Goog-Colab-Token:", "myopaquevalue"), ("", r2_hdr, r2_val)],
+                    bstyle=bstyle,
+                    expand=expand_opt,
+                    width=120,
+                )
+                _assert_variants(
+                    f"R26-P1-1 opaque {bname} exp={expand_opt} {r2_hdr}",
+                    raw_op,
+                    forbidden=("myopaquevalue",),
+                    required=(r2_hdr, r2_val, "[REDACTED]"),
+                )
+        # Positive wrapped 3-col control with hyphenated lowercase token in Col 1
+        tbl_sk = Table(box=bstyle)
+        tbl_sk.add_column("Stage", overflow="fold")
+        tbl_sk.add_column("Auth", max_width=20, overflow="fold")
+        tbl_sk.add_column("Loss", max_width=10, overflow="fold")
+        tbl_sk.add_row("train", "X-Goog-Colab-Token: sk-live-abc12345", "checkpoint saved")
+        buf_sk = io.StringIO()
+        Console(file=buf_sk, width=65, force_terminal=False).print(tbl_sk)
+        _assert_variants(
+            f"R26-P1-1 sk-live wrap {bname}",
+            buf_sk.getvalue(),
+            forbidden=("sk-live-abc12345",),
+            required=("checkpoint", "saved", "[REDACTED]"),
+        )
