@@ -4078,8 +4078,13 @@ def _find_quoted_interior(
             mod, rem = 4, 0
             fallback_mods = (2,)
         else:
-            if quote_parity_state is not None and q_start >= quote_parity_state[1]:
-                prev_ls, prev_to, prev_dq, prev_edq, prev_ndq = quote_parity_state
+            if (
+                quote_parity_state is not None
+                and len(quote_parity_state) >= 5
+                and q_start >= quote_parity_state[1]
+            ):
+                # State layout: [dq_ls, dq_to, dq_c, edq_c, next_dq, sq_ls, sq_to, sq_c]
+                prev_ls, prev_to, prev_dq, prev_edq, prev_ndq = quote_parity_state[:5]
                 nl_last = text.rfind("\n", prev_to, q_start)
                 if nl_last != -1 or prev_ls == -1:
                     line_start = (
@@ -4138,12 +4143,38 @@ def _find_quoted_interior(
     else:
         mod, rem = 2, 0
         if need_repl_delim:
-            line_start = text.rfind("\n", 0, q_start) + 1
-            repl_delim = (
-                '"'
-                if (_count_unescaped_quote(text, line_start, q_start, "'") % 2) == 1
-                else "'"
-            )
+            if quote_parity_state is not None and len(quote_parity_state) == 5:
+                quote_parity_state.extend([-1, 0, 0])
+            if (
+                quote_parity_state is not None
+                and len(quote_parity_state) >= 8
+                and q_start >= quote_parity_state[6]
+            ):
+                prev_sq_ls, prev_sq_to, prev_sq = quote_parity_state[5:8]
+                if prev_sq_ls == -1:
+                    line_start = text.rfind("\n", 0, q_start) + 1
+                    sq_c = _count_unescaped_quote(text, line_start, q_start, "'")
+                else:
+                    nl_last = text.rfind("\n", prev_sq_to, q_start)
+                    if nl_last != -1:
+                        line_start = nl_last + 1
+                        sq_c = _count_unescaped_quote(text, line_start, q_start, "'")
+                    else:
+                        line_start = prev_sq_ls
+                        sq_c = prev_sq + _count_unescaped_quote(
+                            text, prev_sq_to, q_start, "'", bs_floor=line_start
+                        )
+                quote_parity_state[5] = line_start
+                quote_parity_state[6] = q_start
+                quote_parity_state[7] = sq_c
+                repl_delim = '"' if (sq_c % 2) == 1 else "'"
+            else:
+                line_start = text.rfind("\n", 0, q_start) + 1
+                repl_delim = (
+                    '"'
+                    if (_count_unescaped_quote(text, line_start, q_start, "'") % 2) == 1
+                    else "'"
+                )
         else:
             repl_delim = "'"
 
@@ -4424,7 +4455,9 @@ def _scan_rich_auth_unquoted_value(
     allow_params = is_param_scheme or not has_known_scheme
     # Running quote-parity cursor shared across Detector C and all Digest/OAuth quoted parameters (strictly O(N)).
     q_parity_state: list[int] = (
-        quote_parity_state if quote_parity_state is not None else [-1, 0, 0, 0, -2]
+        quote_parity_state
+        if quote_parity_state is not None
+        else [-1, 0, 0, 0, -2, -1, 0, 0]
     )
 
     def _can_cont_line(
@@ -5209,7 +5242,7 @@ def _redact_rich_column_run(
         or "client_secret" in nl_compact
     ):
         scan_h = 0
-        det_c_q_parity_state: list[int] = [-1, 0, 0, 0, -2]
+        det_c_q_parity_state: list[int] = [-1, 0, 0, 0, -2, -1, 0, 0]
         while scan_h < n_nl:
             m_h = _RICH_COL_HEADER_RE.search(nl_text, scan_h)
             if m_h is None:
@@ -5357,7 +5390,7 @@ def _redact_rich_column_run(
     # Detector D: `Port could not be cast`, `InvalidHeader`, and `urllib3` `Failed to parse:`
     # ------------------------------------------------------------------
     if "port" in nl_compact and "cast" in nl_compact:
-        det_d_pc_q_state: list[int] = [-1, 0, 0, 0, -2]
+        det_d_pc_q_state: list[int] = [-1, 0, 0, 0, -2, -1, 0, 0]
         for m_pc in _RICH_COL_PORT_CAST_RE.finditer(nl_text):
             q_info = _find_quoted_interior(
                 nl_text,
@@ -5373,7 +5406,7 @@ def _redact_rich_column_run(
                         nl_map, vs, ve, edits, repl_mode="first", line_ends=line_ends
                     )
     if "invalid" in nl_compact and "header" in nl_compact:
-        det_d_ih_q_state: list[int] = [-1, 0, 0, 0, -2]
+        det_d_ih_q_state: list[int] = [-1, 0, 0, 0, -2, -1, 0, 0]
         for m_ih in _RICH_COL_INVALID_HEADER_RE.finditer(nl_text):
             q_info = _find_quoted_interior(
                 nl_text,
@@ -5391,7 +5424,7 @@ def _redact_rich_column_run(
                     )
     if "failed" in nl_compact and "parse:" in nl_compact:
         has_ellipsis_hint = ("\u2026" in nl_compact) or ("2026" in nl_compact)
-        det_d_fp_q_state: list[int] = [-1, 0, 0, 0, -2]
+        det_d_fp_q_state: list[int] = [-1, 0, 0, 0, -2, -1, 0, 0]
         for m_fp in _RICH_COL_FAILED_PARSE_PREFIX_RE.finditer(nl_text):
             matched_quoted_fp = False
             q_info = _find_quoted_interior(
@@ -6527,7 +6560,7 @@ def _redact_prefix_quoted_secret(
     pieces: list[str] = []
     pos = 0
     n = len(text)
-    q_parity_state: list[int] = [-1, 0, 0, 0, -2]
+    q_parity_state: list[int] = [-1, 0, 0, 0, -2, -1, 0, 0]
     for m in prefix_re.finditer(text):
         if m.start() < pos:
             continue

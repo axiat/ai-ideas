@@ -4,8 +4,8 @@
       "base_commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
       "overlay_dir": "overlays/autoresearchclaw",
       "overlay_files": {
-        "researchclaw/experiment/colab_cli_sandbox.py": "f860aa2ab26a3d43289639ed17de13327bdf04a7ae54ffe170613afe94b5aa52",
-        "tests/test_agy_acp_and_ssh3.py": "7ac0b8fc63b37df300dd81757bd69186cce422390a10458e7f7fe283a088190d"
+        "researchclaw/experiment/colab_cli_sandbox.py": "c0ccfaef08c7b54dd77528b5e55c156210d1a91f1a5a2a191edec65551b520fd",
+        "tests/test_agy_acp_and_ssh3.py": "7b55e2c112decaaad811b9127b38e7ee958201140c71296e8e73f4f7e5973fac"
       },
       "patch_file": "autoresearchclaw.patch",
       "patch_sha256": "f88d7f4c08c4b98d93578696d5e4181997879a0190afc89f4d6b2e986b628a73",

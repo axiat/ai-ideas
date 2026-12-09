@@ -13535,6 +13535,7 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
     from researchclaw.experiment.colab_cli_sandbox import (
         ColabCliSandbox,
         _SessionLostDuringBootstrapError,
+        _find_quoted_interior,
         _redact_colab_secrets,
         _stop_session_for_state,
     )
@@ -14046,4 +14047,105 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
         t4 = _min_ms_b(fn_s, n2)
         assert t4 / max(t1, 0.5) < 6.0 and t4 < 300.0, (
             f"{lbl_s} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )
+
+    # Incremental single-quote parity correctness (`q_char == '"'` + `need_repl_delim=True`):
+    # odd/even `'` parity, escaped `\'` vs unescaped `\\'`, newline reset, mixed `'`/`"` matches,
+    # and legacy 5-slot `quote_parity_state` auto-extension all match stateless `_find_quoted_interior`.
+    sq_parity_sample = (
+        "Port could not be cast to integer value as \"a\" "
+        "'odd Port could not be cast to integer value as \"b\" "
+        "\\'still_odd Port could not be cast to integer value as \"c\" "
+        "\\\\'now_even Port could not be cast to integer value as \"d\" "
+        "Port could not be cast to integer value as 'e'\n"
+        "Port could not be cast to integer value as \"f\" "
+        "'odd2 Port could not be cast to integer value as \"g\""
+    )
+    red_sq_parity = _redact_colab_secrets(sq_parity_sample)
+    assert red_sq_parity == (
+        "Port could not be cast to integer value as '[REDACTED]' "
+        "'odd Port could not be cast to integer value as \"[REDACTED]\" "
+        "\\'still_odd Port could not be cast to integer value as \"[REDACTED]\" "
+        "\\\\'now_even Port could not be cast to integer value as '[REDACTED]' "
+        "Port could not be cast to integer value as '[REDACTED]'\n"
+        "Port could not be cast to integer value as '[REDACTED]' "
+        "'odd2 Port could not be cast to integer value as \"[REDACTED]\""
+    ), red_sq_parity
+    st_legacy = [-1, 0, 0, 0, -2]
+    st_full = [-1, 0, 0, 0, -2, -1, 0, 0]
+    probe_idx = 0
+    while True:
+        qi_pos = sq_parity_sample.find("value as ", probe_idx)
+        if qi_pos == -1:
+            break
+        q_off = qi_pos + len("value as ")
+        ref_qi = _find_quoted_interior(
+            sq_parity_sample, q_off, escape_level=0, need_repl_delim=True
+        )
+        got_legacy = _find_quoted_interior(
+            sq_parity_sample,
+            q_off,
+            escape_level=0,
+            need_repl_delim=True,
+            quote_parity_state=st_legacy,
+        )
+        got_full = _find_quoted_interior(
+            sq_parity_sample,
+            q_off,
+            escape_level=0,
+            need_repl_delim=True,
+            quote_parity_state=st_full,
+        )
+        assert got_legacy == ref_qi and got_full == ref_qi, (q_off, got_legacy, got_full, ref_qi)
+        probe_idx = q_off + 1
+
+    # Double-quoted `Port could not be cast... "x"` and `Invalid leading whitespace... "x"`
+    # N=500 vs N=2000 (< 5.5x) scaling gates for both non-Rich and Rich single-line inputs
+    # (plus single-quote-bearing and mixed `'`/`"` variants to guard incremental `'` parity).
+    pat_pc_dq = 'Port could not be cast to integer value as "x"'
+    pat_ih_dq = (
+        "Invalid leading whitespace, reserved character(s), or return character(s) "
+        'in header value: "x"'
+    )
+    for lbl_dq, fn_dq in (
+        (
+            "dq_nonrich_port_cast",
+            lambda n: _redact_colab_secrets(" ".join([pat_pc_dq] * n) + "\n"),
+        ),
+        (
+            "dq_rich_port_cast",
+            lambda n: _redact_colab_secrets(
+                "│ " + " ".join([pat_pc_dq] * n) + " │\nend"
+            ),
+        ),
+        (
+            "dq_nonrich_invalid_hdr",
+            lambda n: _redact_colab_secrets(" ".join([pat_ih_dq] * n) + "\n"),
+        ),
+        (
+            "dq_rich_invalid_hdr",
+            lambda n: _redact_colab_secrets(
+                "│ " + " ".join([pat_ih_dq] * n) + " │\nend"
+            ),
+        ),
+        (
+            "dq_nonrich_port_cast_with_sq",
+            lambda n: _redact_colab_secrets(
+                " ".join([f"'s' {pat_pc_dq}"] * n) + "\n"
+            ),
+        ),
+        (
+            "dq_nonrich_port_cast_mixed_quotes",
+            lambda n: _redact_colab_secrets(
+                " ".join(
+                    [f"{pat_pc_dq} Port could not be cast to integer value as 'y'"] * n
+                )
+                + "\n"
+            ),
+        ),
+    ):
+        t1_dq = _min_ms_b(fn_dq, 500)
+        t4_dq = _min_ms_b(fn_dq, 2000)
+        assert t4_dq / max(t1_dq, 0.5) < 5.5 and t4_dq < 300.0, (
+            f"{lbl_dq} scaling gate failed: n=500 ({t1_dq:.2f}ms) vs n=2000 ({t4_dq:.2f}ms)"
         )
