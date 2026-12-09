@@ -625,6 +625,20 @@ _AUTH_VAL_KNOWN = (
     + _AUTH_SINGLE_TOKEN
     + r")"
 )
+_AUTH_METRIC_KV_LA = (
+    rf"(?!{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'\\<>)}}\]]))"
+)
+_AUTH_TOK_EXCL = r"&\s\"'\\<>)}\],;│┃║╭╰─┏┗━╔╚═|"
+_AUTH_TAB_CRED_LA = (
+    rf"(?=[^{_AUTH_TOK_EXCL}]{{8}})"
+    rf"(?:"
+    rf"(?=[^{_AUTH_TOK_EXCL}0-9]*+[0-9])(?=[^{_AUTH_TOK_EXCL}A-Za-z]*+[A-Za-z])"
+    rf"|(?=[^{_AUTH_TOK_EXCL}=+/]*+[=+/])"
+    rf"|(?=[^{_AUTH_TOK_EXCL}.]*+\.[^{_AUTH_TOK_EXCL}.]*+\.)"
+    rf"|(?-i:(?=[^{_AUTH_TOK_EXCL}a-z]*+[a-z])(?=[^{_AUTH_TOK_EXCL}A-Z]*+[A-Z])(?=[^{_AUTH_TOK_EXCL}_.-]*+[_.-]))"
+    rf"|(?-i:(?=(?:[^{_AUTH_TOK_EXCL}A-Z]*+[A-Z]){{3}})(?=(?:[^{_AUTH_TOK_EXCL}a-z]*+[a-z]){{3}}))"
+    rf")"
+)
 _AUTH_UNKNOWN_CONT = (
     r"(?:"
     r'"(?:[^"\\\r\n]|\\.)*"'
@@ -633,8 +647,28 @@ _AUTH_UNKNOWN_CONT = (
     rf"(?![A-Za-z][A-Za-z0-9_-]*{_WRAP_HS_PAT}*:(?:{_WRAP_HS_PAT}|$))"
     rf"(?!{_ANY_URI_SCHEME}://)"
     rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]*(?=[\s\"'\\<>)}}\],;]|$))"
-    rf"(?:{_AUTH_PARAM}|{_AUTH_UNQUOTED_TOK})"
+    + _AUTH_METRIC_KV_LA
+    + rf"(?:{_AUTH_PARAM}|{_AUTH_UNQUOTED_TOK})"
     r")"
+)
+_AUTH_UNKNOWN_TAB_CONT = (
+    r"(?:"
+    r'\\\\\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\(?![\\"nr])|\\(?![\\"\r\n]))*\\\\\\"'
+    r'|\\"(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))*\\"'
+    r'|"(?:[^"\\\r\n]|\\.)*"'
+    r"|'(?:[^'\\\r\n]|\\.)*'"
+    r"|(?!\[REDACTED\])"
+    rf"(?![A-Za-z][A-Za-z0-9_-]*{_WRAP_HS_PAT}*:(?:{_WRAP_HS_PAT}|$))"
+    rf"(?!{_ANY_URI_SCHEME}://)"
+    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]*(?=[\s\"'\\<>)}}\],;]|$))"
+    + _AUTH_METRIC_KV_LA
+    + rf"(?:{_AUTH_PARAM}|{_AUTH_TAB_CRED_LA}{_AUTH_UNQUOTED_TOK})"
+    r")"
+)
+_AUTH_PARAM_NON_METRIC = (
+    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]+(?=[\s\"'\\<>)}}\],;]|$))"
+    + _AUTH_METRIC_KV_LA
+    + _AUTH_PARAM
 )
 _AUTH_VAL_UNKNOWN = (
     r"(?:"
@@ -642,24 +676,24 @@ _AUTH_VAL_UNKNOWN = (
     + r"(?:[ \t]*,[ \t]*"
     + _AUTH_PARAM
     + r")*"
-    + rf"|[A-Za-z0-9_][A-Za-z0-9_./-]*(?:{_WRAP_HS_PAT}+"
+    + rf"|[A-Za-z0-9_][A-Za-z0-9_./-]*+(?: ++"
     + _AUTH_UNKNOWN_CONT
     + r")+(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
+    + _AUTH_PARAM_NON_METRIC
+    + r")*"
+    + rf"|[A-Za-z0-9_][A-Za-z0-9_./-]*+ *+(?:\t|\\\\t|\\t)(?:[ \t]|\\\\t|\\t)*+"
+    + _AUTH_UNKNOWN_TAB_CONT
+    + r"(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM_NON_METRIC
     + r")*"
     + r"|"
     + _AUTH_SINGLE_TOKEN
     + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
+    + _AUTH_PARAM_NON_METRIC
     + r")+"
     + r"|"
     + _AUTH_SINGLE_TOKEN
     + r")"
-)
-_AUTH_PARAM_NON_METRIC = (
-    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]+(?=[\s\"'\\<>)}}\],;]|$))"
-    rf"(?!{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'<>)}}\]]))"
-    + _AUTH_PARAM
 )
 _AUTH_VAL_TOKEN68 = (
     _AUTH_SINGLE_TOKEN + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM_NON_METRIC + r")*"
@@ -672,6 +706,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
     rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
+    rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\\\\\")?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*\\\\\\"{_AUTH_SCHEME_OPT})'
+    r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\\\|\\\\(?![\\"nr])|\\(?![\\"\r\n]))+(?=\\\\\\")'
     rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*{_TOKEN68_AUTH_SCHEMES}{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_TOKEN68
@@ -679,7 +715,7 @@ _AUTH_HEADER_RE = re.compile(
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_KNOWN
     + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*)"
-    + rf'(?!{_KNOWN_AUTH_SCHEMES}(?:{_WRAP_HS_PAT}+|$|\r|\n|\\r\\n|\\n|\\\\r\\\\n|\\\\n))(?!["\']|\\")(?!\[REDACTED\])'
+    + rf'(?!{_KNOWN_AUTH_SCHEMES}(?:{_WRAP_HS_PAT}+|$|\r|\n|\\r\\n|\\n|\\\\r\\\\n|\\\\n))(?!["\']|\\"|\\\\\\")(?!\[REDACTED\])'
     + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
 )
@@ -1088,15 +1124,7 @@ def _replace_proxy_cred(match: re.Match[str]) -> str:
 
 
 def _replace_auth_header(match: re.Match[str]) -> str:
-    prefix = (
-        match.group(1)
-        or match.group(2)
-        or match.group(3)
-        or match.group(4)
-        or match.group(5)
-        or match.group(6)
-        or ""
-    )
+    prefix = next((g for g in match.groups() if g is not None), "")
     return f"{prefix}[REDACTED]"
 
 
@@ -6183,14 +6211,25 @@ def _redact_rich_column_run(
             if unwrapped_hdr_val and unwrapped_hdr_val != "[REDACTED]":
                 if matched_hdr_indices is not None:
                     matched_hdr_indices.append(hdr_li)
-                hdr_colon_on_hdr_line = (
-                    "\n" not in nl_text[m_h.start() : raw_hdr_end].rstrip(" \t\n")
+                hdr_prefix_trim = nl_text[m_h.start() : raw_hdr_end].rstrip(" \t\n")
+                colon_li = (
+                    bisect.bisect_right(
+                        line_starts, m_h.start() + len(hdr_prefix_trim) - 1
+                    )
+                    - 1
+                    if hdr_prefix_trim
+                    else hdr_li
                 )
-                if is_borderless and li > hdr_li and hdr_colon_on_hdr_line:
+                if (
+                    is_borderless
+                    and li > colon_li
+                    and colon_li >= hdr_li
+                    and hdr_prefix_trim.endswith(":")
+                ):
                     if (
                         has_known_scheme
-                        and scheme_end_li > hdr_li
-                        and raw_hdr_end < line_ends[hdr_li]
+                        and scheme_end_li > colon_li
+                        and raw_hdr_end < line_ends[colon_li]
                     ):
                         _map_nl_span_to_edits(
                             nl_map,
@@ -6202,11 +6241,15 @@ def _redact_rich_column_run(
                         )
                     else:
                         edits.append(
-                            (run_cells[hdr_li][1], run_cells[hdr_li][1], " [REDACTED]")
+                            (
+                                run_cells[colon_li][1],
+                                run_cells[colon_li][1],
+                                " [REDACTED]",
+                            )
                         )
                         clear_from = (
                             raw_hdr_end
-                            if (has_known_scheme and scheme_end_li > hdr_li)
+                            if (has_known_scheme and scheme_end_li > colon_li)
                             else val_pos
                         )
                         _map_nl_span_to_edits(
@@ -6549,6 +6592,38 @@ _RICH_SINGLE_WORD_HTTP_HEADERS: frozenset[str] = frozenset(
     }
 )
 _RICH_VERSION_LABEL_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
+_RICH_COLON_METRIC_SPACED_RE = re.compile(
+    rf"^{_METRIC_IDENT_PAT}:[ \t]*[+-]?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?%?$"
+)
+_RICH_BENIGN_COLON_KV_RE = re.compile(
+    rf"^{_BENIGN_LOG_KEYS}:[ \t]*[^&\s\"'\\<>)}}\],;]+$",
+    re.IGNORECASE,
+)
+_RICH_HTTP_URL_CELL_RE = re.compile(r"^https?://[^\s@]+$", re.IGNORECASE)
+
+
+def _is_non_secret_http_url_cell(s: str) -> bool:
+    """Return True iff *s* is an HTTP(S) URL without userinfo or secret query parameters."""
+    if _RICH_HTTP_URL_CELL_RE.match(s) is None:
+        return False
+    q_i = s.find("?")
+    if q_i != -1:
+        qs = s[q_i + 1 :].lower()
+        if any(
+            k in qs
+            for k in (
+                "token=",
+                "secret=",
+                "key=",
+                "auth=",
+                "password=",
+                "passwd=",
+                "sig=",
+                "signature=",
+            )
+        ):
+            return False
+    return True
 
 
 def _rich_line_first_char(s: str) -> str:
@@ -6769,7 +6844,9 @@ def _process_rich_row_sequence(
                         is_heavy_header_block = True
                     elif (
                         block_cols >= 3
+                        and prev_ch
                         and prev_ch in "┌╭┏╔+"
+                        and nxt_ch
                         and nxt_ch in "├┡╠┠┣╞╟─━═+"
                     ):
                         is_header_row_block = True
@@ -6877,40 +6954,59 @@ def _process_rich_row_sequence(
                                 and not adj_is_auth_val
                             )
                             adj_joined = adj_cur_txt + next_adj_txt
+                            adj_space_joined = (
+                                f"{adj_cur_txt} {next_adj_txt}"
+                                if next_adj_txt
+                                else ""
+                            )
+                            adj_url_joined = adj_joined
+                            if (
+                                next_adj_txt
+                                and adj_cur_txt[:4].lower() == "http"
+                                and key_end_r + 2 < n_rows
+                                and block_rows[key_end_r + 2][c_idx + 1][2]
+                            ):
+                                adj_url_joined = (
+                                    adj_joined + block_rows[key_end_r + 2][c_idx + 1][2]
+                                )
+
+                            def _matches_non_secret_cell(cand: str) -> bool:
+                                return bool(
+                                    (
+                                        _PURE_NUMERIC_SCALAR_CELL_RE.match(cand)
+                                        is not None
+                                        and not cand.isdigit()
+                                    )
+                                    or _NUMERIC_METRIC_LINE_RE.match(cand) is not None
+                                    or _COLON_METRIC_RE.match(cand) is not None
+                                    or _RICH_COLON_METRIC_SPACED_RE.match(cand)
+                                    is not None
+                                    or _RICH_BENIGN_COLON_KV_RE.match(cand) is not None
+                                    or _RICH_PLAIN_STATUS_CELL_RE.match(cand)
+                                    is not None
+                                    or _is_non_auth_scalar_metric_kv(
+                                        cand, allow_param=False
+                                    )
+                                    or _is_non_auth_benign_log_kv(
+                                        cand, allow_param=False
+                                    )
+                                    or _is_non_secret_http_url_cell(cand)
+                                )
+
                             adj_is_non_secret_metric = bool(
                                 adj_cur_txt
                                 and not adj_is_auth_val
                                 and (
-                                    (
-                                        _PURE_NUMERIC_SCALAR_CELL_RE.match(adj_cur_txt)
-                                        is not None
-                                        and not adj_cur_txt.isdigit()
-                                    )
-                                    or _NUMERIC_METRIC_LINE_RE.match(adj_cur_txt)
-                                    is not None
-                                    or _COLON_METRIC_RE.match(adj_cur_txt) is not None
-                                    or _RICH_PLAIN_STATUS_CELL_RE.match(adj_cur_txt)
-                                    is not None
-                                    or _is_non_auth_scalar_metric_kv(
-                                        adj_cur_txt, allow_param=False
-                                    )
-                                    or _is_non_auth_benign_log_kv(
-                                        adj_cur_txt, allow_param=False
-                                    )
+                                    _matches_non_secret_cell(adj_cur_txt)
                                     or (
                                         next_adj_txt
                                         and (
-                                            (
-                                                _PURE_NUMERIC_SCALAR_CELL_RE.match(
-                                                    adj_joined
-                                                )
-                                                is not None
-                                                and not adj_joined.isdigit()
+                                            _matches_non_secret_cell(adj_joined)
+                                            or _matches_non_secret_cell(
+                                                adj_space_joined
                                             )
-                                            or _NUMERIC_METRIC_LINE_RE.match(adj_joined)
-                                            is not None
-                                            or _is_non_auth_scalar_metric_kv(
-                                                adj_joined, allow_param=False
+                                            or _is_non_secret_http_url_cell(
+                                                adj_url_joined
                                             )
                                         )
                                     )
@@ -6995,10 +7091,19 @@ def _process_rich_row_sequence(
                                     )
                                 )
                             )
+                            prev_cols_empty = c_idx > 0 and not any(
+                                block_rows[key_end_r + 1][p][2]
+                                for p in range(c_idx)
+                            )
                             is_self_cont_row = (
                                 not next_adj_nonempty
                                 or looks_like_cont_val
                                 or (adj_is_non_secret_metric and not key_fits_next_word)
+                                or (
+                                    prev_cols_empty
+                                    and not adj_is_auth_val
+                                    and not key_fits_next_word
+                                )
                             )
                     if is_self_cont_row:
                         r_i = key_end_r + 1
@@ -7084,12 +7189,58 @@ def _process_rich_row_sequence(
                                 )
                             ):
                                 break
+                            prev_v_ends_punct = prev_v_cell[2].endswith(
+                                ("-", "_", "/", "=", ".", ",")
+                            )
+                            prev_v_mid_cont = bool(
+                                prev_v_pad <= val_bp or prev_v_ends_punct
+                            )
+                            lookahead_lines: list[str] = [prev_v_cell[2]]
+                            lookahead_other: list[bool] = [True]
+                            for j_la in range(r_nxt, min(n_rows, r_nxt + 4)):
+                                if j_la > r_nxt and (
+                                    block_rows[j_la][c_idx][2]
+                                    or not block_rows[j_la][c_idx + 1][2]
+                                ):
+                                    break
+                                j_val_txt = block_rows[j_la][c_idx + 1][2]
+                                lookahead_lines.append(j_val_txt)
+                                j_val_is_digit_tail = j_val_txt.isdigit() or (
+                                    j_val_txt.startswith(".")
+                                    and j_val_txt[1:].isdigit()
+                                )
+                                if j_la == r_nxt:
+                                    j_suppress_other = prev_v_ends_punct or (
+                                        prev_v_pad <= val_bp and j_val_is_digit_tail
+                                    )
+                                    lookahead_other.append(not j_suppress_other)
+                                else:
+                                    j_prev_cell = block_rows[j_la - 1][c_idx + 1]
+                                    j_prev_pad = (
+                                        j_prev_cell[5]
+                                        if col_is_right_just[c_idx + 1]
+                                        else j_prev_cell[3]
+                                    )
+                                    j_prev_ends_punct = j_prev_cell[2].endswith(
+                                        ("-", "_", "/", "=", ".", ",")
+                                    )
+                                    j_suppress_other = j_prev_ends_punct or (
+                                        j_prev_pad <= val_bp and j_val_is_digit_tail
+                                    )
+                                    j_has_other = any(
+                                        block_rows[j_la][p][2] for p in range(c_idx)
+                                    )
+                                    lookahead_other.append(
+                                        j_has_other and not j_suppress_other
+                                    )
                             if _is_rich_header_continuation_stop(
-                                [prev_v_cell[2], nxt_val_txt],
+                                lookahead_lines,
                                 1,
                                 is_first_value_line=prev_v_is_scheme_only,
                                 allow_param=is_auth_param_pair,
-                                nonempty_other_col=[True, True],
+                                allow_leading_quote=is_auth_param_pair,
+                                mid_token_wrap=prev_v_mid_cont,
+                                nonempty_other_col=lookahead_other,
                             ):
                                 break
                         val_end_r = r_nxt
@@ -7238,12 +7389,13 @@ def _process_rich_row_sequence(
         for r_start, r_end in rows:
             row_slice = text[r_start:r_end]
             first_ch = _rich_line_first_char(row_slice)
-            is_top_border = first_ch in "┌╭┏╔+"
+            is_top_border = bool(first_ch) and first_ch in "┌╭┏╔+"
             is_heavy_top = first_ch == "┏"
-            is_mid_rule = first_ch in "├┡╠┠┣╞╟─━═+"
+            is_mid_rule = bool(first_ch) and first_ch in "├┡╠┠┣╞╟─━═+"
             is_heavy_head_rule = first_ch == "┡"
             is_minimal_rule = (
-                first_ch in "─━═╶╺┼┿╪"
+                bool(first_ch)
+                and first_ch in "─━═╶╺┼┿╪"
                 and _is_rich_minimal_rule_line(
                     text, r_start, r_end, escape_level=escape_level
                 )
@@ -7432,11 +7584,16 @@ def _process_rich_row_sequence(
                 ):
                     ns, ne = rows[body_end_i + 1]
                     n_slice = text[ns:ne].rstrip("\r")
+                    n_has_lead_ws = (
+                        n_slice.startswith("  ")
+                        if rule_lead > 0
+                        else n_slice.startswith(" ")
+                    )
                     if (
                         n_slice.strip()
                         and (
                             (is_padded_blank and n_slice[0] == " ")
-                            or (is_stripped_blank and n_slice.startswith("  "))
+                            or (is_stripped_blank and n_has_lead_ws)
                         )
                         and not _is_rich_hrule_line(
                             text, ns, ne, escape_level=escape_level
@@ -7449,19 +7606,27 @@ def _process_rich_row_sequence(
                         n_w, n_toks = _map_rich_line_display_cols(
                             text, ns, ne, escape_level=escape_level
                         )
-                        if (
-                            (is_padded_blank and max(8, rule_w - 2) <= n_w <= rule_w + 2)
-                            or (is_stripped_blank and 0 < n_w <= rule_w + 2)
-                        ):
+                        if 0 < n_w <= rule_w + 2:
                             n_ok = True
-                            if is_stripped_blank:
-                                n_only_occ = [False] * max(occ_lim, n_w)
-                                for c0, c1, _ts, _te, is_ws in n_toks:
-                                    if not is_ws:
-                                        lim_n = c1 if c1 < len(n_only_occ) else len(n_only_occ)
-                                        for c_idx in range(c0, lim_n):
-                                            n_only_occ[c_idx] = True
-                                n_ok = _count_borderless_cols(n_only_occ, n_w) >= 2
+                            if (
+                                is_stripped_blank
+                                or n_w < max(8, rule_w - 2)
+                                or (rule_lead > 0 and not n_slice.endswith(" "))
+                            ):
+                                if not n_has_lead_ws:
+                                    n_ok = False
+                                else:
+                                    n_only_occ = [False] * max(occ_lim, n_w)
+                                    for c0, c1, _ts, _te, is_ws in n_toks:
+                                        if not is_ws:
+                                            lim_n = (
+                                                c1
+                                                if c1 < len(n_only_occ)
+                                                else len(n_only_occ)
+                                            )
+                                            for c_idx in range(c0, lim_n):
+                                                n_only_occ[c_idx] = True
+                                    n_ok = _count_borderless_cols(n_only_occ, n_w) >= 2
                             if n_ok:
                                 probe_occ = list(occ_so_far)
                                 for c0, c1, _ts, _te, is_ws in n_toks:

@@ -16701,3 +16701,418 @@ def test_r24_auth_tab_borderless_fold_grouped_cowrap_and_trailing_prose() -> Non
         forbidden=("9f8e7d6c", "7vKe3pJh", "Wb0dCsY"),
         required=("foo  bar", "INFO done"),
     )
+
+
+def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
+    """Round 25 P1-1..P1-4 regressions, negative controls, ReDoS bounds, and vw=8..28 sweep."""
+    import io
+    import time
+
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.experiment.colab_cli_sandbox import _redact_colab_secrets
+
+    def _assert_variants(
+        label: str,
+        raw: str,
+        *,
+        forbidden: tuple[str, ...],
+        required: tuple[str, ...],
+        raw_redacted_count: int | None = None,
+    ) -> None:
+        for kind, payload in (
+            ("raw", raw),
+            ("1x", json.dumps({"stderr": raw})),
+            ("1x_utf8", json.dumps({"stderr": raw}, ensure_ascii=False)),
+            ("2x", json.dumps({"outer": json.dumps({"stderr": raw})})),
+        ):
+            out = _redact_colab_secrets(payload)
+            for sec in forbidden:
+                assert sec not in out, (label, kind, sec, out)
+            for keep in required:
+                assert keep in out, (label, kind, keep, out)
+            if kind == "raw" and raw_redacted_count is not None:
+                assert out.count("[REDACTED]") == raw_redacted_count, (label, out)
+            assert _redact_colab_secrets(out) == out, (
+                label,
+                kind,
+                "not idempotent",
+                out,
+            )
+
+    # ------------------------------------------------------------------
+    # P1-1: 3-col wrapped `Stage | Auth | Loss` with digitless/short tokens
+    # across all 6 wrapped Col 2 patterns + grouped 3-col negative controls
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for hdr, mw1 in (
+            ("X-Goog-Colab-Token: ", 20),
+            ("X-Colab-Runtime-Proxy-Token: ", 28),
+            ("X-Colab-Runtime-Proxy-Token: ", 20),
+            ("Authorization: ", 15),
+        ):
+            for tok in ("tok_SECRET", "mysecrettoken", "alnum9"):
+                for c2, mw2, c2_req in (
+                    ("status: ok", 8, ("status:", "ok")),
+                    ("val_loss: 0.1234", 10, ("val_loss:", "0.1234")),
+                    ("status=ok", 8, ("status=o", "k")),
+                    ("checkpoint saved", 10, ("checkpoint", "saved")),
+                    ("epoch/4 complete", 10, ("epoch/4", "complete")),
+                    ("epoch\n4 complete", 10, ("epoch", "4 complete")),
+                    ("https://example.com/run", 10, ("https://ex", "ample.com/", "run")),
+                ):
+                    tbl = Table(box=bstyle)
+                    tbl.add_column("Stage", overflow="fold")
+                    tbl.add_column("Auth", max_width=mw1, overflow="fold")
+                    tbl.add_column("Loss", max_width=mw2, overflow="fold")
+                    tbl.add_row("train", hdr + tok, c2)
+                    buf = io.StringIO()
+                    Console(file=buf, width=65, force_terminal=False).print(tbl)
+                    _assert_variants(
+                        f"P1-1 {bname} {hdr[:10]} mw1={mw1} {tok} | {c2!r}",
+                        buf.getvalue(),
+                        forbidden=(tok,),
+                        required=(*c2_req, "[REDACTED]"),
+                        raw_redacted_count=1,
+                    )
+
+        # Grouped 3-col negative controls at width 120 (single-word & multi-word row-1 value)
+        for hdr_g in (
+            "Host",
+            "Accept",
+            "Origin",
+            "Server",
+            "Connection",
+            "Cookie",
+            "HTTP2",
+            "Content-Type",
+            "X-Api-V2",
+        ):
+            for expand_g in (False, True):
+                for val1 in ("tok_SECRET", "tok_SECRET_MW extra"):
+                    tbl_g = Table(box=bstyle, expand=expand_g)
+                    tbl_g.add_column("Stage")
+                    tbl_g.add_column("Header")
+                    tbl_g.add_column("Value")
+                    tbl_g.add_row("train", "X-Goog-Colab-Token:", val1)
+                    tbl_g.add_row("", hdr_g, "val_ok_r25")
+                    buf_g = io.StringIO()
+                    Console(file=buf_g, width=120, force_terminal=False).print(tbl_g)
+                    _assert_variants(
+                        f"P1-1 grouped {bname} exp={expand_g} {hdr_g} {val1[:12]}",
+                        buf_g.getvalue(),
+                        forbidden=("tok_SECRET",),
+                        required=(hdr_g, "val_ok_r25", "[REDACTED]"),
+                    )
+        tbl_ab = Table(box=bstyle)
+        tbl_ab.add_column("Stage")
+        tbl_ab.add_column("Header")
+        tbl_ab.add_column("Value")
+        tbl_ab.add_row("train", "Authorization:", "Bearer tok_SECRET_AB")
+        tbl_ab.add_row("", "CustomHeader1", "val_ok_ab")
+        buf_ab = io.StringIO()
+        Console(file=buf_ab, width=120, force_terminal=False).print(tbl_ab)
+        _assert_variants(
+            f"P1-1 grouped Bearer CustomHeader1 {bname}",
+            buf_ab.getvalue(),
+            forbidden=("tok_SECRET_AB",),
+            required=("Bearer [REDACTED]", "CustomHeader1", "val_ok_ab"),
+        )
+
+    # ------------------------------------------------------------------
+    # P1-2: TSV ML metrics & non-KV TSV fields preserved across raw/1x/2x JSON
+    # + all positive B3 tab controls + ReDoS check up to 40k tabs
+    # ------------------------------------------------------------------
+    for label_p12, raw_p12, forb_p12, req_p12 in (
+        (
+            "P1-2 Bearer+tab+val_loss",
+            "Authorization: Bearer\ttok_SECRET_123456, val_loss=0.1234\tstatus=ok",
+            ("tok_SECRET_123456",),
+            ("Bearer", "[REDACTED]", "val_loss=0.1234", "status=ok"),
+        ),
+        (
+            "P1-2 opaque+tab+val_loss",
+            "epoch=4\tAuthorization: fixtureopaquealpha\tval_loss=0.1234\tstatus: ok",
+            ("fixtureopaquealpha",),
+            ("epoch=4", "[REDACTED]", "val_loss=0.1234", "status: ok"),
+        ),
+        (
+            "P1-2 Proxy-Authorization opaque+tab ML metrics",
+            "Proxy-Authorization: fixtureopaquealpha\tacc=0.95\tloss=0.12\tstep_time_ms=42.5",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "acc=0.95", "loss=0.12", "step_time_ms=42.5"),
+        ),
+        (
+            "P1-2 opaque+tab+INFO+training_done",
+            "Authorization: fixtureopaquealpha\tINFO\ttraining_done",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "INFO", "training_done"),
+        ),
+        (
+            "P1-2 opaque+tab+checkpoint_saved",
+            "Authorization: fixtureopaquealpha\tcheckpoint_saved",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "checkpoint_saved"),
+        ),
+        (
+            "P1-2 opaque+tab+short step_42",
+            "Authorization: fixtureopaquealpha\tstep_42\tepoch_4",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "step_42", "epoch_4"),
+        ),
+        (
+            "P1-2 B3 Basic+tab",
+            "Authorization: Basic\tYWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+            ("YWxpY2U6c3VwZXJzZWNyZXQxMjM=",),
+            ("Basic", "[REDACTED]"),
+        ),
+        (
+            "P1-2 B3 Proxy Basic+tab",
+            "Proxy-Authorization: Basic\tYWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+            ("YWxpY2U6c3VwZXJzZWNyZXQxMjM=",),
+            ("Basic", "[REDACTED]"),
+        ),
+        (
+            "P1-2 B3 Bearer+tab",
+            "Authorization: Bearer\ttok_r25_bearer_secret_987",
+            ("tok_r25_bearer_secret_987",),
+            ("Bearer", "[REDACTED]"),
+        ),
+        (
+            "P1-2 B3 tab+Bearer+tab",
+            "Authorization:\tBearer\ttok_r25_bearer_secret_987",
+            ("tok_r25_bearer_secret_987",),
+            ("Bearer", "[REDACTED]"),
+        ),
+        (
+            "P1-2 B3 tab+single-quoted",
+            "Authorization:\t'tok_r25_sq_secret_987'",
+            ("tok_r25_sq_secret_987",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 B3 tab+double-quoted",
+            'Authorization:\t"tok_r25_dq_secret_987"',
+            ("tok_r25_dq_secret_987",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 B3 CustomScheme+tab",
+            "Authorization: CustomScheme\tAbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            ("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 B3 CustomScheme+tab+Host",
+            "Authorization: CustomScheme\tAbCdEfGhIjKlMnOpQrStUvWxYz0123456789 Host:\texample.com",
+            ("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",),
+            ("[REDACTED]", "Host:", "example.com"),
+        ),
+        (
+            "P1-2 B3 CustomScheme+tab+TSV tail",
+            "Authorization: CustomScheme\tAbCdEfGhIjKlMnOpQrStUvWxYz0123456789\tINFO\ttraining_done",
+            ("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",),
+            ("[REDACTED]", "INFO", "training_done"),
+        ),
+    ):
+        _assert_variants(
+            label_p12, raw_p12, forbidden=forb_p12, required=req_p12
+        )
+
+    # JSON {"Authorization": "Basic\t<b64>"} preserves Basic\t in 1x and 2x JSON
+    tok_b64 = "YWxpY2U6c3VwZXJzZWNyZXQxMjM="
+    j1_bt = json.dumps({"Authorization": f"Basic\t{tok_b64}"})
+    o1_bt = _redact_colab_secrets(j1_bt)
+    assert tok_b64 not in o1_bt and "Basic\\t[REDACTED]" in o1_bt, o1_bt
+    assert _redact_colab_secrets(o1_bt) == o1_bt
+    j2_bt = json.dumps({"outer": j1_bt})
+    o2_bt = _redact_colab_secrets(j2_bt)
+    assert tok_b64 not in o2_bt and "Basic\\\\t[REDACTED]" in o2_bt, o2_bt
+    assert json.loads(json.loads(o2_bt)["outer"])["Authorization"] == "Basic\t[REDACTED]"
+
+    # Negative control: Authorization: Basic\t\nval_loss=0.1234 uncorrupted in raw/1x/2x JSON
+    neg_bt = "Authorization: Basic\t\nval_loss=0.1234"
+    for payload_nb in (
+        neg_bt,
+        json.dumps({"stderr": neg_bt}),
+        json.dumps({"outer": json.dumps({"stderr": neg_bt})}),
+    ):
+        assert _redact_colab_secrets(payload_nb) == payload_nb, payload_nb
+
+    # ReDoS check up to 40k tabs / escaped tabs
+    for redos_payload in (
+        "Authorization:" + "\t" * 40000 + "val_loss=0.1234",
+        "Authorization:" + "\\t" * 40000 + "val_loss=0.1234",
+        "Authorization: opaque" + "\t" * 40000 + "checkpoint_saved",
+        "Authorization: opaque" + "\\t" * 40000 + "checkpoint_saved",
+        "Authorization: opaque" + "\\\\t" * 40000 + "checkpoint_saved",
+        "Authorization: opaque" + " " * 40000 + "\tcheckpoint_saved",
+    ):
+        t0 = time.perf_counter()
+        _redact_colab_secrets(redos_payload)
+        assert time.perf_counter() - t0 < 1.0
+
+    # ------------------------------------------------------------------
+    # P1-3: `.rstrip()`ed 2-row show_lines=True SIMPLE* (show_edge=True & False)
+    # + trailing single-column indented log negative control
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("SIMPLE_HEAVY", box.SIMPLE_HEAVY),
+    ):
+        for show_edge in (True, False):
+            tbl_3 = Table(box=bstyle, show_lines=True, show_edge=show_edge)
+            tbl_3.add_column("Header")
+            tbl_3.add_column("Value")
+            tbl_3.add_row(
+                "Endpoint",
+                "https://api.example.com/v1/experiments/long-endpoint-path",
+            )
+            tbl_3.add_row("X-Goog-Colab-Token", "tok_SECRET_R2")
+            buf_3 = io.StringIO()
+            Console(file=buf_3, width=100, force_terminal=False).print(tbl_3)
+            raw_3 = buf_3.getvalue()
+            _assert_variants(
+                f"P1-3 {bname} se={show_edge} whole rstrip",
+                raw_3.rstrip(),
+                forbidden=("tok_SECRET_R2",),
+                required=("Endpoint", "[REDACTED]"),
+            )
+            _assert_variants(
+                f"P1-3 {bname} se={show_edge} whole rstrip+INFO",
+                raw_3.rstrip() + "\nINFO done\n",
+                forbidden=("tok_SECRET_R2",),
+                required=("Endpoint", "INFO done", "[REDACTED]"),
+            )
+            perline_3 = "\n".join(ln.rstrip() for ln in raw_3.splitlines()) + "\n"
+            _assert_variants(
+                f"P1-3 {bname} se={show_edge} perline rstrip",
+                perline_3,
+                forbidden=("tok_SECRET_R2",),
+                required=("Endpoint", "[REDACTED]"),
+            )
+            for trail_3 in ("  checkpoint_saved\n", "  INFO done\n"):
+                _assert_variants(
+                    f"P1-3 neg {bname} se={show_edge} {trail_3.strip()}",
+                    raw_3 + trail_3,
+                    forbidden=("tok_SECRET_R2",),
+                    required=("Endpoint", trail_3.strip(), "[REDACTED]"),
+                )
+
+            # 3-col show_lines=True regression (blank lines around row 2 must not trigger is_header_row_block)
+            tbl_3c = Table(box=bstyle, show_lines=True, show_edge=show_edge)
+            tbl_3c.add_column("Stage")
+            tbl_3c.add_column("Header")
+            tbl_3c.add_column("Value")
+            tbl_3c.add_row(
+                "prep",
+                "Endpoint",
+                "https://api.example.com/v1/experiments/long-endpoint-path",
+            )
+            tbl_3c.add_row("run", "X-Goog-Colab-Token", "tok_SECRET_3COL")
+            buf_3c = io.StringIO()
+            Console(file=buf_3c, width=110, force_terminal=False).print(tbl_3c)
+            raw_3c = buf_3c.getvalue()
+            _assert_variants(
+                f"P1-3 3-col {bname} se={show_edge} raw",
+                raw_3c,
+                forbidden=("tok_SECRET_3COL",),
+                required=("Endpoint", "[REDACTED]"),
+            )
+            _assert_variants(
+                f"P1-3 3-col {bname} se={show_edge} perline",
+                "\n".join(ln.rstrip() for ln in raw_3c.splitlines()) + "\n",
+                forbidden=("tok_SECRET_3COL",),
+                required=("Endpoint", "[REDACTED]"),
+            )
+
+    # ------------------------------------------------------------------
+    # P1-4: B1c co-wrap vw=8..28 sweep across Digest, OAuth, AWS4, Bearer,
+    # and X-Goog-Colab-Token in raw/1x/2x JSON + eval metric/status controls
+    # ------------------------------------------------------------------
+    cowrap_specs = (
+        (
+            "Digest",
+            "Authorization",
+            'Digest username="alice", realm="colab", nonce="n9ab7d", response="deadbeef12345678"',
+            ("alice", "n9ab7d", "deadbeef12345678"),
+        ),
+        (
+            "OAuth",
+            "Authorization",
+            'OAuth oauth_consumer_key="ck1234", oauth_token="ot_secret_999", oauth_signature="sig_secret_888"',
+            ("ck1234", "ot_secret_999", "sig_secret_888"),
+        ),
+        (
+            "AWS4",
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIA1234567890/20260101/us-east-1/s3/aws4_request, Signature=abcdef0123456789",
+            ("AKIA1234567890", "abcdef0123456789"),
+        ),
+        (
+            "Bearer",
+            "Authorization",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.7vKe3pJh5Wb0dCsY_9876543210",
+            ("eyJhbGci", "7vKe3pJh", "9876543210"),
+        ),
+        (
+            "ColabTok",
+            "X-Goog-Colab-Token",
+            "tok_secret_key_9876543210",
+            ("tok_secret", "9876543210"),
+        ),
+    )
+    for vw in range(8, 29):
+        for s_name, s_hdr, s_val, s_forb in cowrap_specs:
+            tbl_4 = Table(box=box.SQUARE)
+            tbl_4.add_column("Stage", width=8, overflow="fold")
+            tbl_4.add_column("Header", width=19, overflow="fold")
+            tbl_4.add_column("Value", width=vw, overflow="fold")
+            tbl_4.add_row(
+                "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta",
+                s_hdr,
+                s_val,
+            )
+            tbl_4.add_row("eval", "", "val_loss=0.1234")
+            buf_4 = io.StringIO()
+            Console(file=buf_4, width=80, force_terminal=False).print(tbl_4)
+            _assert_variants(
+                f"P1-4 {s_name} vw={vw}",
+                buf_4.getvalue(),
+                forbidden=s_forb,
+                required=("eval", "val_loss", "[REDACTED]"),
+            )
+
+    # Negative controls: ("eval", "", "val_loss=0.1234"), ("eval", "", "0.1234"), ("eval", "", "ok")
+    # including exact-width alignment where Stage and Value end on the exact same full-width row.
+    for bname, bstyle in (("SQUARE", box.SQUARE), ("SIMPLE", box.SIMPLE), ("MINIMAL", box.MINIMAL)):
+        for neg_val in ("val_loss=0.1234", "0.1234", "ok"):
+            for stage_s, tok_s in (
+                ("train_stage_long_name_alpha_beta", "tok_secret_key_9876543210"),
+                ("train_stage_abcd", "tok_secret_key_9876543210abcde"),
+            ):
+                tbl_4n = Table(box=bstyle)
+                tbl_4n.add_column("Stage", width=8, overflow="fold")
+                tbl_4n.add_column("Header", width=19, overflow="fold")
+                tbl_4n.add_column("Value", width=15, overflow="fold")
+                tbl_4n.add_row(stage_s, "X-Goog-Colab-Token", tok_s)
+                tbl_4n.add_row("eval", "", neg_val)
+                buf_4n = io.StringIO()
+                Console(file=buf_4n, width=80, force_terminal=False).print(tbl_4n)
+                raw_4n = buf_4n.getvalue()
+                out_4n = _redact_colab_secrets(raw_4n)
+                eval_line = next(ln for ln in out_4n.splitlines() if "eval" in ln)
+                assert neg_val in eval_line, (bname, stage_s, neg_val, eval_line)
+                _assert_variants(
+                    f"P1-4 neg {bname} {stage_s} {neg_val}",
+                    raw_4n,
+                    forbidden=("tok_secret", "9876543210"),
+                    required=("eval", neg_val, "[REDACTED]"),
+                )
