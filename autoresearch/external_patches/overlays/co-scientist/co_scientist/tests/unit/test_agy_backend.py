@@ -6712,3 +6712,282 @@ def test_r19_agy_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
             returncode=1,
             capture_dir=cap_txt,
         )
+
+
+def test_round20_remediation_and_scaling_gates(tmp_path: Path) -> None:
+    """Round 20 remediation regressions (R19-P1-A1..A13) and N-vs-4N linear scaling gates."""
+    import contextlib
+    import time
+
+    from co_scientist.llm.cli_backend import agy as agy_mod
+    from co_scientist.llm.retry import CliBackendError, CliRetryableError
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.25')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+
+    cap_txt = tmp_path / "cap_r20_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(json.dumps({"mode": "text"}), encoding="utf-8")
+    cap_stream = tmp_path / "cap_r20_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "stream-json"}), encoding="utf-8"
+    )
+
+    ok_ev = json.dumps(
+        {"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}
+    )
+    ok_plain = '{"status":"SUCCESS","response":"ok"}'
+    err429 = '{"status":"ERROR","code":429}'
+
+    def _parse(
+        stdout: str,
+        stderr: str = "",
+        rc: int = 0,
+        cap: Path | None = None,
+    ) -> Any:
+        return provider.parse_outcome(
+            stdout=stdout, stderr=stderr, returncode=rc, capture_dir=cap or cap_txt
+        )
+
+    # R19-P1-A1: No O(4^n) blowup in _normalize_err_meta across all 5 nested shapes at n=12 and n=24.
+    for shape_name, k1, k2 in (
+        ("error->detail", "error", "detail"),
+        ("error->message", "error", "message"),
+        ("error->msg", "error", "msg"),
+        ("detail->message", "detail", "message"),
+        ("details->message", "details", "message"),
+    ):
+        for depth_n in (12, 24):
+            nested: dict[str, Any] = {"code": 429}
+            for _ in range(depth_n):
+                nested = {k1: {k2: nested}}
+            t0 = time.perf_counter()
+            norm = agy_mod._normalize_err_meta(nested)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            assert norm is not None and norm.get("code") == 429, (
+                shape_name,
+                depth_n,
+                norm,
+            )
+            assert dt_ms < 25.0, f"A1 {shape_name} n={depth_n} took {dt_ms:.2f}ms"
+
+    # R19-P1-A3: Multiline nested OK_EV inside indent=0 outer assistant container never hallucinates OK.
+    outer_asst = json.dumps(
+        {"event": "assistant", "parts": [json.loads(ok_ev)]}, indent=0
+    )
+    for bad_prefix in ('{"msg":"cut\n', '["cut\n'):
+        with pytest.raises(CliBackendError) as exc_a3:
+            _parse(bad_prefix + outer_asst)
+        assert not isinstance(exc_a3.value, CliRetryableError)
+    # Recovery after unclosed line-2 garbage `{` is preserved.
+    assert _parse('{"msg":"cut\n{\ngarbage\n' + ok_ev).text == "ok"
+
+    # R19-P1-A4: Truncated nested error/details dicts/arrays and truncated `event` key are extracted.
+    with pytest.raises(CliBackendError) as exc_a4_1:
+        _parse(
+            ok_plain,
+            'AGY_ERROR: {"error":{"code":401,"status":"UNAUTHENTICATED","message":"cut',
+            0,
+        )
+    assert not isinstance(exc_a4_1.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_a4_2:
+        _parse(
+            ok_plain,
+            'AGY_ERROR: {"error":{"code":401,"message":"boom"},"event":"err',
+            0,
+        )
+    assert not isinstance(exc_a4_2.value, CliRetryableError)
+    with pytest.raises(CliRetryableError):
+        _parse(ok_ev + '\n{"event":"result","result":{"details":[{"code":429,"retryable":true}')
+    with pytest.raises(CliRetryableError):
+        _parse(
+            '{"event":"error","error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota cut',
+            "",
+            1,
+            cap_stream,
+        )
+
+    # R19-P1-A5: Explicit `retryable:false` with truncated diagnostic text stays terminal; benign stays non-error.
+    with pytest.raises(CliBackendError) as exc_a5:
+        _parse("", 'AGY_ERROR: {"retryable":false,"message":"rate limit', 1)
+    assert not isinstance(exc_a5.value, CliRetryableError)
+    assert (
+        _parse(ok_plain, 'AGY_ERROR: {"retryable":false,"msg":"ok', 0).text == "ok"
+    )
+
+    # R19-P1-A6: Truncated SUCCESS result with benign `details` metadata does not fail.
+    assert (
+        _parse(
+            ok_ev
+            + '\n{"event":"result","result":{"status":"SUCCESS","response":"ok","details":{"count":1}'
+        ).text
+        == "ok"
+    )
+
+    # R19-P1-A7: Same-line `event:"result"` and `SUCCESS` with `retryable:false` after AGY_ERROR info/warning.
+    with pytest.raises(CliRetryableError):
+        _parse(
+            'AGY_ERROR: {"level":"warning"} {"event":"result","result":{"status":"ERROR","retryable":true}}'
+        )
+    assert (
+        _parse(
+            'AGY_ERROR: {"level":"info"} {"status":"SUCCESS","retryable":false,"response":"done"}'
+        ).text
+        == "done"
+    )
+
+    # R19-P1-A8: Nested `detail` with explicit `retryable:false` + `print_timeout` overrides unqualified wrapper `retryable:true`.
+    with pytest.raises(CliBackendError) as exc_a8:
+        _parse(
+            "",
+            'AGY_ERROR: {"retryable":true,"detail":{"retryable":false,"reason":"print_timeout"}}',
+            1,
+        )
+    assert not isinstance(exc_a8.value, CliRetryableError)
+
+    # R19-P1-A9: >64 single-line malformed dirty braces do not disable valid single-line dirty JSON in all 3 scanners.
+    dirty_noise = 'log {"x":}\n' * 80
+    assert (
+        _parse(
+            dirty_noise
+            + 'log {"example":"AGY_ERROR: rate limit"}\n'
+            + ok_plain
+            + "\n",
+            "",
+            0,
+        ).text
+        == "ok"
+    )
+    assert (
+        _parse(
+            ok_plain,
+            dirty_noise + 'log {"example":"AGY_ERROR: rate limit"}\n',
+            0,
+        ).text
+        == "ok"
+    )
+    with pytest.raises(CliBackendError) as exc_a9:
+        _parse(
+            "",
+            dirty_noise + 'log {"level":"info","msg":"HTTP 429 rate limit"}\n',
+            1,
+        )
+    assert not isinstance(exc_a9.value, CliRetryableError)
+
+    # R19-P1-A10: Unclosed JSON stops at unclosed strings / non-JSON lines; outer unclosed stripped before inner dicts.
+    for st_a10, se_a10 in (
+        (err429, '{"request":1,\ntransport: print_timeout'),
+        (
+            "",
+            'AGY_ERROR: HTTP 429\nRequest body: {"prompt": "cut off\nfatal: print_timeout exceeded',
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_a10:
+            _parse(st_a10, se_a10, 1)
+        assert not isinstance(exc_a10.value, CliRetryableError), se_a10
+    with pytest.raises(CliRetryableError):
+        _parse(err429, '[worker=1] {"prompt":{"message":"print_timeout"}', 1)
+
+    # R19-P1-A11: `\u005f` escapes bypass raw fast-paths; root WARNING precedes result; root error checked when result lacks signal.
+    for st_a11, se_a11, rc_a11 in (
+        (ok_ev + "\n" + r'AGY_ERROR: {"message":"print\u005ftimeout",', "", 0),
+        (err429, r'AGY_ERROR: {"details":["print\u005ftimeout', 1),
+        (
+            "",
+            'AGY_ERROR: {"event":"result","result":{"error":"deadline_exceeded"},"status":"WARNING",',
+            1,
+        ),
+        (
+            err429,
+            'AGY_ERROR: {"event":"result","error":"print_timeout","result":{"prompt":"print_timeout',
+            1,
+        ),
+    ):
+        with pytest.raises(CliBackendError) as exc_a11:
+            _parse(st_a11, se_a11, rc_a11)
+        assert not isinstance(exc_a11.value, CliRetryableError), (st_a11, se_a11)
+
+    # R19-P1-A12: Truncated diagnostic string tails preserved; nested `meta.response` never triggers root-response drop.
+    with pytest.raises(CliRetryableError):
+        _parse("", 'AGY_ERROR: {"status":"ERROR","message":"HTTP 429 rate limit', 1)
+    with pytest.raises(CliRetryableError):
+        _parse("", 'AGY_ERROR: {"meta":{"response":"ok"},"message":"rate limit', 1)
+    with pytest.raises(CliBackendError) as exc_a12:
+        _parse(err429, '{"meta":{"response":"ok"},"message":"print_timeout', 1)
+    assert not isinstance(exc_a12.value, CliRetryableError)
+
+    # R19-P1-A13: Closed single-line `{"bad"}` lines do not exhaust the 16-probe unclosed-fragment budget.
+    with pytest.raises(CliRetryableError):
+        _parse(
+            err429,
+            ('{"bad"}\n' * 16) + 'Request body: {"prompt": "print_timeout',
+            1,
+        )
+
+    # N-vs-4N scaling gates for R19-P1-A2 (all 3 scanners) and R19-P1-A9 (single-line + nested dirty braces).
+    def _min_ms_r20(fn: Any, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            with contextlib.suppress(CliBackendError):
+                fn(n)
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    r20_scaling: list[tuple[str, int, int, Any]] = [
+        (
+            "R19-P1-A2_tokens",
+            4000,
+            16000,
+            lambda n: agy_mod._scan_agy_tokens("[{}]" * n + "\n" + "x" * (4 * n)),
+        ),
+        (
+            "R19-P1-A2_error_blocks",
+            4000,
+            16000,
+            lambda n: agy_mod._scan_agy_error_blocks(
+                "[{}]" * n + "\n" + "x" * (4 * n) + "\nAGY_ERROR: HTTP 503"
+            ),
+        ),
+        (
+            "R19-P1-A2_filter_active",
+            4000,
+            16000,
+            lambda n: agy_mod._filter_active_agy_errors(
+                "[{}]" * n + "\n" + "x" * (4 * n), None
+            ),
+        ),
+        (
+            "R19-P1-A9_single_malformed_lines",
+            2000,
+            8000,
+            lambda n: agy_mod._filter_active_agy_errors('log {"x":}\n' * n, None),
+        ),
+        (
+            "R19-P1-A9_nested_dirty_lines",
+            2000,
+            8000,
+            lambda n: agy_mod._filter_active_agy_errors(
+                'log {"a":{"b":}\n' * n, None
+            ),
+        ),
+        (
+            "R19-P1-A9_nested_closing_line",
+            2000,
+            8000,
+            lambda n: agy_mod._filter_active_agy_errors(
+                ('x {"a": ' * n) + ("}" * n) + "\n", None
+            ),
+        ),
+    ]
+    for lbl, n1, n2, fn in r20_scaling:
+        t1 = _min_ms_r20(fn, n1)
+        t4 = _min_ms_r20(fn, n2)
+        assert t4 / max(t1, 0.5) < 6.0 and t4 < 150.0, (
+            f"{lbl} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )

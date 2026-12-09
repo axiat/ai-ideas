@@ -363,7 +363,7 @@ _FLOAT_COLON_METRIC_RE = re.compile(
 )
 _SCALAR_NUM_RE = re.compile(r"^[+-]?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?[.,;!?)]*$")
 _KV_SCALAR_METRIC_RE = re.compile(
-    rf"^{_METRIC_IDENT_PAT}=[+-]?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?$"
+    rf"^{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"
 )
 _QUERY_PARAM_BEFORE_AT_RE = re.compile(r"[?&][A-Za-z_][A-Za-z0-9_.-]*=[^/?#&]*$")
 _ANSI_ESCAPE_RE = re.compile(
@@ -643,7 +643,7 @@ _AUTH_VAL_UNKNOWN = (
 )
 _AUTH_PARAM_NON_METRIC = (
     rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]+(?=[\s\"'\\<>)}}\],;]|$))"
-    rf"(?!{_METRIC_IDENT_PAT}=[+-]?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'<>)}}\]]))"
+    rf"(?!{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'<>)}}\]]))"
     + _AUTH_PARAM
 )
 _AUTH_VAL_TOKEN68 = (
@@ -1425,6 +1425,26 @@ def _find_next_line_break_indexed(
     return best_eol, best_esc_nl, best_esc_bs, best_after
 
 
+def _precedes_http_ws_scheme(text: str, colon_pos: int) -> bool:
+    """Return True iff `://` at *colon_pos* is preceded by `http`, `https`, `ws`, or `wss` (allowing line wrap)."""
+    letters: list[str] = []
+    j = colon_pos - 1
+    scanned = 0
+    while j >= 0 and scanned < 16 and len(letters) < 6:
+        c = text[j]
+        if c in "\r\n":
+            j -= 1
+            scanned += 1
+            continue
+        if c.isalpha() or c.isdigit() or c in "+.-":
+            letters.append(c)
+            j -= 1
+            scanned += 1
+            continue
+        break
+    return "".join(reversed(letters)).lower() in ("http", "https", "ws", "wss")
+
+
 def _scan_wrapped_query_url_secret_spans(
     text: str,
     start: int,
@@ -1436,6 +1456,7 @@ def _scan_wrapped_query_url_secret_spans(
     scheme_end_override: int | None = None,
     stop_line_starts: frozenset[int] | None = None,
     nested_in_query: bool = False,
+    nested_in_fragment: bool = False,
     nested_next_url_start: int = -1,
 ) -> tuple[list[tuple[int, int]], int]:
     """Scan a wrapped `http(s)://`/`ws(s)://` or relative `/...?` URL from *start* for secret query value spans."""
@@ -1659,14 +1680,18 @@ def _scan_wrapped_query_url_secret_spans(
                 _flush_secret()
                 return secret_spans, i
             if nested_in_query:
-                if ch in ("&", "#"):
+                if ch == "#" or (ch == "&" and not nested_in_fragment):
                     _flush_secret()
                     return secret_spans, i
                 if state != "query_val_secret":
                     if nested_next_url_start != -1 and i >= nested_next_url_start:
                         _flush_secret()
                         return secret_spans, i
-                    if ch == ":" and text.startswith("://", i):
+                    if (
+                        ch == ":"
+                        and text.startswith("://", i)
+                        and _precedes_http_ws_scheme(text, i)
+                    ):
                         _flush_secret()
                         return secret_spans, i
             if state == "authority":
@@ -1903,12 +1928,22 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                 spans.extend(url_spans)
             next_pos = max(end_pos, m.end())
             nested_pos = m.end()
-            # Track covered outer spans monotonically in O(1) amortized (avoiding O(K^2) scan).
+            # Track read-only sorted outer spans + monotonic nested end in O(1) amortized (no bisect.insort).
             covered_spans: list[tuple[int, int]] = sorted(url_spans) if url_spans else []
             cov_idx = 0
+            nested_covered_end = -1
+            outer_frag_pos = text.find("#", m.end(), next_pos)
             nested_m = _WRAPPED_ABS_URL_START_RE.search(text, nested_pos, next_pos)
             while nested_m is not None:
                 nm_s = nested_m.start()
+                if nm_s < nested_covered_end:
+                    nested_pos = max(nested_m.end(), nested_covered_end)
+                    nested_m = (
+                        _WRAPPED_ABS_URL_START_RE.search(text, nested_pos, next_pos)
+                        if nested_pos < next_pos
+                        else None
+                    )
+                    continue
                 while cov_idx < len(covered_spans) and covered_spans[cov_idx][1] <= nm_s:
                     cov_idx += 1
                 if cov_idx < len(covered_spans) and covered_spans[cov_idx][0] <= nm_s < covered_spans[cov_idx][1]:
@@ -1922,6 +1957,7 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                 next_nested_m = _WRAPPED_ABS_URL_START_RE.search(
                     text, nested_m.end(), next_pos
                 )
+                in_frag = outer_frag_pos != -1 and nm_s > outer_frag_pos
                 nested_spans, nested_end = _scan_wrapped_query_url_secret_spans(
                     text,
                     nm_s,
@@ -1930,19 +1966,28 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                     last_line_slot=last_line_slot,
                     text_has_esc_dq=text_has_esc_dq,
                     nested_in_query=True,
+                    nested_in_fragment=in_frag,
                     nested_next_url_start=(
                         next_nested_m.start() if next_nested_m is not None else -1
                     ),
                 )
                 if nested_spans:
                     spans.extend(nested_spans)
-                    for ns_s, ns_e in nested_spans:
-                        bisect.insort(covered_spans, (ns_s, ns_e))
+                    max_ns_e = max(ns_e for _ns_s, ns_e in nested_spans)
+                    if max_ns_e > nested_covered_end:
+                        nested_covered_end = max_ns_e
                 if nested_end > next_pos:
                     next_pos = nested_end
                     next_nested_m = _WRAPPED_ABS_URL_START_RE.search(
                         text, nested_m.end(), next_pos
                     )
+                if in_frag and nested_end > nested_m.end():
+                    if next_nested_m is None or next_nested_m.start() < nested_end:
+                        next_nested_m = (
+                            _WRAPPED_ABS_URL_START_RE.search(text, nested_end, next_pos)
+                            if nested_end < next_pos
+                            else None
+                        )
                 nested_m = next_nested_m
             pos = next_pos
 
@@ -1950,13 +1995,26 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
     prev_q_floor = 0
     q_search = 0
     last_rel_end = -1
-    last_rel_secret_end = -1
+    last_rel_frag_pos = -1
+    outer_rel_cov: list[tuple[int, int]] = []
+    outer_rel_cov_idx = 0
+    nested_rel_cov_end = -1
     while q_search < n:
         q_pos = text.find("?", q_search)
         if q_pos == -1:
             break
         q_search = q_pos + 1
-        if q_pos < last_rel_secret_end:
+        while (
+            outer_rel_cov_idx < len(outer_rel_cov)
+            and outer_rel_cov[outer_rel_cov_idx][1] <= q_pos
+        ):
+            outer_rel_cov_idx += 1
+        if q_pos < nested_rel_cov_end or (
+            outer_rel_cov_idx < len(outer_rel_cov)
+            and outer_rel_cov[outer_rel_cov_idx][0]
+            <= q_pos
+            < outer_rel_cov[outer_rel_cov_idx][1]
+        ):
             prev_q_floor = q_pos + 1
             continue
         line_info: _WrappedLineIndex | None = None
@@ -1986,6 +2044,9 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
         prev_q_floor = q_pos + 1
         if rel_start != -1:
             is_nested_rel = q_pos < last_rel_end
+            in_rel_frag = bool(
+                is_nested_rel and last_rel_frag_pos != -1 and q_pos > last_rel_frag_pos
+            )
             next_q_stop = text.find("?", q_pos + 1) if is_nested_rel else -1
             rel_spans, rel_end = _scan_wrapped_query_url_secret_spans(
                 text,
@@ -1995,15 +2056,24 @@ def _redact_wrapped_url_query_secrets(text: str) -> str:
                 last_line_slot=last_line_slot,
                 text_has_esc_dq=text_has_esc_dq,
                 nested_in_query=is_nested_rel,
+                nested_in_fragment=in_rel_frag,
                 nested_next_url_start=next_q_stop,
             )
-            if rel_end > last_rel_end:
+            if not is_nested_rel:
                 last_rel_end = rel_end
+                last_rel_frag_pos = text.find("#", q_pos + 1, rel_end)
+                outer_rel_cov = sorted(rel_spans) if rel_spans else []
+                outer_rel_cov_idx = 0
+                nested_rel_cov_end = -1
+            else:
+                if rel_end > last_rel_end:
+                    last_rel_end = rel_end
+                if rel_spans:
+                    max_rs_e = max(sp_e for _sp_s, sp_e in rel_spans)
+                    if max_rs_e > nested_rel_cov_end:
+                        nested_rel_cov_end = max_rs_e
             if rel_spans:
                 spans.extend(rel_spans)
-                max_rs_e = max(sp_e for _sp_s, sp_e in rel_spans)
-                if max_rs_e > last_rel_secret_end:
-                    last_rel_secret_end = max_rs_e
 
     if not spans:
         return text
@@ -3755,23 +3825,133 @@ def _rich_unescape_u_match(m: re.Match[str]) -> str:
     return m.group(0)
 
 
-def _rich_display_width(s: str, *, escape_level: int = 0) -> int:
-    """Return terminal display width of *s* (fast-path ASCII; CJK W/F=2, combining=0)."""
-    has_u_esc = escape_level > 0 and ("\\u" in s or "\\U" in s)
-    if not has_u_esc and s.isascii():
-        return len(s)
-    if has_u_esc:
-        if escape_level == 1:
-            s = _RICH_ESC_U1_RE.sub(_rich_unescape_u_match, s)
+_RICH_JSON_SIMPLE_ESC: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "'": "'",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_rich_json_layer(s: str) -> str:
+    """Decode one JSON/repr string escape layer (`\\\\`, `\\\"`, `\\/`, `\\b/f/n/r/t`, `\\uXXXX` w/ UTF-16 surrogates, `\\UXXXXXXXX`)."""
+    if "\\" not in s:
+        return s
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = s[i + 1]
+        if nxt in _RICH_JSON_SIMPLE_ESC:
+            out.append(_RICH_JSON_SIMPLE_ESC[nxt])
+            i += 2
+        elif nxt == "u" and i + 6 <= n:
+            try:
+                cp = int(s[i + 2 : i + 6], 16)
+            except ValueError:
+                out.append(ch)
+                i += 1
+                continue
+            if (
+                0xD800 <= cp <= 0xDBFF
+                and i + 12 <= n
+                and s[i + 6 : i + 8] == "\\u"
+            ):
+                try:
+                    lo = int(s[i + 8 : i + 12], 16)
+                except ValueError:
+                    lo = -1
+                if 0xDC00 <= lo <= 0xDFFF:
+                    out.append(
+                        chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00))
+                    )
+                    i += 12
+                    continue
+            out.append(chr(cp))
+            i += 6
+        elif nxt == "U" and i + 10 <= n:
+            try:
+                cp = int(s[i + 2 : i + 10], 16)
+            except ValueError:
+                out.append(ch)
+                i += 1
+                continue
+            if 0 <= cp <= 0x10FFFF:
+                out.append(chr(cp))
+                i += 10
+            else:
+                out.append(ch)
+                i += 1
         else:
-            s = _RICH_ESC_U2_RE.sub(_rich_unescape_u_match, s)
-            if "\\u" in s or "\\U" in s:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _rich_display_width(
+    s: str, *, escape_level: int = 0, unescape_json: bool = False
+) -> int:
+    """Return terminal display width of *s* (fast-path ASCII; CJK W/F=2, combining=0, U+00AD=1)."""
+    has_bs = escape_level > 0 and "\\" in s
+    if unescape_json and has_bs:
+        for _ in range(escape_level):
+            if "\\" not in s:
+                break
+            s = _unescape_rich_json_layer(s)
+        if s.isascii():
+            return len(s)
+    else:
+        has_u_esc = has_bs and ("\\u" in s or "\\U" in s)
+        if not has_u_esc and s.isascii():
+            return len(s)
+        if has_u_esc:
+            if escape_level == 1:
                 s = _RICH_ESC_U1_RE.sub(_rich_unescape_u_match, s)
+            else:
+                s = _RICH_ESC_U2_RE.sub(_rich_unescape_u_match, s)
+                if "\\u" in s or "\\U" in s:
+                    s = _RICH_ESC_U1_RE.sub(_rich_unescape_u_match, s)
     w = 0
-    for ch in s:
-        if ord(ch) < 128:
+    i = 0
+    n_s = len(s)
+    while i < n_s:
+        ch = s[i]
+        oc = ord(ch)
+        if oc < 128:
             w += 1
-        elif unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            i += 1
+            continue
+        if 0xD800 <= oc <= 0xDBFF and i + 1 < n_s:
+            lo = ord(s[i + 1])
+            if 0xDC00 <= lo <= 0xDFFF:
+                ch = chr(0x10000 + ((oc - 0xD800) << 10) + (lo - 0xDC00))
+                i += 2
+                if unicodedata.combining(ch) or unicodedata.category(ch) in (
+                    "Mn",
+                    "Me",
+                    "Cf",
+                ):
+                    continue
+                w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                continue
+        i += 1
+        if ch == "\u00ad":
+            w += 1
+        elif unicodedata.combining(ch) or unicodedata.category(ch) in (
+            "Mn",
+            "Me",
+            "Cf",
+        ):
             continue
         elif unicodedata.east_asian_width(ch) in ("W", "F"):
             w += 2
@@ -4088,6 +4268,7 @@ def _is_rich_header_continuation_stop(
     is_first_value_line: bool = False,
     allow_param: bool = False,
     allow_leading_quote: bool = False,
+    mid_token_wrap: bool = False,
     nonempty_other_col: list[bool] | None = None,
 ) -> bool:
     """Return True iff *lines[line_idx]* starts a new header/metric/block rather than a wrapped token."""
@@ -4095,12 +4276,10 @@ def _is_rich_header_continuation_stop(
     if (
         nonempty_other_col is not None
         and nonempty_other_col[line_idx]
+        and not is_first_value_line
         and (
             _PURE_NUMERIC_SCALAR_CELL_RE.match(ln) is not None
-            or (
-                not is_first_value_line
-                and _RICH_PLAIN_STATUS_CELL_RE.match(ln) is not None
-            )
+            or _RICH_PLAIN_STATUS_CELL_RE.match(ln) is not None
         )
     ):
         return True
@@ -4118,9 +4297,18 @@ def _is_rich_header_continuation_stop(
         if not allow_param:
             return True
         rest = ln[1:].lstrip(" \t")
+        if not rest:
+            if line_idx + 1 >= len(lines) or lines[line_idx + 1].startswith(","):
+                return True
+            return _is_rich_header_continuation_stop(
+                lines,
+                line_idx + 1,
+                allow_param=True,
+                allow_leading_quote=allow_leading_quote,
+                nonempty_other_col=nonempty_other_col,
+            )
         if (
-            not rest
-            or rest[0] in _RICH_COL_STRUCTURAL_STOP_CHARS
+            rest[0] in _RICH_COL_STRUCTURAL_STOP_CHARS
             or rest.startswith("[REDACTED]")
             or _SCHEME_PREFIX_RE.match(rest)
             or _RICH_COL_NEXT_HEADER_START_RE.match(rest)
@@ -4139,6 +4327,13 @@ def _is_rich_header_continuation_stop(
             or _is_non_auth_scalar_metric_kv(rt_tok, allow_param=True)
         ):
             return True
+    prev_frag = ""
+    if allow_param and mid_token_wrap and line_idx > 0:
+        prev_ln = lines[line_idx - 1]
+        p_k = len(prev_ln)
+        while p_k > 0 and (prev_ln[p_k - 1].isalnum() or prev_ln[p_k - 1] in "_.-"):
+            p_k -= 1
+        prev_frag = prev_ln[p_k:]
     if (
         ln.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
         or ln.startswith("[REDACTED]")
@@ -4149,7 +4344,9 @@ def _is_rich_header_continuation_stop(
         or _SPACE_COLON_METRIC_LINE_RE.match(ln)
         or _SPACE_EQ_METRIC_LINE_RE.match(ln)
         or _NEXT_LINE_METRIC_TAIL_RE.match(ln)
-        or _is_non_auth_benign_log_kv(ln, allow_param=allow_param)
+        or _is_non_auth_benign_log_kv(
+            prev_frag + ln if prev_frag else ln, allow_param=allow_param
+        )
     ):
         return True
     tok_end = 0
@@ -4162,7 +4359,9 @@ def _is_rich_header_continuation_stop(
     else:
         if tok and (
             _COLON_METRIC_RE.match(tok)
-            or _is_non_auth_scalar_metric_kv(tok, allow_param=True)
+            or _is_non_auth_scalar_metric_kv(
+                prev_frag + tok if prev_frag else tok, allow_param=True
+            )
         ):
             return True
     if is_first_value_line:
@@ -4195,6 +4394,7 @@ def _scan_rich_auth_unquoted_value(
     cell_trail_ws: list[int] | None = None,
     cell_raw_widths: list[int] | None = None,
     base_pad: int = 1,
+    quote_parity_state: list[int] | None = None,
 ) -> int:
     """Scan an unquoted Authorization value (single token, comma param list, or unknown-scheme value)."""
     n_nl = len(nl_text)
@@ -4204,8 +4404,10 @@ def _scan_rich_auth_unquoted_value(
         return val_pos
     max_li = min(n_lines, start_li + 33)
     allow_params = is_param_scheme or not has_known_scheme
-    # Running quote-parity cursor shared across all Digest/OAuth quoted parameters (strictly O(N)).
-    q_parity_state: list[int] = [-1, 0, 0, 0, -2]
+    # Running quote-parity cursor shared across Detector C and all Digest/OAuth quoted parameters (strictly O(N)).
+    q_parity_state: list[int] = (
+        quote_parity_state if quote_parity_state is not None else [-1, 0, 0, 0, -2]
+    )
 
     def _can_cont_line(
         nxt_li: int,
@@ -4213,6 +4415,7 @@ def _scan_rich_auth_unquoted_value(
         allow_param: bool = False,
         allow_leading_quote: bool = False,
         is_first_value_line: bool = False,
+        mid_token_wrap: bool = False,
     ) -> bool:
         if nxt_li >= max_li:
             return False
@@ -4222,6 +4425,7 @@ def _scan_rich_auth_unquoted_value(
             is_first_value_line=is_first_value_line,
             allow_param=allow_param,
             allow_leading_quote=allow_leading_quote,
+            mid_token_wrap=mid_token_wrap,
             nonempty_other_col=nonempty_other_col,
         )
 
@@ -4272,7 +4476,7 @@ def _scan_rich_auth_unquoted_value(
                             continue
                         break
                     if _can_mid_token_wrap_after(cur_li, cur_li + 1) and _can_cont_line(
-                        cur_li + 1, allow_param=allow_param_cont
+                        cur_li + 1, allow_param=allow_param_cont, mid_token_wrap=True
                     ):
                         nxt_s = line_starts[cur_li + 1]
                         if (
@@ -4289,7 +4493,7 @@ def _scan_rich_auth_unquoted_value(
                 break
             nxt_li = cur_li + 1
             if not _can_mid_token_wrap_after(cur_li, nxt_li) or not _can_cont_line(
-                nxt_li, allow_param=allow_param_cont
+                nxt_li, allow_param=allow_param_cont, mid_token_wrap=True
             ):
                 break
             nxt_s = line_starts[nxt_li]
@@ -4452,7 +4656,15 @@ def _scan_rich_auth_unquoted_value(
                         fw_end = 0
                         while fw_end < len(nxt_ln) and nxt_ln[fw_end] not in (" ", "\t"):
                             fw_end += 1
-                        if 1 + fw_end <= cell_trail_ws[cur_li] - base_pad:
+                        if (
+                            1
+                            + _rich_display_width(
+                                nxt_ln[:fw_end],
+                                escape_level=escape_level,
+                                unescape_json=True,
+                            )
+                            <= cell_trail_ws[cur_li] - base_pad
+                        ):
                             can_space_wrap = False
                     if can_space_wrap:
                         p_sp = line_starts[cur_li + 1]
@@ -4481,9 +4693,13 @@ def _scan_rich_auth_unquoted_value(
                 if q_in is not None:
                     # Do NOT consume JSON `"key": value` pairs after an unknown scheme.
                     after_q = q_in[2]
-                    while after_q < le_cur and nl_text[after_q] in (" ", "\t"):
+                    end_li = (
+                        bisect.bisect_right(line_starts, max(val_pos, after_q - 1)) - 1
+                    )
+                    le_end = line_ends[end_li] if 0 <= end_li < n_lines else le_cur
+                    while after_q < le_end and nl_text[after_q] in (" ", "\t"):
                         after_q += 1
-                    if after_q < le_cur and nl_text[after_q] == ":":
+                    if after_q < le_end and nl_text[after_q] == ":":
                         break
                     cur_end = q_in[2]
                     consumed_unknown_val = True
@@ -4805,17 +5021,121 @@ def _redact_rich_column_run(
                 )
                 if u_spans:
                     q_spans.extend(u_spans)
-                pos_q = max(end_q, m_q.end())
+                next_pos_q = max(end_q, m_q.end())
+                nested_pos_q = m_q.end()
+                outer_cov_q: list[tuple[int, int]] = sorted(u_spans) if u_spans else []
+                cov_idx_q = 0
+                nested_cov_end_q = -1
+                outer_frag_pos_q = nl_text.find("#", m_q.end(), next_pos_q)
+                nested_m_q = _RICH_COL_HTTP_WS_START_RE.search(
+                    nl_text, nested_pos_q, min(n_nl, next_pos_q + 16)
+                )
+                while nested_m_q is not None and nested_m_q.start() < next_pos_q:
+                    nm_s_q = nested_m_q.start()
+                    if nm_s_q < nested_cov_end_q:
+                        nested_pos_q = max(nested_m_q.end(), nested_cov_end_q)
+                        nested_m_q = (
+                            _RICH_COL_HTTP_WS_START_RE.search(
+                                nl_text, nested_pos_q, min(n_nl, next_pos_q + 16)
+                            )
+                            if nested_pos_q < next_pos_q
+                            else None
+                        )
+                        continue
+                    while (
+                        cov_idx_q < len(outer_cov_q)
+                        and outer_cov_q[cov_idx_q][1] <= nm_s_q
+                    ):
+                        cov_idx_q += 1
+                    if (
+                        cov_idx_q < len(outer_cov_q)
+                        and outer_cov_q[cov_idx_q][0]
+                        <= nm_s_q
+                        < outer_cov_q[cov_idx_q][1]
+                    ):
+                        nested_pos_q = max(
+                            nested_m_q.end(), outer_cov_q[cov_idx_q][1]
+                        )
+                        nested_m_q = (
+                            _RICH_COL_HTTP_WS_START_RE.search(
+                                nl_text, nested_pos_q, min(n_nl, next_pos_q + 16)
+                            )
+                            if nested_pos_q < next_pos_q
+                            else None
+                        )
+                        continue
+                    next_nested_m_q = _RICH_COL_HTTP_WS_START_RE.search(
+                        nl_text, nested_m_q.end(), min(n_nl, next_pos_q + 16)
+                    )
+                    if next_nested_m_q is not None and next_nested_m_q.start() >= next_pos_q:
+                        next_nested_m_q = None
+                    in_frag_q = (
+                        outer_frag_pos_q != -1 and nm_s_q > outer_frag_pos_q
+                    )
+                    nu_spans, nu_end = _scan_wrapped_query_url_secret_spans(
+                        nl_text,
+                        nm_s_q,
+                        match_end=nested_m_q.end(),
+                        line_cache=q_line_cache,
+                        last_line_slot=q_last_slot,
+                        text_has_esc_dq=False,
+                        scheme_end_override=nested_m_q.end(),
+                        stop_line_starts=q_stop_starts,
+                        nested_in_query=True,
+                        nested_in_fragment=in_frag_q,
+                        nested_next_url_start=(
+                            next_nested_m_q.start()
+                            if next_nested_m_q is not None
+                            else -1
+                        ),
+                    )
+                    if nu_spans:
+                        q_spans.extend(nu_spans)
+                        max_nu_e = max(sp_e for _sp_s, sp_e in nu_spans)
+                        if max_nu_e > nested_cov_end_q:
+                            nested_cov_end_q = max_nu_e
+                    if nu_end > next_pos_q:
+                        next_pos_q = nu_end
+                        next_nested_m_q = _RICH_COL_HTTP_WS_START_RE.search(
+                            nl_text, nested_m_q.end(), min(n_nl, next_pos_q + 16)
+                        )
+                    if in_frag_q and nu_end > nested_m_q.end():
+                        if (
+                            next_nested_m_q is None
+                            or next_nested_m_q.start() < nu_end
+                        ):
+                            next_nested_m_q = (
+                                _RICH_COL_HTTP_WS_START_RE.search(
+                                    nl_text, nu_end, min(n_nl, next_pos_q + 16)
+                                )
+                                if nu_end < next_pos_q
+                                else None
+                            )
+                    nested_m_q = next_nested_m_q
+                pos_q = next_pos_q
         prev_q_floor = 0
         q_find = 0
         last_rel_end_r = -1
-        last_rel_secret_end_r = -1
+        last_rel_frag_r = -1
+        outer_rel_cov_r: list[tuple[int, int]] = []
+        outer_rel_cov_idx_r = 0
+        nested_rel_cov_end_r = -1
         while q_find < n_nl:
             q_idx = nl_text.find("?", q_find)
             if q_idx == -1:
                 break
             q_find = q_idx + 1
-            if q_idx < last_rel_secret_end_r:
+            while (
+                outer_rel_cov_idx_r < len(outer_rel_cov_r)
+                and outer_rel_cov_r[outer_rel_cov_idx_r][1] <= q_idx
+            ):
+                outer_rel_cov_idx_r += 1
+            if q_idx < nested_rel_cov_end_r or (
+                outer_rel_cov_idx_r < len(outer_rel_cov_r)
+                and outer_rel_cov_r[outer_rel_cov_idx_r][0]
+                <= q_idx
+                < outer_rel_cov_r[outer_rel_cov_idx_r][1]
+            ):
                 prev_q_floor = q_idx + 1
                 continue
             rel_s = _find_relative_url_start_before_q(
@@ -4824,6 +5144,11 @@ def _redact_rich_column_run(
             prev_q_floor = q_idx + 1
             if rel_s != -1:
                 is_nested_rel_r = q_idx < last_rel_end_r
+                in_rel_frag_r = bool(
+                    is_nested_rel_r
+                    and last_rel_frag_r != -1
+                    and q_idx > last_rel_frag_r
+                )
                 next_q_stop_r = nl_text.find("?", q_idx + 1) if is_nested_rel_r else -1
                 r_spans, r_end = _scan_wrapped_query_url_secret_spans(
                     nl_text,
@@ -4834,15 +5159,24 @@ def _redact_rich_column_run(
                     text_has_esc_dq=False,
                     stop_line_starts=q_stop_starts,
                     nested_in_query=is_nested_rel_r,
+                    nested_in_fragment=in_rel_frag_r,
                     nested_next_url_start=next_q_stop_r,
                 )
-                if r_end > last_rel_end_r:
+                if not is_nested_rel_r:
                     last_rel_end_r = r_end
+                    last_rel_frag_r = nl_text.find("#", q_idx + 1, r_end)
+                    outer_rel_cov_r = sorted(r_spans) if r_spans else []
+                    outer_rel_cov_idx_r = 0
+                    nested_rel_cov_end_r = -1
+                else:
+                    if r_end > last_rel_end_r:
+                        last_rel_end_r = r_end
+                    if r_spans:
+                        max_rs_er = max(sp_e for _sp_s, sp_e in r_spans)
+                        if max_rs_er > nested_rel_cov_end_r:
+                            nested_rel_cov_end_r = max_rs_er
                 if r_spans:
                     q_spans.extend(r_spans)
-                    max_rs_er = max(sp_e for _sp_s, sp_e in r_spans)
-                    if max_rs_er > last_rel_secret_end_r:
-                        last_rel_secret_end_r = max_rs_er
         for qs, qe in q_spans:
             _map_nl_span_to_edits(
                 nl_map, qs, qe, edits, repl_mode="first", line_ends=line_ends
@@ -4857,6 +5191,7 @@ def _redact_rich_column_run(
         or "client_secret" in nl_compact
     ):
         scan_h = 0
+        det_c_q_parity_state: list[int] = [-1, 0, 0, 0, -2]
         while scan_h < n_nl:
             m_h = _RICH_COL_HEADER_RE.search(nl_text, scan_h)
             if m_h is None:
@@ -4869,7 +5204,11 @@ def _redact_rich_column_run(
             is_auth_hdr = m_h.group("tok") is None
             # Subcase C1: Quoted header value (single/double/JSON-escaped quotes)
             q_info = _find_quoted_interior(
-                nl_text, val_pos, escape_level=escape_level, need_repl_delim=False
+                nl_text,
+                val_pos,
+                escape_level=escape_level,
+                need_repl_delim=False,
+                quote_parity_state=det_c_q_parity_state,
             )
             if q_info is not None:
                 q_vs, q_ve, q_close, _q_delim = q_info
@@ -4932,6 +5271,7 @@ def _redact_rich_column_run(
                     cell_trail_ws=cell_trail_ws,
                     cell_raw_widths=cell_raw_widths,
                     base_pad=base_pad,
+                    quote_parity_state=det_c_q_parity_state,
                 )
                 if final_end <= val_pos:
                     continue
@@ -5170,7 +5510,13 @@ def _parse_rich_row_cells_any(
         lead_ws = cs - raw_cs
         trail_ws = raw_ce - ce
         if c_txt:
-            raw_w = lead_ws + _rich_display_width(c_txt, escape_level=escape_level) + trail_ws
+            raw_w = (
+                lead_ws
+                + _rich_display_width(
+                    c_txt, escape_level=escape_level, unescape_json=True
+                )
+                + trail_ws
+            )
         else:
             raw_w = raw_ce - raw_cs
         cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
@@ -5218,6 +5564,12 @@ def _process_rich_row_sequence(
                     if tr > col_max_trail[c_i]:
                         col_max_trail[c_i] = tr
             row_nonempty_count[r_idx] = cnt
+        has_empty_peer_row = any(cnt < block_cols for cnt in row_nonempty_count)
+        col_is_left_just = [
+            col_min_lead[c_i] < 1_000_000
+            and col_min_lead[c_i] == col_max_lead[c_i]
+            for c_i in range(block_cols)
+        ]
         col_is_right_just = [
             col_min_lead[c_i] < 1_000_000
             and col_min_trail[c_i] == col_max_trail[c_i]
@@ -5229,15 +5581,38 @@ def _process_rich_row_sequence(
             if col_min_lead[c_i] >= 1_000_000:
                 col_base_pads.append(1)
             elif col_is_right_just[c_i]:
-                col_base_pads.append(
-                    col_min_lead[c_i]
-                    if col_min_lead[c_i] <= col_min_trail[c_i] + 3
-                    else col_min_trail[c_i]
-                )
-            elif col_min_trail[c_i] <= col_min_lead[c_i] + 3:
-                col_base_pads.append(col_min_trail[c_i])
+                if col_min_trail[c_i] >= 2 or has_empty_peer_row:
+                    col_base_pads.append(
+                        col_min_lead[c_i]
+                        if col_min_lead[c_i] <= col_min_trail[c_i] + 3
+                        else col_min_trail[c_i]
+                    )
+                else:
+                    col_base_pads.append(1)
+            elif col_is_left_just[c_i]:
+                if (
+                    col_min_lead[c_i] >= 2
+                    and col_min_trail[c_i] >= col_min_lead[c_i]
+                ) or (
+                    has_empty_peer_row
+                    and col_min_trail[c_i] >= col_min_lead[c_i]
+                    and col_min_trail[c_i] <= col_min_lead[c_i] + 3
+                ):
+                    col_base_pads.append(
+                        col_min_trail[c_i]
+                        if col_min_trail[c_i] <= col_min_lead[c_i] + 3
+                        else col_min_lead[c_i]
+                    )
+                else:
+                    col_base_pads.append(1)
+            elif (
+                has_empty_peer_row
+                and col_min_lead[c_i] >= 2
+                and col_min_lead[c_i] == col_min_trail[c_i]
+            ):
+                col_base_pads.append(col_min_lead[c_i])
             else:
-                col_base_pads.append(min(col_min_lead[c_i], col_min_trail[c_i]))
+                col_base_pads.append(1)
         first_empty_to_nonempty = [block_cols] * n_rows
         first_unfilled_wrap_col = [block_cols] * n_rows
         for r_idx in range(1, n_rows):
@@ -5262,7 +5637,15 @@ def _process_rich_row_sequence(
                         fw_end = 0
                         while fw_end < len(p_cur_txt) and p_cur_txt[fw_end] not in (" ", "\t"):
                             fw_end += 1
-                        if 1 + fw_end <= p_prev_pad - p_bp:
+                        if (
+                            1
+                            + _rich_display_width(
+                                p_cur_txt[:fw_end],
+                                escape_level=escape_level,
+                                unescape_json=True,
+                            )
+                            <= p_prev_pad - p_bp
+                        ):
                             fu = p
                 if fe != block_cols and fu != block_cols:
                     break
@@ -5310,6 +5693,7 @@ def _process_rich_row_sequence(
                                 prev_mid = (
                                     run_raw_widths[ti - 1] > 0
                                     and run_trail_ws[ti - 1] <= c_base_pad
+                                    and not run[ti - 1][2].endswith((":", "="))
                                 )
                                 tail_parts.append("" if prev_mid else " ")
                             tail_parts.append(run[ti][2])
@@ -5462,6 +5846,7 @@ def _build_escaped_rich_ranges(
                 sq_positions.append(sq_idx)
             cur_sq = sq_idx + 1
         balanced_dqs = bool(dqs and (len(dqs) % 2) == 0)
+        sq_limit_cache: dict[int, int] = {}
 
         def _sq_closing_dq_limit(sq_i: int) -> int:
             if not dqs:
@@ -5469,9 +5854,11 @@ def _build_escaped_rich_ranges(
             di = bisect.bisect_left(dqs, sq_i)
             if di >= len(dqs):
                 return reg_end
-            if balanced_dqs:
-                return dqs[di] if (di % 2) == 1 else reg_end
-            if di > 0:
+            cached_lim = sq_limit_cache.get(di)
+            if cached_lim is not None:
+                return cached_lim
+            lim = reg_end
+            if di > 0 and (not balanced_dqs or (di % 2) == 1):
                 prev_trim = dqs[di - 1] - dq_trim
                 pk = prev_trim - 1
                 while pk >= reg_start and text[pk] in " \t":
@@ -5480,14 +5867,14 @@ def _build_escaped_rich_ranges(
                 nk = next_q + 1
                 while nk < reg_end and text[nk] in " \t":
                     nk += 1
-                if (
-                    pk >= reg_start
-                    and text[pk] in ":,["
-                    and nk < reg_end
-                    and text[nk] in ",}]:"
-                ):
-                    return next_q
-            return reg_end
+                open_ok = (prev_trim <= reg_start) or (
+                    pk >= reg_start and text[pk] in ":,["
+                )
+                close_ok = (nk >= reg_end) or text[nk] in ",}]:"
+                if open_ok and close_ok:
+                    lim = next_q
+            sq_limit_cache[di] = lim
+            return lim
 
         open_sq: int | None = None
         open_sq_limit = reg_end
@@ -6871,7 +7258,13 @@ def _stop_session_for_state(
         is_ephemeral_store=is_ephem,
         allow_endpoint_fallback=_allow_endpoint_fallback,
         refuse_unverified_friendly=bool(
-            state.config.session_name and sess == state.config.session_name
+            (state.config.session_name and sess == state.config.session_name)
+            or (
+                not is_ephem
+                and _effective_state_file_path(eff_state_path).is_file()
+                and _read_session_endpoint_from_state_file(eff_state_path, sess)
+                is not None
+            )
         ),
     )
     if target is None:
@@ -7664,7 +8057,13 @@ class ColabCliSandbox:
             is_ephemeral_store=is_ephem,
             allow_endpoint_fallback=_allow_endpoint_fallback,
             refuse_unverified_friendly=bool(
-                self.config.session_name and sess == self.config.session_name
+                (self.config.session_name and sess == self.config.session_name)
+                or (
+                    not is_ephem
+                    and _effective_state_file_path(eff_state_path).is_file()
+                    and _read_session_endpoint_from_state_file(eff_state_path, sess)
+                    is not None
+                )
             ),
         )
         if target is None:
@@ -8464,6 +8863,7 @@ class ColabCliSandbox:
                 registered_active = False
                 reconciled_attempt = False
                 timed_out_attempt = False
+                in_lock_ep_in_file = False
                 lower_attempt = ""
                 cp_new: subprocess.CompletedProcess[str] | None = None
                 with _acquire_state_sandbox_lock(self._state_file):
@@ -8545,6 +8945,13 @@ class ColabCliSandbox:
                                         self._capture_session_endpoint(
                                             sess_name, query_cli_fallback=True
                                         )
+                                    in_lock_ep_in_file = bool(
+                                        not self._ephemeral_state_file
+                                        and _read_session_endpoint_from_state_file(
+                                            self._state_file, sess_name
+                                        )
+                                        is not None
+                                    )
                                     logger.info(
                                         "Provisioned Colab session %s (hardware=%s, high_mem=%s)",
                                         sess_name,
@@ -8657,6 +9064,9 @@ class ColabCliSandbox:
                         )
                     prov_gen = self._session_generation
                     try:
+                        self._verify_bootstrap_session_binding(
+                            sess_name, expected_in_file=in_lock_ep_in_file
+                        )
                         self._run_session_bootstrap_once(sess_name)
                     except _SessionLostDuringBootstrapError as exc:
                         logger.warning(
@@ -8669,12 +9079,7 @@ class ColabCliSandbox:
                         )
                         self._ensure_bound_session = None
                         raise
-                    is_shared_friendly = bool(
-                        self.config.session_name
-                        and sess_name == self.config.session_name
-                        and not self._ephemeral_state_file
-                    )
-                    if not is_shared_friendly and not self._session_endpoints.get(
+                    if self._ephemeral_state_file and not self._session_endpoints.get(
                         sess_name
                     ):
                         self._capture_session_endpoint(
@@ -9078,6 +9483,24 @@ class ColabCliSandbox:
                 return
             self._restart_kernel_guarded(
                 sess_name, expected_generation=expected_generation
+            )
+
+    def _verify_bootstrap_session_binding(
+        self, sess_name: str, *, expected_in_file: bool = False
+    ) -> None:
+        """Verify shared non-ephemeral store still maps *sess_name* to our owned endpoint before bootstrap."""
+        if self._ephemeral_state_file:
+            return
+        owned_ep = self._session_endpoints.get(sess_name)
+        if not owned_ep:
+            return
+        if not _effective_state_file_path(self._state_file).is_file():
+            return
+        cur_ep = _read_session_endpoint_from_state_file(self._state_file, sess_name)
+        if cur_ep != owned_ep and (cur_ep is not None or expected_in_file):
+            raise _SessionLostDuringBootstrapError(
+                f"Colab session {sess_name!r} rebound in shared state store before bootstrap "
+                f"(expected {owned_ep!r}, found {cur_ep!r})"
             )
 
     def _run_session_bootstrap_once(self, sess_name: str) -> None:

@@ -13516,3 +13516,355 @@ def test_r19_colab_p0_p1_regressions_and_linear_scaling(tmp_path: Path) -> None:
     assert "REL_SECRET_999" not in red_rel_nested and "foo=1" in red_rel_nested, (
         red_rel_nested
     )
+
+
+def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
+    tmp_path: Path,
+) -> None:
+    """Round 20 remediation regressions (R19-P0-B1, R19-P1-B1..B13) and N-vs-4N scaling gates."""
+    import io
+    import subprocess
+    import time
+    from typing import Any
+
+    from rich import box as rich_box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.config import ColabCliConfig
+    from researchclaw.experiment.colab_cli_sandbox import (
+        ColabCliSandbox,
+        _SessionLostDuringBootstrapError,
+        _redact_colab_secrets,
+        _stop_session_for_state,
+    )
+
+    def _render(obj: object, width: int = 60) -> str:
+        buf = io.StringIO()
+        Console(
+            file=buf, width=width, force_terminal=False, color_system=None
+        ).print(obj)
+        return buf.getvalue()
+
+    def _box(*lines: str) -> str:
+        w = max(len(ln) for ln in lines)
+        return "\n".join(f"│ {ln:<{w}} │" for ln in lines)
+
+    # R19-P0-B1: Generated/rotated alias on shared non-ephemeral store with failed in-lock captures
+    # never runs unlocked post-bootstrap capture and refuses to auto-stop rebound endpoint on close() & finalizer.
+    fake_bin = tmp_path / "fake_colab_r20"
+    fake_bin.write_text(
+        f"#!{sys.executable}\nimport sys\nprint('ok')\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    shared_sf = tmp_path / "r20_p0_b1_shared.json"
+    shared_sf.write_text("{}", encoding="utf-8")
+    cfg_b1 = ColabCliConfig(
+        colab_binary=str(fake_bin),
+        state_file=str(shared_sf),
+        session_name="",
+        keep_alive=False,
+        auto_proxy=False,
+    )
+    sb_b1 = ColabCliSandbox(cfg_b1, tmp_path / "wd_r20_b1")
+    sb_b1._fresh_session_name = lambda **_kw: "rc-12345678"  # type: ignore[method-assign]
+    stop_targets_b1: list[str] = []
+
+    def _run_b1(sub_args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "stop":
+            stop_targets_b1.append(sub_args[2])
+            return subprocess.CompletedProcess(sub_args, 0, "stopped\n", "")
+        if sub_args and sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(
+                sub_args, 0, "[colab] No active sessions found on server.\n", ""
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+
+    sb_b1._run_colab = _run_b1  # type: ignore[method-assign]
+    cap_count_b1 = {"n": 0}
+
+    def _flaky_cap_b1(sess: str, **_kw: Any) -> str | None:
+        cap_count_b1["n"] += 1
+        if cap_count_b1["n"] == 2:
+            shared_sf.write_text(
+                json.dumps({"rc-12345678": {"endpoint": "other-ep"}}),
+                encoding="utf-8",
+            )
+        return None
+
+    sb_b1._capture_session_endpoint = _flaky_cap_b1  # type: ignore[method-assign]
+    try:
+        assert sb_b1._ensure_session() == "rc-12345678"
+        assert cap_count_b1["n"] == 2
+        assert "rc-12345678" not in sb_b1._session_endpoints
+        sb_b1.close()
+        assert stop_targets_b1 == []
+        assert _stop_session_for_state(sb_b1._cleanup_state, "rc-12345678") is False
+    finally:
+        sb_b1._finalizer.detach()
+
+    # R19-P1-B12: Pre-bootstrap state-file rebind detection raises _SessionLostDuringBootstrapError
+    # without executing setup_script on other-ep and stops own-ep directly.
+    shared_sf_b12 = tmp_path / "r20_b12_shared.json"
+    shared_sf_b12.write_text("{}", encoding="utf-8")
+    cfg_b12 = ColabCliConfig(
+        colab_binary=str(fake_bin),
+        state_file=str(shared_sf_b12),
+        session_name="trial",
+        setup_script="echo hi",
+        keep_alive=False,
+        auto_proxy=False,
+    )
+    sb_b12 = ColabCliSandbox(cfg_b12, tmp_path / "wd_r20_b12")
+    exec_calls_b12: list[list[str]] = []
+    stop_calls_b12: list[str] = []
+
+    def _run_b12(sub_args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if sub_args and sub_args[0] == "new":
+            shared_sf_b12.write_text(
+                json.dumps({"trial": {"endpoint": "own-ep"}}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+        if sub_args and sub_args[0] == "exec":
+            exec_calls_b12.append(list(sub_args))
+            return subprocess.CompletedProcess(sub_args, 0, "__RC_SETUP_EXIT__:0\n", "")
+        if sub_args and sub_args[0] == "stop":
+            stop_calls_b12.append(sub_args[2])
+            return subprocess.CompletedProcess(sub_args, 0, "stopped\n", "")
+        if sub_args and sub_args[0] == "sessions":
+            return subprocess.CompletedProcess(
+                sub_args, 0, "[colab] No active sessions found on server.\n", ""
+            )
+        return subprocess.CompletedProcess(sub_args, 0, "ok\n", "")
+
+    sb_b12._run_colab = _run_b12  # type: ignore[method-assign]
+    orig_cap_b12 = sb_b12._capture_session_endpoint
+
+    def _rebind_after_cap(sess: str, **kw: Any) -> str | None:
+        ep = orig_cap_b12(sess, **kw)
+        if ep == "own-ep":
+            shared_sf_b12.write_text(
+                json.dumps({"trial": {"endpoint": "other-ep"}}), encoding="utf-8"
+            )
+        return ep
+
+    sb_b12._capture_session_endpoint = _rebind_after_cap  # type: ignore[method-assign]
+    try:
+        with pytest.raises(_SessionLostDuringBootstrapError):
+            sb_b12._ensure_session()
+        assert exec_calls_b12 == []
+        assert stop_calls_b12 == ["own-ep"]
+    finally:
+        sb_b12._finalizer.detach()
+
+    # R19-P1-B1: Nested relative URL before later outer secret span is not skipped (Pass 2 & Rich Detector B).
+    rb1_plain = _redact_colab_secrets("/go?next=/in?to\nken=DEMO&token=x")
+    assert "DEMO" not in rb1_plain and "token=x" not in rb1_plain, rb1_plain
+    for bx in (rich_box.ASCII, rich_box.DOUBLE):
+        t_b1 = Table(box=bx)
+        t_b1.add_column("U", width=15, overflow="fold")
+        t_b1.add_row("/go?next=/in?token=DEMO&token=x")
+        rb1_tbl = _redact_colab_secrets(_render(t_b1, 40))
+        assert "DEMO" not in rb1_tbl, (bx, rb1_tbl)
+
+    # R19-P1-B2: Non-HTTP `s3://` does not prematurely abort nested URL scan; `#fragment` preserves `&`.
+    for inp_b2, leaks_b2 in (
+        ("https://a?next=https://b/s3://x?to\nken=DEMO", ("DEMO",)),
+        (
+            "https://outer.com/?next=https://inner.com/proxy/s3://bucket/obj?access_token=SEC_S3_PART1\nPART2_LEAK\n",
+            ("SEC_S3_PART1", "PART2_LEAK"),
+        ),
+        ("https://a/#next=https://b?x=z&to\nken=DEMO", ("DEMO",)),
+    ):
+        rb2 = _redact_colab_secrets(inp_b2)
+        for lk in leaks_b2:
+            assert lk not in rb2, (inp_b2, rb2)
+
+    # R19-P1-B3: Rich Detector B scans nested absolute URLs (including split schemes across rows).
+    for bx in (rich_box.ASCII, rich_box.SQUARE, rich_box.HEAVY, rich_box.DOUBLE):
+        t_b3 = Table(box=bx)
+        t_b3.add_column("U", width=22, overflow="fold")
+        t_b3.add_row(
+            "https://a.com/?next=https://b.com/p?token=SEC_NEST_PART1_PART2_TAIL"
+        )
+        rb3 = _redact_colab_secrets(_render(t_b3, 40))
+        assert "SEC_NEST" not in rb3 and "PART2_TAIL" not in rb3, (bx, rb3)
+    rb3_split = _redact_colab_secrets(
+        "| https://a |\n| ?next=htt |\n| ps://b?to |\n| ken=DEMO  |"
+    )
+    assert "DEMO" not in rb3_split, rb3_split
+
+    # R19-P1-B4: Pure numeric first value line after `Authorization: Bearer` with nonempty peer col is redacted.
+    rb4 = _redact_colab_secrets(
+        "| Authorization: Bearer | request |\n| 1234567890123456      | headers |"
+    )
+    assert "1234567890123456" not in rb4, rb4
+
+    # R19-P1-B5: Display width of CJK on right-justified col 0 + trailing `:` join in open-header tail.
+    t_b5 = Table()
+    t_b5.add_column("k", justify="right", width=6, overflow="fold")
+    t_b5.add_column("v", width=16, overflow="fold")
+    t_b5.add_row("abcde\naa\n中文", "Authorization: Bearer DEMO123456789")
+    rb5a = _redact_colab_secrets(_render(t_b5, 40))
+    assert "DEMO123456789" not in rb5a, rb5a
+    rb5b = _redact_colab_secrets(
+        "│ abcde  │ Authorization:  │\n"
+        "│    aa  │ Bearer          │\n"
+        "│  中文  │ DEMO123456789   │"
+    )
+    assert "DEMO123456789" not in rb5b, rb5b
+
+    # R19-P1-B6: Standalone `,` continuation line in Digest header validates next parameter line.
+    rb6 = _redact_colab_secrets(
+        _box(
+            "Authorization: Digest nc=00000001",
+            ",",
+            'response="0123456789abcdef0123456789abcdef"',
+        )
+    )
+    assert "0123456789abcdef" not in rb6, rb6
+
+    # R19-P1-B7: Mid-key wrapped `oauth_time\nstamp=123` joins prior identifier fragment before metric check.
+    rb7 = _redact_colab_secrets(
+        _box(
+            'Authorization: OAuth oauth_consumer_key="a", oauth_time',
+            'stamp=123,oauth_signature="DEMO"',
+        )
+    )
+    assert "DEMO" not in rb7, rb7
+
+    # R19-P1-B8: Centered/non-uniform rows preserve `0.9437` and leading-dot `val_accuracy=.95` preserved.
+    for inp_b8 in (
+        "│ auth  │ /abc?token=DEMO  │\n│ score │   0.9437 (n=5)   │",
+        "│ auth  │  /abc?token=DEMO  │\n│ score │   0.9437 (n=5)    │",
+    ):
+        rb8 = _redact_colab_secrets(inp_b8)
+        assert "DEMO" not in rb8 and "0.9437" in rb8, (inp_b8, rb8)
+    rb8_dot = _redact_colab_secrets(
+        _box("Authorization: Bearer DEMO,", "val_accuracy=.95")
+    )
+    assert "DEMO" not in rb8_dot and "val_accuracy=.95" in rb8_dot, rb8_dot
+
+    # R19-P1-B9: U+00AD width=1, UTF-16 surrogate pairs, and 1x/2x JSON escapes (`\\`, `\"`) preserve ASCII alignment.
+    for lbl_b9, inp_b9 in (
+        ("u00ad", "| \u00ad | Authorization: Bearer |\n|   | DEMO                  |"),
+        (
+            "mathA_1x",
+            json.dumps("| 𝒜 | Authorization: Bearer |\n|   | DEMO                  |"),
+        ),
+        (
+            "mathA_2x",
+            json.dumps(
+                json.dumps(
+                    "| 𝒜 | Authorization: Bearer |\n|   | DEMO                  |"
+                )
+            ),
+        ),
+        (
+            "bs_1x",
+            json.dumps(
+                "| a\\b | Authorization: Bearer |\n|     | DEMO                  |"
+            ),
+        ),
+        (
+            "bs_2x",
+            json.dumps(
+                json.dumps(
+                    "| a\\b | Authorization: Bearer |\n|     | DEMO                  |"
+                )
+            ),
+        ),
+        (
+            "dq_1x",
+            json.dumps(
+                '| "x" | Authorization: Bearer |\n|     | DEMO                  |'
+            ),
+        ),
+        (
+            "dq_2x",
+            json.dumps(
+                json.dumps(
+                    '| "x" | Authorization: Bearer |\n|     | DEMO                  |'
+                )
+            ),
+        ),
+    ):
+        rb9 = _redact_colab_secrets(inp_b9)
+        assert "DEMO" not in rb9, (lbl_b9, rb9)
+
+    # R19-P1-B10: Balanced non-JSON `"` outside + inside repr() does not clamp open_sq_limit.
+    rb10 = _redact_colab_secrets(
+        'log said " msg=' + repr('│ abc" │ X-Goog-Colab-Token: │\n│  │ DEMO │')
+    )
+    assert "DEMO" not in rb10, rb10
+
+    # R19-P1-B13: Multiline quoted JSON key `"val_lo\nss": 0.42` after unknown scheme resolves closing line end.
+    rb13 = _redact_colab_secrets(
+        '│ Authorization: Custom "val_lo │\n│ ss": 0.42                     │'
+    )
+    assert "val_lo" in rb13 and 'ss": 0.42' in rb13, rb13
+
+    # R19-P1-B11 + R19-P1-B3 N-vs-4N linear scaling gates.
+    def _min_ms_b(fn: Any, n: int) -> float:
+        def _once() -> float:
+            t0 = time.perf_counter()
+            fn(n)
+            return (time.perf_counter() - t0) * 1000.0
+
+        return min(_once() for _ in range(3))
+
+    for lbl_s, n1, n2, fn_s in (
+        (
+            "R19-P1-B11_detC_C1",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ " + " ".join(["\"d\" Authorization: 'x'"] * n) + " │\nend"
+            ),
+        ),
+        (
+            "R19-P1-B11_detC_C2",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ " + " ".join(["\"d\" Authorization: Digest k='x'"] * n) + " │\nend"
+            ),
+        ),
+        (
+            "R19-P1-B11_sq_closing_dq_limit",
+            1000,
+            4000,
+            lambda n: _redact_colab_secrets(
+                ":" + " " * n + '"' + " k='x'" * n + ' ","' + r"│ x │\n│ y │"
+            ),
+        ),
+        (
+            "R19-P1-B11_pass1_insort",
+            1000,
+            4000,
+            lambda n: _redact_colab_secrets(
+                "https://a?go=https://b?token=x"
+                + "&go=https://b?token=x" * (n - 1)
+                + "&token=y" * n
+                + "\n end"
+            ),
+        ),
+        (
+            "R19-P1-B3_rich_detB_nested",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ "
+                + "https://a?go=https://b?token=x"
+                + "&go=https://b?token=x" * (n - 1)
+                + "&token=y" * n
+                + " │\n│ end │"
+            ),
+        ),
+    ):
+        t1 = _min_ms_b(fn_s, n1)
+        t4 = _min_ms_b(fn_s, n2)
+        assert t4 / max(t1, 0.5) < 6.0 and t4 < 300.0, (
+            f"{lbl_s} scaling gate failed: n={n1} ({t1:.2f}ms) vs n={n2} ({t4:.2f}ms)"
+        )
