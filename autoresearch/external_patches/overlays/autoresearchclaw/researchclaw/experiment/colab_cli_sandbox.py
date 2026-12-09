@@ -678,7 +678,7 @@ _AUTH_HEADER_RE = re.compile(
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_KNOWN
     + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*)"
-    + rf'(?!{_KNOWN_AUTH_SCHEMES}[ \t]+)(?!["\']|\\")(?!\[REDACTED\])'
+    + rf'(?!{_KNOWN_AUTH_SCHEMES}(?:[ \t]+|$|\r|\n|\\r\\n|\\n))(?!["\']|\\")(?!\[REDACTED\])'
     + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
 )
@@ -812,14 +812,86 @@ _STANDALONE_BASIC_TOKEN_RE = re.compile(
     r"([A-Za-z0-9+/]{6,}={0,2})"
     r"(?![A-Za-z0-9+/=_-])"
 )
-_WRAPPED_AUTH_BASIC_RE = re.compile(
-    rf"({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*Basic[ \t]*(?:\r?\n|\\r\\n|\\n)[ \t]*)"
-    r"(?!\[REDACTED\])"
-    r"(?=[A-Za-z0-9+/=]{8,})"
-    r"([A-Za-z0-9+/]{6,}={0,2})"
-    r"(?![A-Za-z0-9+/=_-])",
+_WRAPPED_AUTH_BASIC_START_RE = re.compile(
+    rf"{_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=]"
+    r"(?:[ \t]*(?:\r?\n|\\r\\n|\\n)[ \t]*|[ \t]*)Basic[ \t]*(?:\r?\n|\\r\\n|\\n)[ \t]*",
     re.IGNORECASE,
 )
+_B64_CONT_LINE_RE = re.compile(r"([A-Za-z0-9+/]{1,}={0,2})(?![A-Za-z0-9+/=_-])")
+
+
+def _redact_wrapped_auth_basic(text: str) -> str:
+    """Redact Rich-wrapped single- or multi-line `Authorization: Basic` base64 credentials in O(N)."""
+    if (
+        not text
+        or "basic" not in text.lower()
+        or ("\n" not in text and "\\n" not in text)
+    ):
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        m = _WRAPPED_AUTH_BASIC_START_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        tok_start = m.end()
+        if text.startswith("[REDACTED]", tok_start):
+            out.append(text[pos:tok_start])
+            pos = tok_start
+            continue
+        m1 = _B64_CONT_LINE_RE.match(text, tok_start)
+        if m1 is None:
+            out.append(text[pos:tok_start])
+            pos = tok_start
+            continue
+        is_esc = m.group(0).rstrip(" \t").endswith("\\n")
+        cur_str = m1.group(1)
+        cur_end = m1.end()
+        candidates: list[tuple[str, int]] = [(cur_str, cur_end)]
+        while len(candidates) < 16 and not cur_str.endswith("="):
+            j = cur_end
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            if is_esc:
+                if text.startswith("\\r\\n", j):
+                    j += 4
+                elif text.startswith("\\n", j):
+                    j += 2
+                else:
+                    break
+            else:
+                if text.startswith("\r\n", j):
+                    j += 2
+                elif j < n and text[j] == "\n":
+                    j += 1
+                else:
+                    break
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            m_nxt = _B64_CONT_LINE_RE.match(text, j)
+            if m_nxt is None:
+                break
+            nxt_chunk = m_nxt.group(1)
+            cur_str = cur_str + nxt_chunk
+            cur_end = m_nxt.end()
+            candidates.append((cur_str, cur_end))
+            if nxt_chunk.endswith("="):
+                break
+        best_end = -1
+        for cand_str, cand_end in reversed(candidates):
+            if _is_likely_basic_credential_token(cand_str):
+                best_end = cand_end
+                break
+        if best_end != -1:
+            out.append(text[pos:tok_start])
+            out.append("[REDACTED]")
+            pos = best_end
+        else:
+            out.append(text[pos:tok_start])
+            pos = tok_start
+    return "".join(out)
 
 
 def _is_printable_credential_bytes(data: bytes, *, ascii_only: bool = False) -> bool:
@@ -5975,7 +6047,10 @@ def _redact_rich_column_run(
             if unwrapped_hdr_val and unwrapped_hdr_val != "[REDACTED]":
                 if matched_hdr_indices is not None:
                     matched_hdr_indices.append(hdr_li)
-                if is_borderless and li > hdr_li:
+                hdr_colon_on_hdr_line = (
+                    "\n" not in nl_text[m_h.start() : raw_hdr_end].rstrip(" \t\n")
+                )
+                if is_borderless and li > hdr_li and hdr_colon_on_hdr_line:
                     if (
                         has_known_scheme
                         and scheme_end_li > hdr_li
@@ -6130,6 +6205,58 @@ def _redact_rich_column_run(
                                 )
 
 
+def _parse_rich_minimal_row_cells(
+    text: str,
+    row_start: int,
+    row_end: int,
+    *,
+    escape_level: int,
+) -> list[tuple[int, int, str, int, int, int]] | None:
+    """Parse Rich `MINIMAL` inner-`│` row (including blank-col0 continuation rows) into cells."""
+    row_e = row_end
+    while row_e > row_start and text[row_e - 1] == "\r":
+        row_e -= 1
+    if row_start >= row_e or any(ch in _RICH_RULE_CHARS for ch in text[row_start:row_e]):
+        return None
+    inner_vbar_re = _RICH_BOX_FAMILY_RES[0][escape_level]
+    inner_vbars = [
+        (m_iv.start(), m_iv.end())
+        for m_iv in inner_vbar_re.finditer(text, row_start, row_e)
+    ]
+    if not inner_vbars:
+        return None
+    bounds: list[tuple[int, int]] = []
+    prev_b = row_start
+    for vb_s, vb_e in inner_vbars:
+        bounds.append((prev_b, vb_s))
+        prev_b = vb_e
+    bounds.append((prev_b, row_e))
+    min_cells: list[tuple[int, int, str, int, int, int]] = []
+    for raw_cs, raw_ce in bounds:
+        cs = raw_cs
+        ce = raw_ce
+        while cs < ce and text[cs] in (" ", "\t"):
+            cs += 1
+        while ce > cs and text[ce - 1] in (" ", "\t"):
+            ce -= 1
+        c_txt = text[cs:ce]
+        lead_ws = cs - raw_cs
+        trail_ws = raw_ce - ce
+        raw_w = (
+            lead_ws
+            + _rich_display_width(
+                c_txt, escape_level=escape_level, unescape_json=True
+            )
+            + trail_ws
+            if c_txt
+            else raw_ce - raw_cs
+        )
+        min_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
+    if any(c[2] for c in min_cells):
+        return min_cells
+    return None
+
+
 def _parse_rich_row_cells_any(
     text: str,
     row_start: int,
@@ -6171,44 +6298,11 @@ def _parse_rich_row_cells_any(
     if family == -1:
         # Support Rich `MINIMAL` / `MINIMAL_DOUBLE_HEAD` / `MINIMAL_HEAVY_HEAD` rows
         # (inner `│` separators without outer borders, excluding rule/separator lines).
-        inner_vbar_re = _RICH_BOX_FAMILY_RES[0][escape_level]
-        inner_vbars = [
-            (m_iv.start(), m_iv.end())
-            for m_iv in inner_vbar_re.finditer(text, s, e)
-        ]
-        if inner_vbars and not any(ch in _RICH_RULE_CHARS for ch in text[s:e]):
-            row_e = row_end
-            while row_e > row_start and text[row_e - 1] == "\r":
-                row_e -= 1
-            bounds: list[tuple[int, int]] = []
-            prev_b = row_start
-            for vb_s, vb_e in inner_vbars:
-                bounds.append((prev_b, vb_s))
-                prev_b = vb_e
-            bounds.append((prev_b, row_e))
-            min_cells: list[tuple[int, int, str, int, int, int]] = []
-            for raw_cs, raw_ce in bounds:
-                cs = raw_cs
-                ce = raw_ce
-                while cs < ce and text[cs] in (" ", "\t"):
-                    cs += 1
-                while ce > cs and text[ce - 1] in (" ", "\t"):
-                    ce -= 1
-                c_txt = text[cs:ce]
-                lead_ws = cs - raw_cs
-                trail_ws = raw_ce - ce
-                raw_w = (
-                    lead_ws
-                    + _rich_display_width(
-                        c_txt, escape_level=escape_level, unescape_json=True
-                    )
-                    + trail_ws
-                    if c_txt
-                    else raw_ce - raw_cs
-                )
-                min_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
-            if any(c[2] for c in min_cells):
-                return 4, min_cells
+        min_cells = _parse_rich_minimal_row_cells(
+            text, row_start, row_end, escape_level=escape_level
+        )
+        if min_cells is not None:
+            return 4, min_cells
         return None
     vbar_re = _RICH_BOX_FAMILY_RES[family][escape_level]
     m_first = vbar_re.match(text, s, e)
@@ -6314,10 +6408,15 @@ def _process_rich_row_sequence(
     block_family = -1
     block_is_gutter = True
     block_prev_is_top_border = False
+    block_prev_is_heavy_top = False
     prev_line_was_top_border = False
+    prev_line_was_heavy_top = False
 
-    def _flush_block(*, next_is_mid_rule: bool = False) -> None:
-        nonlocal block_rows, block_cols, block_family, block_is_gutter, block_prev_is_top_border
+    def _flush_block(
+        *, next_is_mid_rule: bool = False, next_is_heavy_head_rule: bool = False
+    ) -> None:
+        nonlocal block_rows, block_cols, block_family, block_is_gutter
+        nonlocal block_prev_is_top_border, block_prev_is_heavy_top
         if not block_rows:
             return
         if block_family == 4 and len(block_rows) < 2:
@@ -6326,6 +6425,7 @@ def _process_rich_row_sequence(
             block_family = -1
             block_is_gutter = True
             block_prev_is_top_border = False
+            block_prev_is_heavy_top = False
             return
         n_rows = len(block_rows)
         # Single O(R * C) precomputation pass: per-column base padding (handling left, right,
@@ -6444,8 +6544,15 @@ def _process_rich_row_sequence(
         paired_key_end_rows: set[tuple[int, int]] = set()
         paired_redactions: list[tuple[int, int, str, int, int]] = []
         is_header_row_block = False
-        if n_rows == 1 and block_cols >= 3:
-            if block_prev_is_top_border and next_is_mid_rule:
+        is_heavy_header_block = bool(
+            n_rows == 1
+            and block_cols >= 2
+            and block_family == 1
+            and block_prev_is_heavy_top
+            and next_is_heavy_head_rule
+        )
+        if n_rows == 1 and block_cols >= 2:
+            if block_cols >= 3 and block_prev_is_top_border and next_is_mid_rule:
                 is_header_row_block = True
             elif escape_level == 0:
                 b0_pos = block_rows[0][0][0]
@@ -6456,13 +6563,17 @@ def _process_rich_row_sequence(
                     nxt_le = text.find("\n", cur_le + 1)
                     if nxt_le == -1:
                         nxt_le = len(text)
-                    if (
-                        _rich_line_first_char(text[prev_ls : cur_ls - 1]) in "┌╭┏╔+"
-                        and _rich_line_first_char(text[cur_le + 1 : nxt_le])
-                        in "├┡╠┠┣╞╟─━═+"
+                    prev_ch = _rich_line_first_char(text[prev_ls : cur_ls - 1])
+                    nxt_ch = _rich_line_first_char(text[cur_le + 1 : nxt_le])
+                    if block_family == 1 and prev_ch == "┏" and nxt_ch == "┡":
+                        is_heavy_header_block = True
+                    elif (
+                        block_cols >= 3
+                        and prev_ch in "┌╭┏╔+"
+                        and nxt_ch in "├┡╠┠┣╞╟─━═+"
                     ):
                         is_header_row_block = True
-        if block_cols >= 2:
+        if block_cols >= 2 and not is_heavy_header_block:
             for c_idx in range(block_cols - 1):
                 if is_header_row_block and c_idx > 0:
                     continue
@@ -6515,15 +6626,27 @@ def _process_rich_row_sequence(
                     if key_end_r == -1:
                         r_i += 1
                         continue
-                    # If the key cell ends with `:` and its own column continues on the next row
-                    # while column `c_idx + 1` is blank (e.g. wrapped `X-Goog-Colab-Token:\ntok_...`
-                    # inside a middle `Auth` column), it owns its own wrapped value rather than `c_idx + 1`.
-                    if (
-                        block_rows[key_end_r][c_idx][2].endswith(":")
-                        and key_end_r + 1 < n_rows
-                        and bool(block_rows[key_end_r + 1][c_idx][2])
-                        and not block_rows[key_end_r + 1][c_idx + 1][2]
+                    # If the key cell ends with `:` or the next line in its own column starts
+                    # with `:` (e.g. `X-Goog-Colab-Token:\ntok_...` or `X-Colab-Runtime-Proxy-Token\n: rp_...`
+                    # inside a middle `Auth` column, even when `c_idx + 1` also wraps), it owns its
+                    # own wrapped value rather than `c_idx + 1`.
+                    key_cell_txt = block_rows[key_end_r][c_idx][2]
+                    next_same_col_txt = (
+                        block_rows[key_end_r + 1][c_idx][2]
+                        if key_end_r + 1 < n_rows
+                        else ""
+                    )
+                    same_logical_row_cont = bool(
+                        key_end_r + 1 < n_rows
+                        and next_same_col_txt
                         and not any(block_rows[key_end_r + 1][p][2] for p in range(c_idx))
+                    )
+                    if same_logical_row_cont and (
+                        next_same_col_txt.lstrip().startswith(":")
+                        or (
+                            key_cell_txt.endswith(":")
+                            and (c_idx > 0 or not block_rows[key_end_r + 1][c_idx + 1][2])
+                        )
                     ):
                         r_i = key_end_r + 1
                         continue
@@ -6661,23 +6784,50 @@ def _process_rich_row_sequence(
         block_family = -1
         block_is_gutter = True
         block_prev_is_top_border = False
+        block_prev_is_heavy_top = False
 
     if not borderless_only:
         for r_start, r_end in rows:
             row_slice = text[r_start:r_end]
             first_ch = _rich_line_first_char(row_slice)
             is_top_border = first_ch in "┌╭┏╔+"
+            is_heavy_top = first_ch == "┏"
             is_mid_rule = first_ch in "├┡╠┠┣╞╟─━═+"
+            is_heavy_head_rule = first_ch == "┡"
             if not _has_rich_box_candidate(row_slice):
-                _flush_block(next_is_mid_rule=is_mid_rule)
+                _flush_block(
+                    next_is_mid_rule=is_mid_rule,
+                    next_is_heavy_head_rule=is_heavy_head_rule,
+                )
                 prev_line_was_top_border = is_top_border
+                prev_line_was_heavy_top = is_heavy_top
                 continue
-            parsed = _parse_rich_row_cells_any(
-                text, r_start, r_end, escape_level=escape_level
-            )
+            parsed = None
+            if block_rows and block_family == 4:
+                min_cont = _parse_rich_minimal_row_cells(
+                    text, r_start, r_end, escape_level=escape_level
+                )
+                if (
+                    min_cont is not None
+                    and len(min_cont) == block_cols
+                    and all(
+                        min_cont[ci][4] == block_rows[-1][ci][4]
+                        for ci in range(block_cols - 1)
+                    )
+                    and min_cont[-1][4] <= block_rows[-1][-1][4]
+                ):
+                    parsed = (4, min_cont)
             if parsed is None:
-                _flush_block(next_is_mid_rule=is_mid_rule)
+                parsed = _parse_rich_row_cells_any(
+                    text, r_start, r_end, escape_level=escape_level
+                )
+            if parsed is None:
+                _flush_block(
+                    next_is_mid_rule=is_mid_rule,
+                    next_is_heavy_head_rule=is_heavy_head_rule,
+                )
                 prev_line_was_top_border = is_top_border
+                prev_line_was_heavy_top = is_heavy_top
                 continue
             family, cells = parsed
             col0_txt = cells[0][2]
@@ -6701,7 +6851,17 @@ def _process_rich_row_sequence(
                 and family in (3, 4)
                 and block_family == family
                 and len(cells) == block_cols
-                and any(cells[ci][4] != block_rows[-1][ci][4] for ci in range(block_cols))
+                and (
+                    any(cells[ci][4] != block_rows[-1][ci][4] for ci in range(block_cols - 1))
+                    or (
+                        family == 3
+                        and cells[-1][4] != block_rows[-1][-1][4]
+                    )
+                    or (
+                        family == 4
+                        and cells[-1][4] > block_rows[-1][-1][4]
+                    )
+                )
             )
             if block_rows and (
                 family != block_family
@@ -6715,9 +6875,11 @@ def _process_rich_row_sequence(
                 block_cols = len(cells)
                 block_is_gutter = col0_is_gutter_cell
                 block_prev_is_top_border = prev_line_was_top_border
+                block_prev_is_heavy_top = prev_line_was_heavy_top
             elif not col0_is_gutter_cell:
                 block_is_gutter = False
             prev_line_was_top_border = False
+            prev_line_was_heavy_top = False
             block_rows.append(cells)
         _flush_block()
 
@@ -7874,6 +8036,7 @@ def _redact_colab_secrets(text: str | None) -> str:
             )
         redacted = _redact_proxy_scheme_urls_in_text(redacted)
     redacted = _PROXY_CRED_RE.sub(_replace_proxy_cred, redacted)
+    redacted = _redact_wrapped_auth_basic(redacted)
     redacted = _AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
     has_nl_for_url = ("\n" in redacted) or ("\\n" in redacted)
     if (
@@ -7883,10 +8046,6 @@ def _redact_colab_secrets(text: str | None) -> str:
         redacted = _redact_wrapped_url_query_secrets(redacted)
     redacted = _COLAB_SECRET_RE.sub(_replace_colab_secret, redacted)
     redacted = _redact_scoped_colab_tokens(redacted)
-    if (
-        (("basic" in redacted.lower()) and (("\n" in redacted) or ("\\n" in redacted)))
-    ):
-        redacted = _WRAPPED_AUTH_BASIC_RE.sub(_replace_standalone_basic_token, redacted)
     return _STANDALONE_BASIC_TOKEN_RE.sub(_replace_standalone_basic_token, redacted)
 
 
@@ -9979,7 +10138,15 @@ class ColabCliSandbox:
                 newly_created = [
                     (name, ep, hw)
                     for name, ep, hw in owned_post
-                    if (name, ep) not in pre_pairs and ep not in pre_eps
+                    if (name, ep) not in pre_pairs
+                    and ep not in pre_eps
+                    and not (
+                        ep == "?"
+                        and (
+                            pre_has_sess
+                            or (raw_pre_list_ep and raw_pre_list_ep in pre_eps)
+                        )
+                    )
                 ]
                 if not newly_created:
                     logger.warning(

@@ -15532,3 +15532,244 @@ def test_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
     )
     assert "sample_OAUTH123" not in out_b9 and "#token=[REDACTED]" in out_b9, out_b9
     assert _redact_colab_secrets("#token=512") == "#token=512"
+    assert (
+        _redact_colab_secrets(
+            "See https://docs.example.com/guide#section=1 for info; #token=512"
+        )
+        == "See https://docs.example.com/guide#section=1 for info; #token=512"
+    )
+
+    # ------------------------------------------------------------------
+    # Review-hardened regressions across P1-R1, P1-B2, P1-B5, P1-B7, and P1-B8
+    # ------------------------------------------------------------------
+    import base64
+    import threading
+
+    # P1-R1: Unknown endpoint `"?"` in `owned_post` still refuses stop when state file maps to `pre_state_eps`.
+    sf_r1_unk = tmp_path / "r22_r1_unk.json"
+    sf_r1_unk.write_text(
+        json.dumps({"sessions": {"trial": {"endpoint": "m-existing"}}}),
+        encoding="utf-8",
+    )
+    sb_r1_unk = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_r1_unk),
+            session_name="trial",
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r22_r1_unk",
+    )
+    try:
+        stopped_unk: list[str] = []
+        sb_r1_unk._stop_session_checked = lambda s, **_kw: (  # type: ignore[method-assign]
+            stopped_unk.append(s),
+            True,
+        )[1]
+        sb_r1_unk._list_session_entries = lambda **_kw: [("trial", "?", "T4")]  # type: ignore[method-assign]
+        assert (
+            sb_r1_unk._reconcile_timed_out_allocation_unlocked(
+                "trial", [], pre_state_eps={"m-existing"}
+            )
+            is False
+        )
+        assert stopped_unk == []
+    finally:
+        sb_r1_unk._finalizer.detach()
+
+    # P1-B2: Real two-thread race (`close()` + reacquire to `m-new` mid-upload) caught before `exec`.
+    sf_b2_thr = tmp_path / "r22_b2_thr.json"
+    sf_b2_thr.write_text(
+        json.dumps({"sessions": {"trial": {"endpoint": "m-old"}}}), encoding="utf-8"
+    )
+    sb_b2_thr = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b2_thr),
+            session_name="trial",
+            auto_proxy=False,
+            reuse_session=True,
+        ),
+        tmp_path / "wd_r22_b2_thr",
+    )
+    stage_b2_thr = tmp_path / "stage_b2_thr"
+    stage_b2_thr.mkdir()
+    (stage_b2_thr / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    up_started = threading.Event()
+    rebound_ready = threading.Event()
+    thr_calls: list[list[str]] = []
+
+    def _run_b2_thr(sub_args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        thr_calls.append(list(sub_args))
+        cmd = sub_args[0] if sub_args else ""
+        if cmd == "upload":
+            if not up_started.is_set():
+                up_started.set()
+                rebound_ready.wait(timeout=5.0)
+            return subprocess.CompletedProcess(sub_args, 0, "uploaded\n", "")
+        if cmd == "sessions":
+            ep_now = json.loads(sf_b2_thr.read_text(encoding="utf-8"))["sessions"][
+                "trial"
+            ]["endpoint"]
+            return subprocess.CompletedProcess(sub_args, 0, f"trial  {ep_now}  T4\n", "")
+        return subprocess.CompletedProcess(sub_args, 0, "", "")
+
+    sb_b2_thr._active_session = "trial"
+    sb_b2_thr._owns_session = True
+    sb_b2_thr._session_setup_done = True
+    sb_b2_thr._session_endpoints["trial"] = "m-old"
+    sb_b2_thr._record_bootstrap_ep_in_file("trial", True)
+    sb_b2_thr._run_colab = _run_b2_thr  # type: ignore[method-assign]
+    sb_b2_thr._stop_session_checked = lambda _s, **_kw: True  # type: ignore[method-assign]
+    try:
+        worker = threading.Thread(
+            target=lambda: sb_b2_thr._execute_staged_dir(
+                stage_b2_thr,
+                entry_point="main.py",
+                timeout_sec=30,
+                args=None,
+                env_overrides=None,
+            )
+        )
+        worker.start()
+        assert up_started.wait(timeout=5.0)
+        sb_b2_thr.close()
+        sf_b2_thr.write_text(
+            json.dumps({"sessions": {"trial": {"endpoint": "m-new"}}}),
+            encoding="utf-8",
+        )
+        with sb_b2_thr._session_lock:
+            sb_b2_thr._active_session = "trial"
+            sb_b2_thr._owns_session = True
+            sb_b2_thr._session_setup_done = True
+            sb_b2_thr._session_endpoints["trial"] = "m-new"
+            sb_b2_thr._record_bootstrap_ep_in_file("trial", True)
+        rebound_ready.set()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+        first_up_thr = next(i for i, c in enumerate(thr_calls) if c and c[0] == "upload")
+        assert first_up_thr + 1 >= len(thr_calls) or thr_calls[first_up_thr + 1][0] != "exec", thr_calls
+    finally:
+        sb_b2_thr._finalizer.detach()
+
+    # P1-B5 + P1-B7: 3-col wrapped Loss col + wrap before `:` (`X-Colab-Runtime-Proxy-Token\n: rp_...`)
+    for bstyle_w in (box.SQUARE, box.SIMPLE, box.HEAVY_HEAD, box.ROUNDED):
+        t_wl = Table(box=bstyle_w)
+        t_wl.add_column("Epoch")
+        t_wl.add_column("Auth", overflow="fold")
+        t_wl.add_column("Loss", overflow="fold")
+        t_wl.add_row(
+            "1",
+            "X-Goog-Colab-Token: tok_1111122222_TAIL_SECRET",
+            "0.9437 best_epoch_value",
+        )
+        out_wl = _redact_colab_secrets(_render_r22(t_wl, 52))
+        assert (
+            "tok_1111122222" not in out_wl
+            and "TAIL_SECRET" not in out_wl
+            and "0.9437" in out_wl
+            and "best_epoch_value" in out_wl
+        ), (bstyle_w, out_wl)
+
+    for bstyle_c in (box.SIMPLE, box.SIMPLE_HEAD, box.HORIZONTALS):
+        t_colon_wrap = Table(box=bstyle_c)
+        t_colon_wrap.add_column("Epoch")
+        t_colon_wrap.add_column("Auth", overflow="fold")
+        t_colon_wrap.add_column("Loss")
+        t_colon_wrap.add_row(
+            "1", "X-Colab-Runtime-Proxy-Token: rp_1111122222_TAIL_SECRET", "0.9437"
+        )
+        out_cw = _redact_colab_secrets(_render_r22(t_colon_wrap, 48))
+        assert (
+            "rp_1111122222" not in out_cw
+            and "TAIL_SECRET" not in out_cw
+            and "0.9437" in out_cw
+        ), (bstyle_c, out_cw)
+
+    # P1-B7: 2-col default HEAVY_HEAD header `Authorization | Loss` preserves `Loss`,
+    # while `show_header=False, show_lines=True` still redacts secrets.
+    t_hh_hdr = Table(box=box.HEAVY_HEAD)
+    t_hh_hdr.add_column("Authorization")
+    t_hh_hdr.add_column("Loss")
+    t_hh_hdr.add_row("none", "0.9437")
+    raw_hh_hdr = _render_r22(t_hh_hdr, 40)
+    for payload_hh in (
+        raw_hh_hdr,
+        json.dumps({"out": raw_hh_hdr}),
+        json.dumps({"outer": json.dumps({"out": raw_hh_hdr})}),
+    ):
+        out_hh = _redact_colab_secrets(payload_hh)
+        assert "Loss" in out_hh and "0.9437" in out_hh, out_hh
+
+    t_nohdr = Table(box=box.HEAVY_HEAD, show_header=False, show_lines=True)
+    t_nohdr.add_row("Authorization", "Bearer ya29.NOHDR_SECRET")
+    t_nohdr.add_row("X-Goog-Colab-Token", "tok_NOHDR_SECRET")
+    assert "NOHDR_SECRET" not in _redact_colab_secrets(_render_r22(t_nohdr, 44))
+
+    # P1-B7: `box.MINIMAL` 2-col (`raw`, 1x/2x JSON, `.rstrip()`) & 3-col continuation rows
+    for w_min in (32, 44):
+        t_min = Table(box=box.MINIMAL)
+        t_min.add_column("Header", overflow="fold")
+        t_min.add_column("Value", overflow="fold")
+        t_min.add_row("X-Goog-Colab-Token", "ya29.ExampleCredentialPart1Part2TAIL")
+        t_min.add_row("X-Colab-Runtime-Proxy-Token", "rp_ProxySecret1234567890_TAIL")
+        t_min.add_row(
+            "Authorization", 'Digest username="u", response="abcdef0123456789"'
+        )
+        t_min.add_row("Authorization", "Bearer ya29.PART1_MIDDLE_PART2_LEAKED_SECRET")
+        t_min.add_row("Proxy-Authorization", "Basic YWxpY2U6cGFzc3dvcmQ=")
+        t_min.add_row("val_loss", "0.9437")
+        raw_min = _render_r22(t_min, w_min)
+        for payload_min in (
+            raw_min,
+            raw_min.rstrip(),
+            json.dumps({"out": raw_min}),
+            json.dumps({"outer": json.dumps({"out": raw_min})}),
+        ):
+            out_min = _redact_colab_secrets(payload_min)
+            for lk_min in (
+                "ExampleCredential",
+                "Part2TAIL",
+                "ProxySecret",
+                "abcdef0123456789",
+                "LEAKED_SECRET",
+                "YWxpY2U6",
+            ):
+                assert lk_min not in out_min, (w_min, lk_min, out_min)
+            assert "0.9437" in out_min, (w_min, out_min)
+
+    t_min3 = Table(box=box.MINIMAL)
+    t_min3.add_column("Epoch")
+    t_min3.add_column("Auth", overflow="fold")
+    t_min3.add_column("Loss")
+    t_min3.add_row("1", "X-Goog-Colab-Token: tok_1111122222_TAIL_SECRET", "0.9437")
+    out_min3 = _redact_colab_secrets(_render_r22(t_min3, 44))
+    assert (
+        "tok_1111122222" not in out_min3
+        and "TAIL_SECRET" not in out_min3
+        and "0.9437" in out_min3
+    ), out_min3
+
+    # P1-B8: Width-20 no-space wrap, width-18 double wrap, 3-line long Basic wrap, & prose preservation
+    long_b64 = base64.b64encode(b"alice:super_secret_long_password_12345").decode()
+    for raw_b8_case in (
+        _render_r22("Authorization: Basic YWxpY2U6cGFzc3dvcmQ=", 20),
+        _render_r22("Authorization: Basic YWxpY2U6cGFzc3dvcmQ=", 18),
+        _render_r22(f"Authorization: Basic {long_b64}", 30),
+        _render_r22(f"Proxy-Authorization: Basic {long_b64}", 30),
+        json.dumps({"out": _render_r22("Authorization: Basic YWxpY2U6cGFzc3dvcmQ=", 20)}),
+        json.dumps({"out": _render_r22(f"Authorization: Basic {long_b64}", 30)}),
+    ):
+        out_b8_case = _redact_colab_secrets(raw_b8_case)
+        for lk_b8 in ("YWxpY2U6", "cGFzc3dvcmQ=", long_b64[:12], long_b64[-12:]):
+            assert lk_b8 not in out_b8_case, (raw_b8_case, lk_b8, out_b8_case)
+        assert "[REDACTED]" in out_b8_case, out_b8_case
+
+    out_b8_prose = _redact_colab_secrets(
+        "Authorization: Basic \nYWxpY2U6cGFzcw\nFinished\n0.9437\n"
+    )
+    assert (
+        "YWxpY2U6cGFzcw" not in out_b8_prose
+        and "Finished" in out_b8_prose
+        and "0.9437" in out_b8_prose
+    ), out_b8_prose

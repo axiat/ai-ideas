@@ -7825,3 +7825,69 @@ def test_agy_r22_pragmatic_p1_regressions(tmp_path: Path) -> None:
         backoff_seconds(1, str(exc_no_hijack_500.value), CliRetryPolicy(), jitter=1)
         == 30.0
     )
+
+    # ------------------------------------------------------------------
+    # Review-hardened regressions across P1-R2, P1-A3, P1-A4, and P1-A5
+    # ------------------------------------------------------------------
+    # Terminal gRPC `error_code` (16 = UNAUTHENTICATED) overrides transient `status: INTERNAL`.
+    with pytest.raises(CliBackendError) as exc_grpc16_override:
+        _p(
+            "",
+            'AGY_ERROR: {"status":"INTERNAL","error_code":16,"code_kind":"grpc","short_error":"auth"}',
+            3,
+        )
+    assert not isinstance(exc_grpc16_override.value, CliRetryableError)
+
+    # Native `short_error` JSON dicts strip `response` prose so 503/429 inside `response` never retries.
+    for resp_leak_err in (
+        '{"short_error":"custom client failure","response":"HTTP 503 Service Unavailable"}',
+        '{"short_error":"bad schema","response":"429 RESOURCE_EXHAUSTED"}',
+    ):
+        with pytest.raises(CliBackendError) as exc_resp_strip:
+            _p("", resp_leak_err, 3)
+        assert not isinstance(exc_resp_strip.value, CliRetryableError), resp_leak_err
+
+    # Bare stderr `rpc error: code = ResourceExhausted` receives 30.0s rate-limit backoff.
+    with pytest.raises(CliRetryableError) as exc_bare_rl:
+        _p("", "rpc error: code = ResourceExhausted desc = quota limit reached", 3)
+    assert (
+        backoff_seconds(1, str(exc_bare_rl.value), CliRetryPolicy(), jitter=1) == 30.0
+    ), str(exc_bare_rl.value)
+
+    # Bare stderr `rpc error: code = DeadlineExceeded` with exit-0 empty SUCCESS fails as retryable.
+    with pytest.raises(CliRetryableError):
+        _p(
+            '{"status":"SUCCESS","response":""}',
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded",
+            0,
+        )
+
+    # Long bare stderr (>800 chars) preserves Go RPC and Go HTTP transport signals past truncation.
+    for mid_line in (
+        "rpc error: code = Unavailable desc = transport is closing",
+        'Post "https://upstream.example/streamGenerateContent": EOF',
+        "dial tcp 142.250.1.1:443: i/o timeout",
+    ):
+        with pytest.raises(CliRetryableError):
+            _p("", f"{'x' * 600}\n{mid_line}\n{'y' * 600}", 3)
+    with pytest.raises(CliBackendError) as exc_long_pd:
+        _p("", f"503 transient\n{'x' * 600}\nrpc error: code = PermissionDenied desc = denied\n", 3)
+    assert not isinstance(exc_long_pd.value, CliRetryableError)
+
+    # Long `dial tcp` DNS lookup (>160 chars) remains retryable in O(N).
+    long_host = "a" * 180 + ".example.com"
+    with pytest.raises(CliRetryableError):
+        _p(
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": f"dial tcp: lookup {long_host} on 127.0.0.53:53: i/o timeout",
+                }
+            ),
+            "",
+            3,
+        )
+
+    # Plain-text `AGY_ERROR: HTTP 500 Internal error` is retryable.
+    with pytest.raises(CliRetryableError):
+        _p("", "AGY_ERROR: HTTP 500 Internal error", 3)

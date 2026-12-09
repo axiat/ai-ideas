@@ -118,13 +118,20 @@ _AGY_STDERR_PRINT_TIMEOUT_RE = re.compile(
     r"(?m)^[ \t]*\[agy\][ \t]+print[ \t]+timeout[ \t]+after\b",
     re.I,
 )
-_GO_HTTP_TRANSPORT_TRANSIENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
+_GO_HTTP_EOF_TRANSIENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
     r"(?:Get|Post|Put|Delete|Patch|Head)[ \t]+"
     r'(?:"[^"\r\n]+"|\\"[^"\\\r\n]+\\")'
     r":[ \t]*(?:unexpected[ \t]+)?EOF"
-    r"|dial[ \t]+tcp[46]?(?:[: \t][^\r\n]{1,160})?:[ \t]*i/o[ \t]+timeout"
-    r")(?![A-Za-z0-9_])",
+    r"(?![A-Za-z0-9_])",
+    re.I,
+)
+_GO_DIAL_TCP_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])dial[ \t]+tcp[46]?(?:[: \t]|$)",
+    re.I,
+)
+_GO_IO_TIMEOUT_SUFFIX_RE = re.compile(
+    r":[ \t]*i/o[ \t]+timeout(?![A-Za-z0-9_])",
     re.I,
 )
 
@@ -141,11 +148,28 @@ def _extract_go_rpc_status(text: str) -> str:
     return found
 
 
+def _is_go_http_transport_transient(text: str) -> bool:
+    """Return True iff *text* matches Go HTTP transport EOF or `dial tcp ...: i/o timeout` in O(N)."""
+    if not text:
+        return False
+    if _GO_HTTP_EOF_TRANSIENT_RE.search(text) is not None:
+        return True
+    low = text.lower()
+    if "dial" in low and "i/o" in low:
+        for ln in text.splitlines():
+            m_dial = _GO_DIAL_TCP_PREFIX_RE.search(ln)
+            if (
+                m_dial is not None
+                and _GO_IO_TIMEOUT_SUFFIX_RE.search(ln, m_dial.start()) is not None
+            ):
+                return True
+    return False
+
+
 def _is_transient_err_text(text: str) -> bool:
     """Return True iff *text* matches shared retry transient heuristics or Go HTTP transport errors."""
     return bool(text) and (
-        is_transient(text)
-        or _GO_HTTP_TRANSPORT_TRANSIENT_RE.search(text) is not None
+        is_transient(text) or _is_go_http_transport_transient(text)
     )
 
 
@@ -176,17 +200,19 @@ def _apply_native_error_code_fields(target: dict[str, Any]) -> None:
     ck = str(target.get("code_kind") or "").strip().lower()
     if ck == "grpc":
         mapped_status = _GRPC_INT_STATUS_MAP.get(ec_int)
-        if mapped_status and _norm_err_identity(target.get("status")) in (
-            "",
-            *_GENERIC_WRAPPER_STATUSES,
-        ):
-            target["status"] = mapped_status
+        if mapped_status:
+            cur_status = _norm_err_identity(target.get("status"))
+            if cur_status in ("", *_GENERIC_WRAPPER_STATUSES) or (
+                mapped_status.lower() in _TERMINAL_CLIENT_ERR_STATUSES
+                and cur_status not in _TERMINAL_CLIENT_ERR_STATUSES
+            ):
+                target["status"] = mapped_status
     elif (
         (ck == "http" and ec_int != 0 and not (200 <= ec_int < 300))
         or (not ck and 400 <= ec_int <= 599)
     ) and not _norm_err_code(target.get("code")):
         target["code"] = ec_int
-_HTTP_CODES_ALT = r"400|401|403|404|422|429|502|503|504|529"
+_HTTP_CODES_ALT = r"400|401|403|404|422|429|500|502|503|504|529"
 _HTTP_CODE_WITH_REASON_ALT = (
     r"400(?=(?:\s*:\s*|\s+)(?:bad\s+request|client\s+error)(?![a-z0-9_]))"
     r"|401(?=(?:\s*:\s*|\s+)(?:unauthorized|unauthenticated|client\s+error)(?![a-z0-9_]))"
@@ -194,6 +220,7 @@ _HTTP_CODE_WITH_REASON_ALT = (
     r"|404(?=(?:\s*:\s*|\s+)(?:not\s+found|client\s+error)(?![a-z0-9_]))"
     r"|422(?=(?:\s*:\s*|\s+)(?:unprocessable|client\s+error)(?![a-z0-9_]))"
     r"|429(?=(?:\s*:\s*|\s+)(?:too\s+many\s+requests|rate\s+limit|client\s+error)(?![a-z0-9_]))"
+    r"|500(?=(?:\s*:\s*|\s+)(?:internal\s+server\s+error|internal\s+error|server\s+error)(?![a-z0-9_]))"
     r"|502(?=(?:\s*:\s*|\s+)(?:bad\s+gateway|server\s+error)(?![a-z0-9_]))"
     r"|503(?=(?:\s*:\s*|\s+)(?:service\s+unavailable|overloaded|server\s+error)(?![a-z0-9_]))"
     r"|504(?=(?:\s*:\s*|\s+)(?:gateway\s+timeout|server\s+error)(?![a-z0-9_]))"
@@ -239,10 +266,13 @@ _NON_ERROR_LOG_LEVELS: frozenset[str] = frozenset(
 _WARNING_FATAL_OUTER_KEYS: tuple[str, ...] = (
     "status",
     "code",
+    "error_code",
+    "code_kind",
     "reason",
     "retryable",
     "message",
     "msg",
+    "short_error",
     "level",
     "severity",
     "finish_reason",
@@ -349,17 +379,25 @@ _NON_PREFIX_STDERR_SIGNAL_RE = re.compile(
     r"resource_exhausted|rate[\s_]?limit|usage limit|quota[\s_]?exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
     r"internal server error|connection error|network error|socket hang up|"
-    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)|"
+    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|500|502|503|504)(?!\w)|"
     r"(?<![a-z0-9_])(?:invalid_argument|unauthenticated|permission_denied|not_found|"
     r"failed_precondition|unimplemented)(?![a-z0-9_])|"
-    r"(?<![\w.,])(?:400|401|403|404|422)(?!\w)",
+    r"(?<![\w.,])(?:400|401|403|404|422)(?!\w)|"
+    r"(?<![a-z0-9_])rpc[ \t]+error:[ \t]*code[ \t]*=|"
+    r"(?<![a-z0-9_])print[ \t]+timeout[ \t]+after\b|"
+    r":[ \t]*i/o[ \t]+timeout(?![a-z0-9_])|"
+    r":[ \t]*(?:unexpected[ \t]+)?eof(?![a-z0-9_])",
     re.I,
 )
 _STDERR_SIGNAL_RE = re.compile(
     r"agy_error|resource_exhausted|rate[\s_]?limit|usage limit|quota[\s_]?exceeded|"
     r"too many requests|overloaded|deadline_exceeded|timed out|"
     r"internal server error|connection error|network error|socket hang up|"
-    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|502|503|504)(?!\w)",
+    r"econnreset|etimedout|fetch failed|(?<![\w.,])(?:429|529|500|502|503|504)(?!\w)|"
+    r"(?<![a-z0-9_])rpc[ \t]+error:[ \t]*code[ \t]*=|"
+    r"(?<![a-z0-9_])print[ \t]+timeout[ \t]+after\b|"
+    r":[ \t]*i/o[ \t]+timeout(?![a-z0-9_])|"
+    r":[ \t]*(?:unexpected[ \t]+)?eof(?![a-z0-9_])",
     re.I,
 )
 
@@ -5711,9 +5749,12 @@ def _filter_active_agy_errors(
                             for k in (
                                 "status",
                                 "code",
+                                "error_code",
+                                "code_kind",
                                 "reason",
                                 "retryable",
                                 "error",
+                                "short_error",
                                 "detail",
                                 "details",
                                 "finished_reason",
@@ -6104,10 +6145,23 @@ def _classify_with_meta(
         if rpc_low in _TERMINAL_CLIENT_ERR_STATUSES:
             return CliBackendError(err_msg)
         if rpc_low in _TRANSIENT_ERR_STATUSES:
+            if rpc_low not in err_msg.lower():
+                return CliRetryableError(f"{err_msg} [status={rpc_status}]")
             return CliRetryableError(err_msg)
     if _is_transient_err_text(probe):
         return CliRetryableError(err_msg)
     return CliBackendError(err_msg)
+
+
+def _has_actionable_signal_text(text: str, text_low: str, signal: str) -> bool:
+    """Return True iff *text* matches *signal* or its canonical native `agy`/Go phrasing."""
+    if signal in text_low:
+        return True
+    if signal == "print_timeout":
+        return _PRINT_TIMEOUT_PHRASE_RE.search(text_low) is not None
+    if signal == "deadline_exceeded":
+        return _extract_go_rpc_status(text) == "DEADLINE_EXCEEDED"
+    return False
 
 
 def _text_has_actionable_signal(
@@ -6117,7 +6171,7 @@ def _text_has_actionable_signal(
     if depth > _MAX_DIAG_DEPTH or not text:
         return False
     text_low = text.lower()
-    if signal not in text_low and "\\u" not in text_low:
+    if not _has_actionable_signal_text(text, text_low, signal) and "\\u" not in text_low:
         return False
     cleaned = _strip_non_error_log_text(
         text, depth=depth + 1, strip_response_keys=True
@@ -6125,7 +6179,10 @@ def _text_has_actionable_signal(
     if not cleaned:
         return False
     cleaned_low = cleaned.lower()
-    if signal not in cleaned_low and "\\u" not in cleaned_low:
+    if (
+        not _has_actionable_signal_text(cleaned, cleaned_low, signal)
+        and "\\u" not in cleaned_low
+    ):
         return False
     probe_body = (
         _agy_error_body(cleaned)
@@ -6139,7 +6196,10 @@ def _text_has_actionable_signal(
             return _truncated_diag_has_signal(
                 probe_stripped, signal, depth=depth + 1
             )
-    if "{" in cleaned and (signal in cleaned_low or "\\u" in cleaned_low):
+    if "{" in cleaned and (
+        _has_actionable_signal_text(cleaned, cleaned_low, signal)
+        or "\\u" in cleaned_low
+    ):
         # Strip unclosed outer JSON fragments BEFORE scanning complete nested dicts so
         # `[worker=1] {"prompt":{"message":"print_timeout"}` never exposes inner dicts,
         # and stop unclosed spans at unclosed JSON strings or plain non-JSON lines.
@@ -6201,7 +6261,7 @@ def _text_has_actionable_signal(
                 cur = c_end
             rem.append(cleaned[cur:])
             cleaned = "".join(rem)
-    return signal in cleaned.lower()
+    return _has_actionable_signal_text(cleaned, cleaned.lower(), signal)
 
 
 def _text_has_actionable_print_timeout(text: str, *, depth: int = 0) -> bool:
@@ -6634,10 +6694,15 @@ class AgyCliProvider(AgentCliProvider):
                 stderr=stderr_diag,
                 stdout=stdout_diag,
             )
+            classify_text = (
+                "\n".join(part for part in (stderr_diag, stdout_diag) if part)
+                or err_msg
+            )
             raise _classify_with_meta(
                 err_msg,
                 agy_err_meta,
                 is_print_timeout=is_print_timeout,
+                classify_text=classify_text,
             )
 
         status = str(payload.get("status") or "").strip()
