@@ -8086,3 +8086,203 @@ def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) 
             "rpc error: code = Unavailable desc = later attempt",
             1,
         )
+
+
+def test_r24_internal_rpc_promotion_and_stdout_print_timeout_anchor(
+    tmp_path: Path,
+) -> None:
+    """Round 24 A1/A2: promote past Go `Internal` RPC wrappers and anchor `stdout_diag` print-timeout."""
+    from co_scientist.llm.cli_backend.agy import _extract_go_rpc_status
+    from co_scientist.llm.retry import (
+        CliBackendError,
+        CliRetryableError,
+        CliRetryPolicy,
+        backoff_seconds,
+    )
+
+    fake_bin = _make_fake_agy(tmp_path, "import sys\nprint('1.5.27')\n")
+    cfg = Config()
+    cfg.llm.provider = "agy_cli"
+    cfg.llm.agy_cli.binary = str(fake_bin)
+    budget = TokenBudget(cfg=cfg, budget_tokens=100_000, budget_usd=5.0)
+    provider = AgyCliProvider(cfg, db=None, budget=budget)
+    cap_txt = tmp_path / "r24_txt"
+    cap_txt.mkdir()
+    (cap_txt / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text"}), encoding="utf-8"
+    )
+    cap_stream = tmp_path / "r24_stream"
+    cap_stream.mkdir()
+    (cap_stream / "_agy_mode.json").write_text(
+        json.dumps({"mode": "text", "stream_json": True}), encoding="utf-8"
+    )
+
+    def _p(
+        stdout: str, stderr: str = "", rc: int = 1, *, stream: bool = False
+    ) -> Any:
+        return provider.parse_outcome(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=rc,
+            capture_dir=cap_stream if stream else cap_txt,
+        )
+
+    # ------------------------------------------------------------------
+    # A1: `_extract_go_rpc_status` promotes past `INTERNAL` wrappers on the same line
+    # ------------------------------------------------------------------
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        )
+        == "DEADLINE_EXCEEDED"
+    )
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = PermissionDenied desc = access denied"
+        )
+        == "PERMISSION_DENIED"
+    )
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = Internal desc = nested: "
+            "rpc error: code = Unauthenticated desc = bad credentials"
+        )
+        == "UNAUTHENTICATED"
+    )
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = InvalidArgument desc = bad schema"
+        )
+        == "INVALID_ARGUMENT"
+    )
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = ResourceExhausted desc = quota exceeded"
+        )
+        == "RESOURCE_EXHAUSTED"
+    )
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = Internal desc = failed: "
+            "rpc error: code = Unavailable desc = downstream unavailable"
+        )
+        == "UNAVAILABLE"
+    )
+    # Negative controls: non-INTERNAL outer status stays authoritative; lone INTERNAL stays INTERNAL.
+    assert (
+        _extract_go_rpc_status(
+            "rpc error: code = PermissionDenied desc = failed: "
+            "rpc error: code = Unavailable desc = policy down"
+        )
+        == "PERMISSION_DENIED"
+    )
+    assert (
+        _extract_go_rpc_status("rpc error: code = Internal desc = backend failure")
+        == "INTERNAL"
+    )
+
+    # A1 (P0): exit-0 empty SUCCESS with `Internal -> DeadlineExceeded` MUST NOT return empty SUCCESS.
+    nested_de = (
+        "rpc error: code = Internal desc = failed: "
+        "rpc error: code = DeadlineExceeded desc = upstream timeout"
+    )
+    with pytest.raises(CliRetryableError):
+        _p('{"status":"SUCCESS","response":""}', nested_de, 0, stream=False)
+    with pytest.raises(CliRetryableError):
+        _p(
+            '{"event":"result","result":{"status":"SUCCESS","response":""}}\n',
+            nested_de,
+            0,
+            stream=True,
+        )
+
+    # A1 (P1): `Internal` wrapping terminal client statuses MUST stay terminal (both raw & AGY_ERROR).
+    for inner_code in ("PermissionDenied", "Unauthenticated", "InvalidArgument"):
+        wrapped_term = (
+            f"rpc error: code = Internal desc = failed: "
+            f"rpc error: code = {inner_code} desc = rejected"
+        )
+        for se_a1 in (
+            wrapped_term,
+            f'AGY_ERROR: {{"status":"INTERNAL","code":500,"message":"{wrapped_term}"}}',
+        ):
+            with pytest.raises(CliBackendError) as exc_a1_term:
+                _p("", se_a1, 1)
+            assert not isinstance(exc_a1_term.value, CliRetryableError), (
+                se_a1,
+                str(exc_a1_term.value),
+            )
+
+    # A1 (P1): `Internal` wrapping `ResourceExhausted` MUST get R30 rate-limit backoff.
+    wrapped_rl = (
+        "rpc error: code = Internal desc = failed: "
+        "rpc error: code = ResourceExhausted desc = quota exceeded"
+    )
+    for se_a1_rl in (
+        wrapped_rl,
+        f'AGY_ERROR: {{"status":"INTERNAL","code":500,"message":"{wrapped_rl}"}}',
+    ):
+        with pytest.raises(CliRetryableError) as exc_a1_rl:
+            _p("", se_a1_rl, 1)
+        assert (
+            backoff_seconds(1, str(exc_a1_rl.value), CliRetryPolicy(), jitter=1) == 30.0
+        ), (se_a1_rl, str(exc_a1_rl.value))
+
+    # A1 negative control: `PermissionDenied -> Unavailable` remains terminal.
+    with pytest.raises(CliBackendError) as exc_a1_neg:
+        _p(
+            "",
+            "rpc error: code = PermissionDenied desc = failed: "
+            "rpc error: code = Unavailable desc = downstream",
+            1,
+        )
+    assert not isinstance(exc_a1_neg.value, CliRetryableError)
+
+    # ------------------------------------------------------------------
+    # A2: `stdout_diag` print-timeout detection anchors against `raw_stdout`
+    # ------------------------------------------------------------------
+    for stream_a2 in (False, True):
+        for so_a2, rc_a2 in (
+            (
+                '{"level":"info","msg":"starting"} [agy] print timeout after 60s\n'
+                "HTTP 503 Service Unavailable\n",
+                1,
+            ),
+            (
+                '{"level":"info","msg":"starting"} [agy] print timeout after 60s\n'
+                'Post "https://cloudcode-pa.googleapis.com/v1": EOF\n',
+                1,
+            ),
+            (
+                '{"status":"SUCCESS","response":"partial\n'
+                '{"level":"info","msg":"starting"} [agy] print timeout after 60s\n'
+                'AGY_ERROR: {"code":503,"status":"UNAVAILABLE"}\n',
+                1,
+            ),
+            (
+                '{"status":"SUCCESS","response":"partial"}\n'
+                '{"level":"info","msg":"starting"} [agy] print timeout after 60s\n'
+                'AGY_ERROR: {"code":503,"status":"UNAVAILABLE"}\n',
+                0,
+            ),
+        ):
+            with pytest.raises(CliRetryableError):
+                _p(so_a2, "", rc_a2, stream=stream_a2)
+
+        # Positive controls: genuinely line-anchored `[agy] print timeout after` on raw stdout stays terminal.
+        for so_a2_pt in (
+            "[agy] print timeout after 60s\nHTTP 503 Service Unavailable\n",
+            '{"level":"info","msg":"starting"}\n[agy] print timeout after 60s\nHTTP 503 Service Unavailable\n',
+        ):
+            with pytest.raises(CliBackendError) as exc_a2_pt:
+                _p(so_a2_pt, "", 1, stream=stream_a2)
+            assert not isinstance(exc_a2_pt.value, CliRetryableError), (
+                stream_a2,
+                so_a2_pt,
+                str(exc_a2_pt.value),
+            )

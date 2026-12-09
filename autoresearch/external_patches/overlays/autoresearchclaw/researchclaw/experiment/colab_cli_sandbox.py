@@ -664,6 +664,7 @@ _AUTH_VAL_TOKEN68 = (
     _AUTH_SINGLE_TOKEN + r"(?:[ \t]*,[ \t]*" + _AUTH_PARAM_NON_METRIC + r")*"
 )
 _ESC_WS_OR_NON_WORD_LB = r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![A-Za-z0-9_-]))"
+_WRAP_HS_PAT = r"(?:[ \t]|\\\\t|\\t)"
 _AUTH_HEADER_RE = re.compile(
     rf'({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization["\']?[ \t]*[:=][ \t]*"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)+(?=")'
@@ -671,14 +672,14 @@ _AUTH_HEADER_RE = re.compile(
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
     rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?[ \t]*[:=][ \t]*\\"{_AUTH_SCHEME_OPT})'
     r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
-    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_TOKEN68_AUTH_SCHEMES}[ \t]+)"
+    rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*{_TOKEN68_AUTH_SCHEMES}{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_TOKEN68
-    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*{_PARAM_AUTH_SCHEMES}[ \t]+)"
+    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*{_PARAM_AUTH_SCHEMES}{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_KNOWN
-    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=][ \t]*)"
-    + rf'(?!{_KNOWN_AUTH_SCHEMES}(?:[ \t]+|$|\r|\n|\\r\\n|\\n|\\\\r\\\\n|\\\\n))(?!["\']|\\")(?!\[REDACTED\])'
+    + rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*)"
+    + rf'(?!{_KNOWN_AUTH_SCHEMES}(?:{_WRAP_HS_PAT}+|$|\r|\n|\\r\\n|\\n|\\\\r\\\\n|\\\\n))(?!["\']|\\")(?!\[REDACTED\])'
     + _AUTH_VAL_UNKNOWN,
     re.IGNORECASE,
 )
@@ -805,7 +806,6 @@ _COLAB_TOKEN_CONTAINER_RE = re.compile(
 _COLAB_SCOPED_TOKEN_RE = _build_keyed_secret_re(
     r"token", include_bearer_and_query=False
 )
-_WRAP_HS_PAT = r"(?:[ \t]|\\\\t|\\t)"
 _STANDALONE_BASIC_TOKEN_RE = re.compile(
     rf"({_ESC_WS_OR_NON_WORD_LB}Basic{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
@@ -6561,7 +6561,10 @@ def _process_rich_row_sequence(
     prev_line_was_minimal_rule = False
 
     def _flush_block(
-        *, next_is_mid_rule: bool = False, next_is_heavy_head_rule: bool = False
+        *,
+        next_is_mid_rule: bool = False,
+        next_is_heavy_head_rule: bool = False,
+        col_gutters: list[int] | None = None,
     ) -> None:
         nonlocal block_rows, block_cols, block_family, block_is_gutter
         nonlocal block_prev_is_top_border, block_prev_is_heavy_top
@@ -6638,7 +6641,13 @@ def _process_rich_row_sequence(
                 else:
                     col_base_pads.append(1)
             elif col_is_left_just[c_i]:
-                if (
+                if block_family == 5 and c_i < block_cols - 1:
+                    col_base_pads.append(
+                        col_gutters[c_i]
+                        if col_gutters is not None and c_i < len(col_gutters)
+                        else col_min_trail[c_i]
+                    )
+                elif (
                     col_min_lead[c_i] >= 2
                     and col_min_trail[c_i] >= col_min_lead[c_i]
                 ) or (
@@ -6823,10 +6832,6 @@ def _process_rich_row_sequence(
                             next_adj_nonempty = bool(
                                 block_rows[key_end_r + 1][c_idx + 1][2]
                             )
-                            prev_cols_empty = not any(
-                                block_rows[key_end_r + 1][p][2]
-                                for p in range(c_idx)
-                            )
                             adj_cur_txt = block_rows[key_end_r][c_idx + 1][2]
                             adj_is_auth_val = bool(
                                 k_norm in ("authorization", "proxy-authorization")
@@ -6893,24 +6898,59 @@ def _process_rich_row_sequence(
                                     )
                                 )
                             )
-                            if c_idx > 0:
-                                is_self_cont_row = (
-                                    prev_cols_empty or looks_like_cont_val
-                                )
-                            else:
-                                is_self_cont_row = (
-                                    not next_adj_nonempty or looks_like_cont_val
-                                )
+                            is_self_cont_row = (
+                                not next_adj_nonempty or looks_like_cont_val
+                            )
                     if is_self_cont_row:
                         r_i = key_end_r + 1
                         continue
                     val_end_r = key_end_r
                     r_nxt = key_end_r + 1
                     while r_nxt < n_rows:
-                        if any(block_rows[r_nxt][p][2] for p in range(c_idx + 1)):
+                        if block_rows[r_nxt][c_idx][2]:
                             break
-                        if not block_rows[r_nxt][c_idx + 1][2]:
+                        nxt_val_txt = block_rows[r_nxt][c_idx + 1][2]
+                        if not nxt_val_txt:
                             break
+                        if any(block_rows[r_nxt][p][2] for p in range(c_idx)):
+                            if (
+                                first_empty_to_nonempty[r_nxt] < c_idx
+                                or first_unfilled_wrap_col[r_nxt] < c_idx
+                            ):
+                                break
+                            prev_v_cell = block_rows[r_nxt - 1][c_idx + 1]
+                            if not prev_v_cell[2]:
+                                break
+                            prev_v_pad = (
+                                prev_v_cell[5]
+                                if col_is_right_just[c_idx + 1]
+                                else prev_v_cell[3]
+                            )
+                            val_bp = col_base_pads[c_idx + 1]
+                            m_sc = (
+                                _RICH_PAIRED_AUTH_SCHEME_RE.match(prev_v_cell[2])
+                                if k_norm in ("authorization", "proxy-authorization")
+                                else None
+                            )
+                            prev_v_is_scheme_only = bool(
+                                m_sc is not None
+                                and not prev_v_cell[2][m_sc.end() :].strip()
+                            )
+                            if (
+                                prev_v_pad > val_bp
+                                and not prev_v_is_scheme_only
+                                and not prev_v_cell[2].endswith(
+                                    ("-", "/", "=", "_", ".", ",", ":")
+                                )
+                            ):
+                                break
+                            if _is_rich_header_continuation_stop(
+                                [prev_v_cell[2], nxt_val_txt],
+                                1,
+                                is_first_value_line=prev_v_is_scheme_only,
+                                nonempty_other_col=[True, True],
+                            ):
+                                break
                         val_end_r = r_nxt
                         r_nxt += 1
                     paired_key_end_rows.add((key_end_r, c_idx))
@@ -7210,6 +7250,7 @@ def _process_rich_row_sequence(
                     lim = c1 if c1 < occ_lim else occ_lim
                     for c_idx in range(c0, lim):
                         occ_so_far[c_idx] = True
+        had_two_cols = _has_two_borderless_cols(occ_so_far, rule_w)
         body_end_i = ri + 1
         body_groups: list[
             list[tuple[int, int, int, list[tuple[int, int, int, int, bool]]]]
@@ -7285,12 +7326,31 @@ def _process_rich_row_sequence(
             )
             if b_w <= 0 or b_w > rule_w + 2:
                 break
+            if (cur_group or body_groups) and had_two_cols:
+                flipped: list[int] = []
+                for c0, c1, _ts, _te, is_ws in b_toks:
+                    if not is_ws:
+                        lim = c1 if c1 < occ_lim else occ_lim
+                        for c_idx in range(c0, lim):
+                            if not occ_so_far[c_idx]:
+                                occ_so_far[c_idx] = True
+                                flipped.append(c_idx)
+                if flipped and not _has_two_borderless_cols(
+                    occ_so_far, max(rule_w, b_w)
+                ):
+                    for c_idx in flipped:
+                        occ_so_far[c_idx] = False
+                    break
+                cur_group.append((bs, be, b_w, b_toks))
+                body_end_i += 1
+                continue
             cur_group.append((bs, be, b_w, b_toks))
             for c0, c1, _ts, _te, is_ws in b_toks:
                 if not is_ws:
                     lim = c1 if c1 < occ_lim else occ_lim
                     for c_idx in range(c0, lim):
                         occ_so_far[c_idx] = True
+            had_two_cols = _has_two_borderless_cols(occ_so_far, max(rule_w, b_w))
             body_end_i += 1
         if cur_group:
             body_groups.append(cur_group)
@@ -7327,13 +7387,17 @@ def _process_rich_row_sequence(
                         col_spans.append((c_start, table_w))
                 if len(col_spans) >= 2:
                     padded_spans: list[tuple[int, int]] = []
-                    for ci, (cs_col, _ce_col) in enumerate(col_spans):
+                    borderless_gutters: list[int] = []
+                    for ci, (cs_col, ce_col) in enumerate(col_spans):
                         span_end_col = (
                             col_spans[ci + 1][0]
                             if ci + 1 < len(col_spans)
                             else table_w
                         )
                         padded_spans.append((cs_col, span_end_col))
+                        borderless_gutters.append(
+                            span_end_col - ce_col if ci + 1 < len(col_spans) else 1
+                        )
                     for grp in body_groups:
                         borderless_rows: list[
                             list[tuple[int, int, str, int, int, int]]
@@ -7373,7 +7437,7 @@ def _process_rich_row_sequence(
                         block_cols = len(padded_spans)
                         block_family = 5
                         block_is_gutter = False
-                        _flush_block()
+                        _flush_block(col_gutters=borderless_gutters)
         ri = max(ri + 1, body_end_i)
 
 

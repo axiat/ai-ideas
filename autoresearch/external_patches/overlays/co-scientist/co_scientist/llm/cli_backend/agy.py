@@ -137,7 +137,7 @@ _GO_IO_TIMEOUT_SUFFIX_RE = re.compile(
 
 
 def _extract_go_rpc_status(text: str) -> str:
-    """Return canonical SNAKE_CASE gRPC status from the outermost `rpc error: code = ...` on the last matching line, or `""`."""
+    """Return canonical SNAKE_CASE gRPC status from the outermost `rpc error: code = ...` on the last matching line (promoting past `INTERNAL` wrappers), or `""`."""
     if not text or "rpc" not in text.lower():
         return ""
     found = ""
@@ -148,7 +148,8 @@ def _extract_go_rpc_status(text: str) -> str:
             mapped = _GO_GRPC_STATUS_NAME_MAP.get(m.group(1).lower())
             if mapped:
                 found = mapped
-                break
+                if mapped != "INTERNAL":
+                    break
     return found
 
 
@@ -6442,6 +6443,7 @@ def _has_print_timeout_signal(
     stderr: str = "",
     raw_stderr: str | None = None,
     stdout: str = "",
+    raw_stdout: str | None = None,
 ) -> bool:
     """Detect non-retryable `print_timeout` from structured/error fields only (never response prose)."""
     if finished_reason == "print_timeout" or agy_err_reason == "print_timeout":
@@ -6453,7 +6455,7 @@ def _has_print_timeout_signal(
             return True
     if _text_has_actionable_print_timeout(stderr, anchor_source=raw_stderr):
         return True
-    return _text_has_actionable_print_timeout(stdout)
+    return _text_has_actionable_print_timeout(stdout, anchor_source=raw_stdout)
 
 
 def _resolve_host_home() -> Path | None:
@@ -6836,6 +6838,7 @@ class AgyCliProvider(AgentCliProvider):
                 stderr=stderr_diag,
                 raw_stderr=raw_stderr,
                 stdout=stdout_diag,
+                raw_stdout=raw_stdout,
             )
             classify_text = (
                 "\n".join(part for part in (stderr_diag, stdout_diag) if part)

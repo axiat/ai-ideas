@@ -16164,3 +16164,299 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
             json.dumps({"outer": json.dumps({"stderr": neg_b6})}),
         ):
             assert _redact_colab_secrets(payload_neg) == payload_neg, payload_neg
+
+
+def test_r24_auth_tab_borderless_fold_grouped_cowrap_and_trailing_prose() -> None:
+    """Round 24 B3/B1a/B1b/B1c/B2 redaction regressions and negative controls."""
+    import io
+
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
+
+    from researchclaw.experiment.colab_cli_sandbox import _redact_colab_secrets
+
+    def _assert_variants(
+        label: str,
+        raw: str,
+        *,
+        forbidden: tuple[str, ...],
+        required: tuple[str, ...],
+    ) -> None:
+        for kind, payload in (
+            ("raw", raw),
+            ("1x", json.dumps({"stderr": raw})),
+            ("1x_utf8", json.dumps({"stderr": raw}, ensure_ascii=False)),
+            ("2x", json.dumps({"outer": json.dumps({"stderr": raw})})),
+        ):
+            out = _redact_colab_secrets(payload)
+            for sec in forbidden:
+                assert sec not in out, (label, kind, sec, out)
+            for keep in required:
+                assert keep in out, (label, kind, keep, out)
+            assert _redact_colab_secrets(out) == out, (label, kind, "not idempotent", out)
+
+    # ------------------------------------------------------------------
+    # B3: `_AUTH_HEADER_RE` handles escaped horizontal tabs (`\t` / `\\t`) in raw, 1x, 2x JSON
+    # ------------------------------------------------------------------
+    for hdr_name in ("Authorization", "Proxy-Authorization"):
+        _assert_variants(
+            f"B3 {hdr_name} Basic+tab",
+            f"{hdr_name}: Basic\tYWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+            forbidden=("YWxpY2U6c3VwZXJzZWNyZXQxMjM=", "YWxp", "MjM="),
+            required=("Basic", "[REDACTED]"),
+        )
+        _assert_variants(
+            f"B3 {hdr_name} Bearer+tab",
+            f"{hdr_name}: Bearer\ttok_r24_bearer_secret_987654",
+            forbidden=("tok_r24_bearer_secret_987654",),
+            required=("Bearer", "[REDACTED]"),
+        )
+        _assert_variants(
+            f"B3 {hdr_name} tab+Bearer+tab",
+            f"{hdr_name}:\tBearer\ttok_r24_tab_bearer_secret_1234",
+            forbidden=("tok_r24_tab_bearer_secret_1234",),
+            required=("Bearer", "[REDACTED]"),
+        )
+        _assert_variants(
+            f"B3 {hdr_name} tab-colon-tab Basic",
+            f"{hdr_name}\t:\tBasic\tYWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+            forbidden=("YWxpY2U6c3VwZXJzZWNyZXQxMjM=",),
+            required=("Basic", "[REDACTED]"),
+        )
+        for neg_b3 in (
+            f"{hdr_name}: Basic\t\nval_loss=0.1234",
+            f"{hdr_name}:\tBasic\t\nval_loss=0.1234",
+        ):
+            for payload_neg in (
+                neg_b3,
+                json.dumps({"stderr": neg_b3}),
+                json.dumps({"outer": json.dumps({"stderr": neg_b3})}),
+            ):
+                assert _redact_colab_secrets(payload_neg) == payload_neg, (
+                    neg_b3,
+                    payload_neg,
+                )
+
+    # ------------------------------------------------------------------
+    # B1a: 2-col borderless `Auth | Loss` 3-line fold (`e3pJh5Wb0dCsY`) + `val_loss=0.12` intact
+    # ------------------------------------------------------------------
+    tok_b1a = "eyJhbGciOiJIUzI1NiJ97vKe3pJh5Wb0dCsY"
+    for bname, bstyle in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("HORIZONTALS", box.HORIZONTALS),
+    ):
+        for hdr_pref in ("Authorization: Bearer ", "X-Goog-Colab-Token: "):
+            for rows_a in (
+                [(hdr_pref + tok_b1a, "epoch_0001\nstep_00100\nval_loss=0")],
+                [
+                    (hdr_pref + tok_b1a, "epoch_0001\nstep_00100\nval_loss=0"),
+                    ("val_loss=0.12", "0.11"),
+                ],
+            ):
+                tbl = Table(box=bstyle)
+                tbl.add_column("Auth", width=23, overflow="fold")
+                tbl.add_column("Loss", width=10, overflow="fold")
+                for row_vals in rows_a:
+                    tbl.add_row(*row_vals)
+                buf = io.StringIO()
+                Console(file=buf, width=42, force_terminal=False).print(tbl)
+                raw_a = buf.getvalue()
+                req_a = (
+                    ("epoch_0001", "val_loss=0.12", "0.11")
+                    if len(rows_a) == 2
+                    else ("epoch_0001", "step_00100")
+                )
+                _assert_variants(
+                    f"B1a {bname} {hdr_pref[:6]} n={len(rows_a)}",
+                    raw_a,
+                    forbidden=("e3pJh5Wb0dCsY", "eyJhbGciOi", "7vKe3p"),
+                    required=req_a,
+                )
+                raw_a_rstrip = "\n".join(ln.rstrip() for ln in raw_a.splitlines()) + "\n"
+                _assert_variants(
+                    f"B1a rstrip {bname} {hdr_pref[:6]} n={len(rows_a)}",
+                    raw_a_rstrip,
+                    forbidden=("e3pJh5Wb0dCsY", "eyJhbGciOi", "7vKe3p"),
+                    required=req_a,
+                )
+        # Wide-header negative control: unwrapped adjacent row word stays intact.
+        tbl_wh = Table(box=bstyle)
+        tbl_wh.add_column("Very_Long_Authorization_Column_Header_Name")
+        tbl_wh.add_column("Loss")
+        tbl_wh.add_row("Authorization: Bearer tok_r24_1234", "0.11")
+        tbl_wh.add_row("foobar", "0.12")
+        buf_wh = io.StringIO()
+        Console(file=buf_wh, width=80, force_terminal=False).print(tbl_wh)
+        _assert_variants(
+            f"B1a wide-hdr ctrl {bname}",
+            buf_wh.getvalue(),
+            forbidden=("tok_r24_1234",),
+            required=("foobar", "0.12"),
+        )
+
+    # ------------------------------------------------------------------
+    # B1b: 3-col grouped `Stage | Header | Value` at width 120 preserves single-word HTTP headers
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("ROUNDED", box.ROUNDED),
+        ("HEAVY_HEAD", box.HEAVY_HEAD),
+        ("MINIMAL", box.MINIMAL),
+        ("SIMPLE", box.SIMPLE),
+    ):
+        for expand_b in (False, True):
+            for hdr_b in (
+                "Host",
+                "Accept",
+                "Origin",
+                "Server",
+                "Connection",
+                "Cookie",
+                "HTTP2",
+            ):
+                tbl_b = Table(box=bstyle, expand=expand_b)
+                tbl_b.add_column("Stage")
+                tbl_b.add_column("Header")
+                tbl_b.add_column("Value")
+                tbl_b.add_row("train", "X-Goog-Colab-Token:", "tok_SECRET_R24_B1B")
+                tbl_b.add_row("", hdr_b, "val_ok_b1b")
+                buf_b = io.StringIO()
+                Console(file=buf_b, width=120, force_terminal=False).print(tbl_b)
+                _assert_variants(
+                    f"B1b {bname} expand={expand_b} {hdr_b}",
+                    buf_b.getvalue(),
+                    forbidden=("tok_SECRET_R24_B1B",),
+                    required=("train", hdr_b, "val_ok_b1b"),
+                )
+
+    # Positive control: wrapped 3-col `Stage | Auth | Loss` tables still redact token and preserve Loss.
+    for bname, bstyle in (("SQUARE", box.SQUARE), ("SIMPLE", box.SIMPLE)):
+        for auth_val, w_w3 in (
+            ("X-Goog-Colab-Token: gcp9A2pRs7wF3xJ8", 72),
+            ("Authorization: Bearer gcp9A2pRs7wF3xJ8", 60),
+        ):
+            tbl_w3 = Table(box=bstyle)
+            tbl_w3.add_column("Stage")
+            tbl_w3.add_column("Auth")
+            tbl_w3.add_column("Loss")
+            tbl_w3.add_row(
+                "distributed validation epoch",
+                auth_val,
+                "validation loss 0.9437",
+            )
+            buf_w3 = io.StringIO()
+            Console(file=buf_w3, width=w_w3, force_terminal=False).print(tbl_w3)
+            _assert_variants(
+                f"B1b wrapped 3-col {bname} {auth_val[:6]}",
+                buf_w3.getvalue(),
+                forbidden=("gcp9A2pRs7wF3xJ8",),
+                required=("validation loss", "0.9437"),
+            )
+
+    # ------------------------------------------------------------------
+    # B1c: 3-col `Stage | Header | Value` co-wrap (`Stage` + `Value`) + `("eval", "", "val_loss=0.1234")` control
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for hdr_lbl in ("X-Goog-Colab-Token:", "X-Goog-Colab-Token"):
+            for stage_txt in ("train_stage_alpha_beta", "train_stage_long"):
+                tbl_c = Table(box=bstyle)
+                tbl_c.add_column("Stage", width=10, overflow="fold")
+                tbl_c.add_column("Header", overflow="fold")
+                tbl_c.add_column("Value", width=20, overflow="fold")
+                tbl_c.add_row(
+                    stage_txt,
+                    hdr_lbl,
+                    "AbCdEfGhIjKlMnOpQrSt7vKe3pJh5Wb0dCsY",
+                )
+                tbl_c.add_row("eval", "", "val_loss=0.1234")
+                buf_c = io.StringIO()
+                Console(file=buf_c, width=60, force_terminal=False).print(tbl_c)
+                raw_c = buf_c.getvalue()
+                _assert_variants(
+                    f"B1c {bname} {hdr_lbl} {stage_txt}",
+                    raw_c,
+                    forbidden=("AbCdEfGhIjKlMnOpQrSt", "7vKe3pJh5Wb0dCsY"),
+                    required=("eval", "val_loss=0.1234"),
+                )
+                raw_c_rstrip = "\n".join(ln.rstrip() for ln in raw_c.splitlines()) + "\n"
+                _assert_variants(
+                    f"B1c rstrip {bname} {hdr_lbl} {stage_txt}",
+                    raw_c_rstrip,
+                    forbidden=("AbCdEfGhIjKlMnOpQrSt", "7vKe3pJh5Wb0dCsY"),
+                    required=("eval", "val_loss=0.1234"),
+                )
+            # Negative control: non-wrapped row followed by `("eval", "", "val_loss=0.1234")`.
+            tbl_cn = Table(box=bstyle)
+            tbl_cn.add_column("Stage")
+            tbl_cn.add_column("Header")
+            tbl_cn.add_column("Value")
+            tbl_cn.add_row("train_run", hdr_lbl, "tok_SECRET_R24_B1C_CTRL")
+            tbl_cn.add_row("eval", "", "val_loss=0.1234")
+            buf_cn = io.StringIO()
+            Console(file=buf_cn, width=80, force_terminal=False).print(tbl_cn)
+            _assert_variants(
+                f"B1c ctrl {bname} {hdr_lbl}",
+                buf_cn.getvalue(),
+                forbidden=("tok_SECRET_R24_B1C_CTRL",),
+                required=("eval", "val_loss=0.1234"),
+            )
+        # Co-wrap with `Authorization:` + `Bearer <tok>`
+        tbl_cb = Table(box=bstyle)
+        tbl_cb.add_column("Stage", width=10, overflow="fold")
+        tbl_cb.add_column("Header", overflow="fold")
+        tbl_cb.add_column("Value", width=20, overflow="fold")
+        tbl_cb.add_row(
+            "train_stage_alpha_beta",
+            "Authorization:",
+            "Bearer AbCdEfGhIjKlMnOpQrSt7vKe3pJh5Wb0dCsY",
+        )
+        tbl_cb.add_row("eval", "", "val_loss=0.1234")
+        buf_cb = io.StringIO()
+        Console(file=buf_cb, width=60, force_terminal=False).print(tbl_cb)
+        _assert_variants(
+            f"B1c Bearer co-wrap {bname}",
+            buf_cb.getvalue(),
+            forbidden=("AbCdEfGhIjKlMnOpQrSt", "7vKe3pJh5Wb0dCsY"),
+            required=("Bearer [REDACTED]", "eval", "val_loss=0.1234"),
+        )
+
+    # ------------------------------------------------------------------
+    # B2: `.rstrip()`ed borderless tables immediately followed by trailing prose log line
+    # ------------------------------------------------------------------
+    for bname, bstyle in (
+        ("SIMPLE", box.SIMPLE),
+        ("SIMPLE_HEAD", box.SIMPLE_HEAD),
+        ("SIMPLE_HEAVY", box.SIMPLE_HEAVY),
+    ):
+        for show_lines in (False, True):
+            for n_rows in (1, 2):
+                tbl_2 = Table(box=bstyle, show_lines=show_lines)
+                tbl_2.add_column("Header")
+                tbl_2.add_column("Value")
+                tbl_2.add_row("X-Goog-Colab-Token", "tok_SECRET_R24_B2_999")
+                if n_rows == 2:
+                    tbl_2.add_row("Status", "ok")
+                buf_2 = io.StringIO()
+                Console(file=buf_2, width=60, force_terminal=False).print(tbl_2)
+                base_rstrip = buf_2.getvalue().rstrip()
+                req_2 = (
+                    ("INFO validation completed for epoch 1", "Status", "ok")
+                    if n_rows == 2
+                    else ("INFO validation completed for epoch 1",)
+                )
+                for trail_lbl, trail_line in (
+                    ("unindented", "\nINFO validation completed for epoch 1\n"),
+                    ("indented", "\n  INFO validation completed for epoch 1\n"),
+                ):
+                    _assert_variants(
+                        f"B2 {bname} sl={show_lines} n={n_rows} {trail_lbl}",
+                        base_rstrip + trail_line,
+                        forbidden=("tok_SECRET_R24_B2_999",),
+                        required=req_2,
+                    )
