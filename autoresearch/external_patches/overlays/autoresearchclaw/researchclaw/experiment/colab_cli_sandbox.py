@@ -596,9 +596,16 @@ _AUTH_UNQUOTED_TOK = (
     rf"(?:{_AUTH_TOK_CHAR}++|\|++(?={_AUTH_TOK_CHAR}|;(?:{_AUTH_TOK_CHAR}|\|)))++"
     rf"(?:;(?:{_AUTH_TOK_CHAR}++|\|++(?={_AUTH_TOK_CHAR}|;(?:{_AUTH_TOK_CHAR}|\|)))++)*+"
 )
+_JSON1_DQUOTED_INNER = (
+    r'(?:[^"\\\r\n]++|\\\\\\\\|\\\\\\"|\\\\(?!\\")|\\(?![\\"nr\r\n]))++'
+)
+_JSON2_DQUOTED_INNER = (
+    r'(?:[^"\\\r\n]++|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\"|\\\\\\\\(?!\\\\\\")|\\\\(?![\\"nr])|\\(?![\\"\r\n]))++'
+)
 _AUTH_PARAM_VAL = (
     r"(?:"
-    r'\\"(?:[^"\\\r\n]|\\.)*\\"'
+    rf'\\\\\\"(?:{_JSON2_DQUOTED_INNER})?\\\\\\"'
+    rf'|\\"(?:{_JSON1_DQUOTED_INNER})?\\"'
     r'|"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
     rf"|{_AUTH_UNQUOTED_TOK}"
@@ -610,27 +617,54 @@ _AUTH_SINGLE_TOKEN = (
     r"|'(?:[^'\\\r\n]|\\.)*'"
     rf"|{_AUTH_UNQUOTED_TOK})"
 )
+_AUTH_METRIC_KV_LA = (
+    rf"(?!{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'\\<>)}}\]]))"
+)
+_AUTH_PARAM_NON_METRIC = (
+    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]+(?=[\s\"'\\<>)}}\],;]|$))"
+    + _AUTH_METRIC_KV_LA
+    + _AUTH_PARAM
+)
 _AUTH_VAL_KNOWN = (
     r"(?:"
     + _AUTH_PARAM
     + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
+    + _AUTH_PARAM_NON_METRIC
     + r")*"
     + r"|"
     + _AUTH_SINGLE_TOKEN
     + r"(?:[ \t]*,[ \t]*"
-    + _AUTH_PARAM
+    + _AUTH_PARAM_NON_METRIC
     + r")+"
     + r"|"
     + _AUTH_SINGLE_TOKEN
     + r")"
 )
-_AUTH_METRIC_KV_LA = (
-    rf"(?!{_METRIC_IDENT_PAT}=[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?=$|[\s,;\"'\\<>)}}\]]))"
-)
 _AUTH_TOK_EXCL = r"&\s\"'\\<>)}\],;│┃║╭╰─┏┗━╔╚═|"
+_AUTH_TAB_PARAM_KEYS = (
+    r"(?:token|secret|key|auth|sig|signature|credential|cred|pass|password|passwd|"
+    r"nonce|response|username|realm|oauth_[A-Za-z0-9_]+|api[_-]?key|access_token|"
+    r"refresh_token|id_token|client_secret|mac|digest|hawk)"
+)
+_AUTH_TAB_PARAM = rf"{_AUTH_TAB_PARAM_KEYS}[ \t]*=[ \t]*{_AUTH_PARAM_VAL}"
+_AUTH_TAB_NON_CRED_LA = (
+    r"(?!(?:~|\.\.?)?/)"
+    rf"(?!\d{{1,3}}(?:\.\d{{1,3}}){{3}}(?::\d{{1,5}})?(?=$|[{_AUTH_TOK_EXCL}]))"
+    rf"(?!v?\d+(?:\.\d+)+(?=$|[{_AUTH_TOK_EXCL}]))"
+    rf"(?!\d{{4}}-\d{{2}}-\d{{2}}(?:[T ]\d{{2}}:\d{{2}}(?::\d{{2}})?(?:\.\d+)?(?:Z|[+-]\d{{2}}:?\d{{2}})?)?(?=$|[{_AUTH_TOK_EXCL}]))"
+    rf"(?!(?-i:(?:step|epoch|batch|iter|iteration|checkpoint|ckpt|run|rank|gpu|cpu|node|pod|"
+    rf"worker|stage|phase|trial|fold|seed|train|eval|val|test|training|validation|testing|"
+    rf"model|dataset|metric|loss|acc|status|log|msg|event|job|task|exp|experiment|"
+    rf"Step|Epoch|Batch|Iter|Checkpoint|Ckpt|Run|Rank|Gpu|Cpu|Node|Pod|Worker|Stage|"
+    rf"Phase|Trial|Fold|Seed|Train|Eval|Val|Test|Model|Dataset|Metric|Loss|Acc|Status)"
+    rf"(?:[_.-](?:[0-9]++|v[0-9]++|[a-z]{{1,12}}|[A-Z]))++(?=$|[{_AUTH_TOK_EXCL}])))"
+    rf"(?![A-Za-z_][A-Za-z0-9_.-]*=)"
+)
 _AUTH_TAB_CRED_LA = (
-    rf"(?=[^{_AUTH_TOK_EXCL}]{{8}})"
+    _AUTH_TAB_NON_CRED_LA
+    + rf"(?:"
+    rf"(?:tok_|sk_|pk_|rp_|sec_|ghp_|gho_|glpat-|xox[baprs]-|ya29\.|(?-i:eyJ|AKIA|AIza))"
+    rf"|(?=[^{_AUTH_TOK_EXCL}]{{8}})"
     rf"(?:"
     rf"(?=[^{_AUTH_TOK_EXCL}0-9]*+[0-9])(?=[^{_AUTH_TOK_EXCL}A-Za-z]*+[A-Za-z])"
     rf"|(?=[^{_AUTH_TOK_EXCL}=+/]*+[=+/])"
@@ -638,10 +672,13 @@ _AUTH_TAB_CRED_LA = (
     rf"|(?-i:(?=[^{_AUTH_TOK_EXCL}a-z]*+[a-z])(?=[^{_AUTH_TOK_EXCL}A-Z]*+[A-Z])(?=[^{_AUTH_TOK_EXCL}_.-]*+[_.-]))"
     rf"|(?-i:(?=(?:[^{_AUTH_TOK_EXCL}A-Z]*+[A-Z]){{3}})(?=(?:[^{_AUTH_TOK_EXCL}a-z]*+[a-z]){{3}}))"
     rf")"
+    rf")"
 )
 _AUTH_UNKNOWN_CONT = (
     r"(?:"
-    r'"(?:[^"\\\r\n]|\\.)*"'
+    rf'\\\\\\"(?:{_JSON2_DQUOTED_INNER})?\\\\\\"'
+    rf'|\\"(?:{_JSON1_DQUOTED_INNER})?\\"'
+    r'|"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
     r"|(?!\[REDACTED\])"
     rf"(?![A-Za-z][A-Za-z0-9_-]*{_WRAP_HS_PAT}*:(?:{_WRAP_HS_PAT}|$))"
@@ -653,8 +690,8 @@ _AUTH_UNKNOWN_CONT = (
 )
 _AUTH_UNKNOWN_TAB_CONT = (
     r"(?:"
-    r'\\\\\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\(?![\\"nr])|\\(?![\\"\r\n]))*\\\\\\"'
-    r'|\\"(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))*\\"'
+    rf'\\\\\\"(?:{_JSON2_DQUOTED_INNER})?\\\\\\"'
+    rf'|\\"(?:{_JSON1_DQUOTED_INNER})?\\"'
     r'|"(?:[^"\\\r\n]|\\.)*"'
     r"|'(?:[^'\\\r\n]|\\.)*'"
     r"|(?!\[REDACTED\])"
@@ -662,13 +699,8 @@ _AUTH_UNKNOWN_TAB_CONT = (
     rf"(?!{_ANY_URI_SCHEME}://)"
     rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]*(?=[\s\"'\\<>)}}\],;]|$))"
     + _AUTH_METRIC_KV_LA
-    + rf"(?:{_AUTH_PARAM}|{_AUTH_TAB_CRED_LA}{_AUTH_UNQUOTED_TOK})"
+    + rf"(?:{_AUTH_TAB_PARAM}|{_AUTH_TAB_CRED_LA}{_AUTH_UNQUOTED_TOK})"
     r")"
-)
-_AUTH_PARAM_NON_METRIC = (
-    rf"(?!{_BENIGN_LOG_KEYS}=(?![^&\s\"'\\<>)}}\],;]*==)[^&\s\"'\\<>)}}\],;]+(?=[\s\"'\\<>)}}\],;]|$))"
-    + _AUTH_METRIC_KV_LA
-    + _AUTH_PARAM
 )
 _AUTH_VAL_UNKNOWN = (
     r"(?:"
@@ -705,9 +737,9 @@ _AUTH_HEADER_RE = re.compile(
     rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[\"']?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*'{_AUTH_SCHEME_OPT})"
     r"(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)+(?=')"
     rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\")?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*\\"{_AUTH_SCHEME_OPT})'
-    r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\"|\\\\|\\(?![\\"\r\n]))+(?=\\")'
+    rf'(?!\[REDACTED\]){_JSON1_DQUOTED_INNER}(?=\\")'
     rf'|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization(?:\\\\\\")?{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*\\\\\\"{_AUTH_SCHEME_OPT})'
-    r'(?!\[REDACTED\])(?:[^"\\\r\n]|\\\\\\\\|\\\\(?![\\"nr])|\\(?![\\"\r\n]))+(?=\\\\\\")'
+    rf'(?!\[REDACTED\]){_JSON2_DQUOTED_INNER}(?=\\\\\\")'
     rf"|({_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]{_WRAP_HS_PAT}*{_TOKEN68_AUTH_SCHEMES}{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
     + _AUTH_VAL_TOKEN68
@@ -4707,21 +4739,22 @@ def _map_rich_line_display_cols(
                                 tokens[-1] = (p0, p1, ps, tok_e, pws)
                             i = tok_e
                             continue
-                elif nxt in _RICH_JSON_SIMPLE_ESC:
-                    dec_ch = _RICH_JSON_SIMPLE_ESC[nxt]
-                    tok_e = esc_pos + 1
-                    is_ws = dec_ch in (" ", "\t")
-                    tokens.append((col, col + 1, tok_s, tok_e, is_ws))
-                    col += 1
-                    i = tok_e
-                    continue
                 elif escape_level >= 2 and bs == 2 and nxt == "\\":
-                    # Double-escaped quote `\\\"` or backslash `\\\\`
+                    # Double-escaped quote `\\\"` or backslash `\\\\` (must precede
+                    # `_RICH_JSON_SIMPLE_ESC`, which also contains `"\\"`).
                     if esc_pos + 1 < e and text[esc_pos + 1] in ('"', "\\"):
                         tok_e = esc_pos + 2
                     else:
                         tok_e = esc_pos + 1
                     tokens.append((col, col + 1, tok_s, tok_e, False))
+                    col += 1
+                    i = tok_e
+                    continue
+                elif nxt in _RICH_JSON_SIMPLE_ESC:
+                    dec_ch = _RICH_JSON_SIMPLE_ESC[nxt]
+                    tok_e = esc_pos + 1
+                    is_ws = dec_ch in (" ", "\t")
+                    tokens.append((col, col + 1, tok_s, tok_e, is_ws))
                     col += 1
                     i = tok_e
                     continue
@@ -5211,7 +5244,11 @@ def _is_rich_header_continuation_stop(
         tok_end += 1
     tok = ln[:tok_end]
     if not allow_param:
-        if not tok or _COLON_METRIC_RE.match(tok) or _STRICT_KV_ASSIGN_RE.match(tok):
+        if (
+            (not tok and not (allow_leading_quote and ch0 in ('"', "'", "\\")))
+            or _COLON_METRIC_RE.match(tok)
+            or _STRICT_KV_ASSIGN_RE.match(tok)
+        ):
             return True
     else:
         if tok and (
@@ -6390,6 +6427,7 @@ def _parse_rich_minimal_row_cells(
     row_end: int,
     *,
     escape_level: int,
+    allow_blank: bool = False,
 ) -> list[tuple[int, int, str, int, int, int]] | None:
     """Parse Rich `MINIMAL` inner-`│` row (including blank-col0 continuation rows) into cells."""
     row_e = row_end
@@ -6431,7 +6469,7 @@ def _parse_rich_minimal_row_cells(
             else raw_ce - raw_cs
         )
         min_cells.append((cs, ce, c_txt, trail_ws, raw_w, lead_ws))
-    if any(c[2] for c in min_cells):
+    if allow_blank or any(c[2] for c in min_cells):
         return min_cells
     return None
 
@@ -6592,6 +6630,10 @@ _RICH_SINGLE_WORD_HTTP_HEADERS: frozenset[str] = frozenset(
     }
 )
 _RICH_VERSION_LABEL_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
+_RICH_TITLECASE_LABEL_RE = re.compile(r"^(?:[A-Z][a-z]{2,20}|[A-Z]{2,4})$")
+_RICH_PROSE_CELL_RE = re.compile(
+    r"^(?:[A-Za-z][a-z]{1,23}(?:/[0-9]{1,6})?|[0-9]{1,6}[ \t]+[a-z]{2,24})(?:[ \t]+[a-z]{2,24}){0,2}$"
+)
 _RICH_COLON_METRIC_SPACED_RE = re.compile(
     rf"^{_METRIC_IDENT_PAT}:[ \t]*[+-]?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?%?$"
 )
@@ -7043,6 +7085,10 @@ def _process_rich_row_sequence(
                             nxt_digit_cnt = sum(
                                 1 for ch in next_same_col_s if ch.isdigit()
                             )
+                            next_same_col_is_titlecase_label = (
+                                _RICH_TITLECASE_LABEL_RE.match(next_same_col_s)
+                                is not None
+                            )
                             looks_like_cont_val = bool(
                                 "[REDACTED]" in next_same_col_s
                                 or (
@@ -7057,6 +7103,7 @@ def _process_rich_row_sequence(
                                     adj_is_multiword
                                     and nxt_single_tok
                                     and len(next_same_col_s) >= 8
+                                    and not next_same_col_is_titlecase_label
                                 )
                                 or (
                                     not adj_is_auth_val
@@ -7091,9 +7138,44 @@ def _process_rich_row_sequence(
                                     )
                                 )
                             )
+                            adj_cell = block_rows[key_end_r][c_idx + 1]
+                            adj_pad = (
+                                adj_cell[5]
+                                if col_is_right_just[c_idx + 1]
+                                else adj_cell[3]
+                            )
+                            adj_bp = col_base_pads[c_idx + 1]
+                            fw_end_a = 0
+                            while fw_end_a < len(next_adj_txt) and next_adj_txt[
+                                fw_end_a
+                            ] not in (" ", "\t"):
+                                fw_end_a += 1
+                            adj_fits_next_word = bool(
+                                next_adj_txt
+                                and adj_pad > adj_bp
+                                and 1
+                                + _rich_display_width(
+                                    next_adj_txt[:fw_end_a],
+                                    escape_level=escape_level,
+                                    unescape_json=True,
+                                )
+                                <= adj_pad - adj_bp
+                            )
+                            adj_is_prose_wrap = bool(
+                                adj_cur_txt
+                                and next_adj_txt
+                                and _RICH_PROSE_CELL_RE.match(adj_cur_txt) is not None
+                                and _RICH_PROSE_CELL_RE.match(next_adj_txt) is not None
+                            )
                             prev_cols_empty = c_idx > 0 and not any(
                                 block_rows[key_end_r + 1][p][2]
                                 for p in range(c_idx)
+                            )
+                            prev_cols_wrapped = bool(
+                                c_idx > 0
+                                and not prev_cols_empty
+                                and first_empty_to_nonempty[key_end_r + 1] >= c_idx
+                                and first_unfilled_wrap_col[key_end_r + 1] >= c_idx
                             )
                             is_self_cont_row = (
                                 not next_adj_nonempty
@@ -7103,6 +7185,16 @@ def _process_rich_row_sequence(
                                     prev_cols_empty
                                     and not adj_is_auth_val
                                     and not key_fits_next_word
+                                    and not next_same_col_is_titlecase_label
+                                    and (not adj_fits_next_word or adj_is_prose_wrap)
+                                )
+                                or (
+                                    prev_cols_wrapped
+                                    and not adj_is_auth_val
+                                    and not key_fits_next_word
+                                    and not adj_fits_next_word
+                                    and not next_same_col_is_titlecase_label
+                                    and adj_is_prose_wrap
                                 )
                             )
                     if is_self_cont_row:
@@ -7131,12 +7223,124 @@ def _process_rich_row_sequence(
                         )
                     )
                     val_end_r = key_end_r
+                    in_quoted_pair_val = False
+                    if first_pair_val:
+                        fp_after_sc = (
+                            first_pair_val[m_first_sc.end() :].lstrip()
+                            if m_first_sc is not None
+                            else first_pair_val
+                        )
+                        if fp_after_sc.startswith(('"', "'", '\\"', '\\\\\\"')):
+                            in_quoted_pair_val = True
                     r_nxt = key_end_r + 1
                     while r_nxt < n_rows:
                         if block_rows[r_nxt][c_idx][2]:
                             break
                         nxt_val_txt = block_rows[r_nxt][c_idx + 1][2]
                         if not nxt_val_txt:
+                            # Rich `overflow="fold"` emits an empty cell line for a space
+                            # immediately after a word that filled the exact column width.
+                            if (
+                                is_auth_pair_hdr
+                                and r_nxt + 1 < n_rows
+                                and not block_rows[r_nxt + 1][c_idx][2]
+                                and block_rows[r_nxt + 1][c_idx + 1][2]
+                            ):
+                                sp_prev_cell = block_rows[val_end_r][c_idx + 1]
+                                sp_prev_pad = (
+                                    sp_prev_cell[5]
+                                    if col_is_right_just[c_idx + 1]
+                                    else sp_prev_cell[3]
+                                )
+                                sp_val_bp = col_base_pads[c_idx + 1]
+                                sp_other_ok = (
+                                    not any(block_rows[r_nxt][p][2] for p in range(c_idx))
+                                    or (
+                                        first_empty_to_nonempty[r_nxt] >= c_idx
+                                        and first_unfilled_wrap_col[r_nxt] >= c_idx
+                                    )
+                                ) and (
+                                    not any(
+                                        block_rows[r_nxt + 1][p][2] for p in range(c_idx)
+                                    )
+                                    or (
+                                        first_empty_to_nonempty[r_nxt + 1] >= c_idx
+                                        and first_unfilled_wrap_col[r_nxt + 1] >= c_idx
+                                    )
+                                )
+                                if sp_prev_cell[2] and sp_prev_pad <= sp_val_bp and sp_other_ok:
+                                    acc_val = "".join(
+                                        block_rows[rv][c_idx + 1][2]
+                                        for rv in range(r_i, val_end_r + 1)
+                                        if block_rows[rv][c_idx + 1][2]
+                                    )
+                                    m_acc_sc = _RICH_PAIRED_AUTH_SCHEME_RE.match(acc_val)
+                                    acc_is_scheme_only = bool(
+                                        m_acc_sc is not None
+                                        and not acc_val[m_acc_sc.end() :].strip()
+                                    )
+                                    acc_unclosed_dquote = (
+                                        (
+                                            acc_val.count('"')
+                                            - acc_val.count('\\"')
+                                        )
+                                        % 2
+                                        == 1
+                                        if escape_level == 0
+                                        else (
+                                            (
+                                                acc_val.count('\\"')
+                                                - acc_val.count('\\\\\\"')
+                                            )
+                                            % 2
+                                            == 1
+                                            if escape_level == 1
+                                            else (
+                                                acc_val.count('\\\\\\"')
+                                                - acc_val.count('\\\\\\\\\\\\\\"')
+                                            )
+                                            % 2
+                                            == 1
+                                        )
+                                    )
+                                    sp_can_continue = bool(
+                                        acc_is_scheme_only
+                                        or (
+                                            is_auth_param_pair
+                                            and (
+                                                sp_prev_cell[2].endswith(",")
+                                                or acc_unclosed_dquote
+                                            )
+                                        )
+                                    )
+                                    if sp_can_continue:
+                                        sp_nxt_txt = block_rows[r_nxt + 1][c_idx + 1][2]
+                                        sp_la = [sp_prev_cell[2], sp_nxt_txt]
+                                        sp_has_other = any(
+                                            block_rows[r_nxt + 1][p][2]
+                                            for p in range(c_idx)
+                                        )
+                                        if not _is_rich_header_continuation_stop(
+                                            sp_la,
+                                            1,
+                                            is_first_value_line=acc_is_scheme_only,
+                                            allow_param=is_auth_param_pair,
+                                            allow_leading_quote=is_auth_param_pair
+                                            or acc_is_scheme_only
+                                            or in_quoted_pair_val,
+                                            mid_token_wrap=False,
+                                            nonempty_other_col=[
+                                                True,
+                                                sp_has_other and not acc_is_scheme_only,
+                                            ],
+                                        ):
+                                            if acc_is_scheme_only and sp_nxt_txt.startswith(
+                                                ('"', "'", '\\"', '\\\\\\"')
+                                            ):
+                                                in_quoted_pair_val = True
+                                            val_end_r = r_nxt + 1
+                                            r_nxt += 2
+                                            continue
                             break
                         if any(block_rows[r_nxt][p][2] for p in range(c_idx)):
                             if (
@@ -7205,28 +7409,66 @@ def _process_rich_row_sequence(
                                     break
                                 j_val_txt = block_rows[j_la][c_idx + 1][2]
                                 lookahead_lines.append(j_val_txt)
-                                j_val_is_digit_tail = j_val_txt.isdigit() or (
-                                    j_val_txt.startswith(".")
-                                    and j_val_txt[1:].isdigit()
+                                j_prev_cell_la = (
+                                    prev_v_cell
+                                    if j_la == r_nxt
+                                    else block_rows[j_la - 1][c_idx + 1]
                                 )
-                                if j_la == r_nxt:
-                                    j_suppress_other = prev_v_ends_punct or (
-                                        prev_v_pad <= val_bp and j_val_is_digit_tail
-                                    )
-                                    lookahead_other.append(not j_suppress_other)
-                                else:
-                                    j_prev_cell = block_rows[j_la - 1][c_idx + 1]
-                                    j_prev_pad = (
-                                        j_prev_cell[5]
+                                j_prev_pad = (
+                                    prev_v_pad
+                                    if j_la == r_nxt
+                                    else (
+                                        j_prev_cell_la[5]
                                         if col_is_right_just[c_idx + 1]
-                                        else j_prev_cell[3]
+                                        else j_prev_cell_la[3]
                                     )
-                                    j_prev_ends_punct = j_prev_cell[2].endswith(
+                                )
+                                j_prev_ends_punct = (
+                                    prev_v_ends_punct
+                                    if j_la == r_nxt
+                                    else j_prev_cell_la[2].endswith(
                                         ("-", "_", "/", "=", ".", ",")
                                     )
-                                    j_suppress_other = j_prev_ends_punct or (
-                                        j_prev_pad <= val_bp and j_val_is_digit_tail
+                                )
+                                j_val_is_digit_tail = (
+                                    j_val_txt.isdigit()
+                                    or (
+                                        j_val_txt.startswith(".")
+                                        and j_val_txt[1:].isdigit()
                                     )
+                                    or (
+                                        bool(j_prev_cell_la[2])
+                                        and j_prev_cell_la[2][-1].isdigit()
+                                        and j_val_txt[0].isdigit()
+                                        and not j_val_txt.startswith("0.")
+                                        and _PURE_NUMERIC_SCALAR_CELL_RE.match(
+                                            j_val_txt
+                                        )
+                                        is not None
+                                    )
+                                )
+                                j_cur_other_continues = bool(
+                                    j_la + 1 < n_rows
+                                    and not block_rows[j_la + 1][c_idx][2]
+                                    and any(
+                                        block_rows[j_la][p][2]
+                                        and block_rows[j_la + 1][p][2]
+                                        and (
+                                            block_rows[j_la][p][5]
+                                            if col_is_right_just[p]
+                                            else block_rows[j_la][p][3]
+                                        )
+                                        <= col_base_pads[p]
+                                        for p in range(c_idx)
+                                    )
+                                )
+                                j_suppress_other = j_prev_ends_punct or (
+                                    j_prev_pad <= val_bp
+                                    and (j_val_is_digit_tail or j_cur_other_continues)
+                                )
+                                if j_la == r_nxt:
+                                    lookahead_other.append(not j_suppress_other)
+                                else:
                                     j_has_other = any(
                                         block_rows[j_la][p][2] for p in range(c_idx)
                                     )
@@ -7238,11 +7480,17 @@ def _process_rich_row_sequence(
                                 1,
                                 is_first_value_line=prev_v_is_scheme_only,
                                 allow_param=is_auth_param_pair,
-                                allow_leading_quote=is_auth_param_pair,
+                                allow_leading_quote=is_auth_param_pair
+                                or prev_v_is_scheme_only
+                                or in_quoted_pair_val,
                                 mid_token_wrap=prev_v_mid_cont,
                                 nonempty_other_col=lookahead_other,
                             ):
                                 break
+                            if prev_v_is_scheme_only and nxt_val_txt.startswith(
+                                ('"', "'", '\\"', '\\\\\\"')
+                            ):
+                                in_quoted_pair_val = True
                         val_end_r = r_nxt
                         r_nxt += 1
                     paired_key_end_rows.add((key_end_r, c_idx))
@@ -7412,7 +7660,7 @@ def _process_rich_row_sequence(
             parsed = None
             if block_rows and block_family == 4:
                 min_cont = _parse_rich_minimal_row_cells(
-                    text, r_start, r_end, escape_level=escape_level
+                    text, r_start, r_end, escape_level=escape_level, allow_blank=True
                 )
                 if (
                     min_cont is not None
@@ -7584,15 +7832,24 @@ def _process_rich_row_sequence(
                 ):
                     ns, ne = rows[body_end_i + 1]
                     n_slice = text[ns:ne].rstrip("\r")
+                    ref_toks = (
+                        header_mapped[0][3] if header_mapped else cur_group[0][3]
+                    )
+                    ref_lead = next(
+                        (c0 for c0, _c1, _ts, _te, is_ws in ref_toks if not is_ws),
+                        rule_lead + 1,
+                    )
+                    req_lead = min(rule_lead + 1, ref_lead)
                     n_has_lead_ws = (
-                        n_slice.startswith("  ")
-                        if rule_lead > 0
-                        else n_slice.startswith(" ")
+                        n_slice.startswith(" " * req_lead) if req_lead > 0 else True
                     )
                     if (
                         n_slice.strip()
                         and (
-                            (is_padded_blank and n_slice[0] == " ")
+                            (
+                                is_padded_blank
+                                and (req_lead == 0 or n_slice[0] == " ")
+                            )
                             or (is_stripped_blank and n_has_lead_ws)
                         )
                         and not _is_rich_hrule_line(
@@ -7611,7 +7868,7 @@ def _process_rich_row_sequence(
                             if (
                                 is_stripped_blank
                                 or n_w < max(8, rule_w - 2)
-                                or (rule_lead > 0 and not n_slice.endswith(" "))
+                                or not n_slice.endswith(" ")
                             ):
                                 if not n_has_lead_ws:
                                     n_ok = False
@@ -7638,8 +7895,34 @@ def _process_rich_row_sequence(
                                     _count_borderless_cols(probe_occ, max(rule_w, n_w))
                                     >= min_borderless_cols
                                 ):
-                                    body_groups.append(cur_group)
-                                    cur_group = []
+                                    n_first_col = next(
+                                        (
+                                            c0
+                                            for c0, _c1, _ts, _te, is_ws in n_toks
+                                            if not is_ws
+                                        ),
+                                        ref_lead,
+                                    )
+                                    n_single_cont = False
+                                    if is_padded_blank and n_first_col > ref_lead + 1:
+                                        n_chk_occ = [False] * max(occ_lim, n_w)
+                                        for c0, c1, _ts, _te, is_ws in n_toks:
+                                            if not is_ws:
+                                                lim_c = (
+                                                    c1
+                                                    if c1 < len(n_chk_occ)
+                                                    else len(n_chk_occ)
+                                                )
+                                                for c_idx in range(c0, lim_c):
+                                                    n_chk_occ[c_idx] = True
+                                        n_single_cont = (
+                                            _count_borderless_cols(n_chk_occ, n_w) == 1
+                                        )
+                                    if n_single_cont:
+                                        cur_group.append((bs, be, len(b_slice), []))
+                                    else:
+                                        body_groups.append(cur_group)
+                                        cur_group = []
                                     body_end_i += 1
                                     continue
                 break

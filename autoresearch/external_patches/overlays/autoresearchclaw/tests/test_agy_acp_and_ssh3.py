@@ -16782,7 +16782,8 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
                         raw_redacted_count=1,
                     )
 
-        # Grouped 3-col negative controls at width 120 (single-word & multi-word row-1 value)
+        # Grouped 3-col negative controls at width 120 (single-word & multi-word row-1 value,
+        # including non-HTTP TitleCase and short ALL-CAPS labels)
         for hdr_g in (
             "Host",
             "Accept",
@@ -16793,6 +16794,15 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
             "HTTP2",
             "Content-Type",
             "X-Api-V2",
+            "Status",
+            "Method",
+            "Endpoint",
+            "Timeout",
+            "Region",
+            "Protocol",
+            "URL",
+            "ID",
+            "IP",
         ):
             for expand_g in (False, True):
                 for val1 in ("tok_SECRET", "tok_SECRET_MW extra"):
@@ -16810,6 +16820,41 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
                         forbidden=("tok_SECRET",),
                         required=(hdr_g, "val_ok_r25", "[REDACTED]"),
                     )
+        # Wrapped 3-col where Col 0 (`Stage`) also wraps alongside prose Col 2
+        for tok_c0 in ("tok_SECRET", "mysecrettoken", "alnum9"):
+            for c2_c0, c2_c0_req in (
+                ("checkpoint saved", ("checkpoint", "saved")),
+                ("epoch/4 complete", ("epoch/4", "complete")),
+            ):
+                tbl_c0 = Table(box=bstyle)
+                tbl_c0.add_column("Stage", max_width=5, overflow="fold")
+                tbl_c0.add_column("Auth", max_width=20, overflow="fold")
+                tbl_c0.add_column("Loss", max_width=10, overflow="fold")
+                tbl_c0.add_row("training", f"X-Goog-Colab-Token: {tok_c0}", c2_c0)
+                buf_c0 = io.StringIO()
+                Console(file=buf_c0, width=65, force_terminal=False).print(tbl_c0)
+                _assert_variants(
+                    f"P1-1 col0wrap {bname} {tok_c0} {c2_c0}",
+                    buf_c0.getvalue(),
+                    forbidden=(tok_c0,),
+                    required=(*c2_c0_req, "[REDACTED]"),
+                    raw_redacted_count=1,
+                )
+        # 2-row non-wrapped negative control with lowercase snake_case row-2 label
+        tbl_mf = Table(box=bstyle)
+        tbl_mf.add_column("Stage")
+        tbl_mf.add_column("Header")
+        tbl_mf.add_column("Value")
+        tbl_mf.add_row("train", "X-Goog-Colab-Token:", "tok_SECRET")
+        tbl_mf.add_row("eval", "my_field", "val")
+        buf_mf = io.StringIO()
+        Console(file=buf_mf, width=120, force_terminal=False).print(tbl_mf)
+        _assert_variants(
+            f"P1-1 2-row my_field {bname}",
+            buf_mf.getvalue(),
+            forbidden=("tok_SECRET",),
+            required=("my_field", "val", "[REDACTED]"),
+        )
         tbl_ab = Table(box=bstyle)
         tbl_ab.add_column("Stage")
         tbl_ab.add_column("Header")
@@ -16920,6 +16965,90 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
             ("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",),
             ("[REDACTED]", "INFO", "training_done"),
         ),
+        (
+            "P1-2 opaque+tab non-secret TSV counters/paths/IP/ts/KV",
+            "Authorization: fixtureopaquealpha\tstep_100\tcheckpoint_v2\t/tmp/ckpt.pt\t127.0.0.1\tv1.2.3.4\t2026-12-09T12:00:00Z\tWorker_A\tmodel=resnet50\tval_loss=nan\tauth_ok",
+            ("fixtureopaquealpha",),
+            (
+                "[REDACTED]",
+                "step_100",
+                "checkpoint_v2",
+                "/tmp/ckpt.pt",
+                "127.0.0.1",
+                "v1.2.3.4",
+                "2026-12-09T12:00:00Z",
+                "Worker_A",
+                "model=resnet50",
+                "val_loss=nan",
+                "auth_ok",
+            ),
+        ),
+        (
+            "P1-2 opaque+tab each non-secret TSV first column",
+            "Authorization: fixtureopaquealpha\t/tmp/ckpt.pt",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "/tmp/ckpt.pt"),
+        ),
+        (
+            "P1-2 opaque+tab model=resnet50",
+            "Authorization: fixtureopaquealpha\tmodel=resnet50",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "model=resnet50"),
+        ),
+        (
+            "P1-2 opaque+tab Worker_A",
+            "Authorization: fixtureopaquealpha\tWorker_A",
+            ("fixtureopaquealpha",),
+            ("[REDACTED]", "Worker_A"),
+        ),
+        (
+            "P1-2 CustomScheme+tab+tok_secret",
+            "Authorization: CustomScheme\ttok_secret",
+            ("tok_secret",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 CustomScheme+tab+mixed-case run_AbCdEfGhIj",
+            "Authorization: CustomScheme\trun_AbCdEfGhIj",
+            ("run_AbCdEfGhIj",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 CustomScheme+tab+auth-param key",
+            "Authorization: CustomScheme\tkey=my_secret_val",
+            ("my_secret_val",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 CustomScheme+space+double-quoted",
+            'Authorization: CustomScheme "tok_SECRET_SQ"',
+            ("tok_SECRET_SQ",),
+            ("[REDACTED]",),
+        ),
+        (
+            "P1-2 double-quoted escaped quotes & backslashes",
+            'Authorization:\t"tok_\\"inner\\"_SEC" INFO',
+            ("tok_", "inner"),
+            ("INFO", "[REDACTED]"),
+        ),
+        (
+            "P1-2 double-quoted trailing literal backslash",
+            'Authorization: "tok_SEC\\\\" "other_val"',
+            ("tok_SEC",),
+            ("other_val", "[REDACTED]"),
+        ),
+        (
+            "P1-2 double-quoted literal backslash + tab",
+            'Authorization: "tok_\\\tSEC" "other_val"',
+            ("tok_", "SEC"),
+            ("other_val", "[REDACTED]"),
+        ),
+        (
+            "P1-2 Digest+tab+escquote+val_loss",
+            'Authorization: Digest\tusername="al\\"ice", response="dead\\"beef", val_loss=0.1234\tstatus=ok',
+            ("dead", "beef"),
+            ("Digest", "[REDACTED]", "val_loss=0.1234", "status=ok"),
+        ),
     ):
         _assert_variants(
             label_p12, raw_p12, forbidden=forb_p12, required=req_p12
@@ -16945,7 +17074,7 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
     ):
         assert _redact_colab_secrets(payload_nb) == payload_nb, payload_nb
 
-    # ReDoS check up to 40k tabs / escaped tabs
+    # ReDoS check up to 40k tabs / escaped tabs / backslashes
     for redos_payload in (
         "Authorization:" + "\t" * 40000 + "val_loss=0.1234",
         "Authorization:" + "\\t" * 40000 + "val_loss=0.1234",
@@ -16953,6 +17082,8 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
         "Authorization: opaque" + "\\t" * 40000 + "checkpoint_saved",
         "Authorization: opaque" + "\\\\t" * 40000 + "checkpoint_saved",
         "Authorization: opaque" + " " * 40000 + "\tcheckpoint_saved",
+        'Authorization: \\"' + "\\" * 40000 + "x",
+        'Authorization: \\\\\\"' + "\\" * 40000 + "x",
     ):
         t0 = time.perf_counter()
         _redact_colab_secrets(redos_payload)
@@ -16968,43 +17099,49 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
         ("SIMPLE_HEAVY", box.SIMPLE_HEAVY),
     ):
         for show_edge in (True, False):
-            tbl_3 = Table(box=bstyle, show_lines=True, show_edge=show_edge)
-            tbl_3.add_column("Header")
-            tbl_3.add_column("Value")
-            tbl_3.add_row(
-                "Endpoint",
-                "https://api.example.com/v1/experiments/long-endpoint-path",
-            )
-            tbl_3.add_row("X-Goog-Colab-Token", "tok_SECRET_R2")
-            buf_3 = io.StringIO()
-            Console(file=buf_3, width=100, force_terminal=False).print(tbl_3)
-            raw_3 = buf_3.getvalue()
-            _assert_variants(
-                f"P1-3 {bname} se={show_edge} whole rstrip",
-                raw_3.rstrip(),
-                forbidden=("tok_SECRET_R2",),
-                required=("Endpoint", "[REDACTED]"),
-            )
-            _assert_variants(
-                f"P1-3 {bname} se={show_edge} whole rstrip+INFO",
-                raw_3.rstrip() + "\nINFO done\n",
-                forbidden=("tok_SECRET_R2",),
-                required=("Endpoint", "INFO done", "[REDACTED]"),
-            )
-            perline_3 = "\n".join(ln.rstrip() for ln in raw_3.splitlines()) + "\n"
-            _assert_variants(
-                f"P1-3 {bname} se={show_edge} perline rstrip",
-                perline_3,
-                forbidden=("tok_SECRET_R2",),
-                required=("Endpoint", "[REDACTED]"),
-            )
-            for trail_3 in ("  checkpoint_saved\n", "  INFO done\n"):
-                _assert_variants(
-                    f"P1-3 neg {bname} se={show_edge} {trail_3.strip()}",
-                    raw_3 + trail_3,
-                    forbidden=("tok_SECRET_R2",),
-                    required=("Endpoint", trail_3.strip(), "[REDACTED]"),
+            for pad_edge in (True, False):
+                tbl_3 = Table(
+                    box=bstyle,
+                    show_lines=True,
+                    show_edge=show_edge,
+                    pad_edge=pad_edge,
                 )
+                tbl_3.add_column("Header")
+                tbl_3.add_column("Value")
+                tbl_3.add_row(
+                    "Endpoint",
+                    "https://api.example.com/v1/experiments/long-endpoint-path",
+                )
+                tbl_3.add_row("X-Goog-Colab-Token", "tok_SECRET_R2")
+                buf_3 = io.StringIO()
+                Console(file=buf_3, width=100, force_terminal=False).print(tbl_3)
+                raw_3 = buf_3.getvalue()
+                _assert_variants(
+                    f"P1-3 {bname} se={show_edge} pe={pad_edge} whole rstrip",
+                    raw_3.rstrip(),
+                    forbidden=("tok_SECRET_R2",),
+                    required=("Endpoint", "[REDACTED]"),
+                )
+                _assert_variants(
+                    f"P1-3 {bname} se={show_edge} pe={pad_edge} whole rstrip+INFO",
+                    raw_3.rstrip() + "\nINFO done\n",
+                    forbidden=("tok_SECRET_R2",),
+                    required=("Endpoint", "INFO done", "[REDACTED]"),
+                )
+                perline_3 = "\n".join(ln.rstrip() for ln in raw_3.splitlines()) + "\n"
+                _assert_variants(
+                    f"P1-3 {bname} se={show_edge} pe={pad_edge} perline rstrip",
+                    perline_3,
+                    forbidden=("tok_SECRET_R2",),
+                    required=("Endpoint", "[REDACTED]"),
+                )
+                for trail_3 in ("  checkpoint_saved\n", "  INFO done\n"):
+                    _assert_variants(
+                        f"P1-3 neg {bname} se={show_edge} pe={pad_edge} {trail_3.strip()}",
+                        raw_3 + trail_3,
+                        forbidden=("tok_SECRET_R2",),
+                        required=("Endpoint", trail_3.strip(), "[REDACTED]"),
+                    )
 
             # 3-col show_lines=True regression (blank lines around row 2 must not trigger is_header_row_block)
             tbl_3c = Table(box=bstyle, show_lines=True, show_edge=show_edge)
@@ -17035,60 +17172,128 @@ def test_r25_p1_colab_wrapped3col_tsv_showlines_and_cowrap_sweep() -> None:
 
     # ------------------------------------------------------------------
     # P1-4: B1c co-wrap vw=8..28 sweep across Digest, OAuth, AWS4, Bearer,
-    # and X-Goog-Colab-Token in raw/1x/2x JSON + eval metric/status controls
+    # quoted Bearer, decimal-split Colab token, and X-Goog-Colab-Token across
+    # SQUARE/SIMPLE/MINIMAL in raw/1x/2x JSON (checking short non-wrapped
+    # fragments so wrapped leaks cannot evade assertions) + eval controls
     # ------------------------------------------------------------------
     cowrap_specs = (
         (
             "Digest",
             "Authorization",
             'Digest username="alice", realm="colab", nonce="n9ab7d", response="deadbeef12345678"',
-            ("alice", "n9ab7d", "deadbeef12345678"),
+            ("alic", "lice", "n9ab", "ab7d", "dead", "beef", "5678"),
+        ),
+        (
+            "DigestEscQ",
+            "Authorization",
+            'Digest username="al\\"ice", realm="my colab", nonce="n9ab7d", response="deadbeef12345678"',
+            ("n9ab", "ab7d", "dead", "beef", "5678"),
         ),
         (
             "OAuth",
             "Authorization",
             'OAuth oauth_consumer_key="ck1234", oauth_token="ot_secret_999", oauth_signature="sig_secret_888"',
-            ("ck1234", "ot_secret_999", "sig_secret_888"),
+            ("ck12", "ot_s", "999", "sig_", "888"),
         ),
         (
             "AWS4",
             "Authorization",
             "AWS4-HMAC-SHA256 Credential=AKIA1234567890/20260101/us-east-1/s3/aws4_request, Signature=abcdef0123456789",
-            ("AKIA1234567890", "abcdef0123456789"),
+            ("AKIA", "7890", "aws4", "cdef", "56789"),
         ),
         (
             "Bearer",
             "Authorization",
             "Bearer eyJhbGciOiJIUzI1NiJ9.7vKe3pJh5Wb0dCsY_9876543210",
-            ("eyJhbGci", "7vKe3pJh", "9876543210"),
+            ("JhbG", "UzI1", "Ke3p", "0dCs", "9876", "5432"),
+        ),
+        (
+            "BearerQ",
+            "Authorization",
+            'Bearer "eyJhbGciOiJIUzI1NiJ9.7vKe3pJh5Wb0dCsY"',
+            ("JhbG", "UzI1", "Ke3p", "0dCs"),
         ),
         (
             "ColabTok",
             "X-Goog-Colab-Token",
             "tok_secret_key_9876543210",
-            ("tok_secret", "9876543210"),
+            ("tok_", "secr", "9876", "5432"),
+        ),
+        (
+            "ColabDot",
+            "X-Goog-Colab-Token",
+            "tok_secret_key123.456789",
+            ("tok_", "secr", "4567", "6789"),
         ),
     )
-    for vw in range(8, 29):
-        for s_name, s_hdr, s_val, s_forb in cowrap_specs:
-            tbl_4 = Table(box=box.SQUARE)
-            tbl_4.add_column("Stage", width=8, overflow="fold")
-            tbl_4.add_column("Header", width=19, overflow="fold")
-            tbl_4.add_column("Value", width=vw, overflow="fold")
-            tbl_4.add_row(
-                "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta",
-                s_hdr,
-                s_val,
-            )
-            tbl_4.add_row("eval", "", "val_loss=0.1234")
-            buf_4 = io.StringIO()
-            Console(file=buf_4, width=80, force_terminal=False).print(tbl_4)
-            _assert_variants(
-                f"P1-4 {s_name} vw={vw}",
-                buf_4.getvalue(),
-                forbidden=s_forb,
-                required=("eval", "val_loss", "[REDACTED]"),
-            )
+    for bname, bstyle in (
+        ("SQUARE", box.SQUARE),
+        ("SIMPLE", box.SIMPLE),
+        ("MINIMAL", box.MINIMAL),
+    ):
+        for vw in range(8, 29):
+            for s_name, s_hdr, s_val, s_forb in cowrap_specs:
+                tbl_4 = Table(box=bstyle)
+                tbl_4.add_column("Stage", width=8, overflow="fold")
+                tbl_4.add_column("Header", width=19, overflow="fold")
+                tbl_4.add_column("Value", width=vw, overflow="fold")
+                tbl_4.add_row(
+                    "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta",
+                    s_hdr,
+                    s_val,
+                )
+                tbl_4.add_row("eval", "", "val_loss=0.1234")
+                buf_4 = io.StringIO()
+                Console(file=buf_4, width=90, force_terminal=False).print(tbl_4)
+                _assert_variants(
+                    f"P1-4 {bname} {s_name} vw={vw}",
+                    buf_4.getvalue(),
+                    forbidden=s_forb,
+                    required=("eval", "val_loss", "[REDACTED]"),
+                )
+        # All-blank exact-width space-wrap row after Stage completes (sw=12, vw=14)
+        tbl_4o = Table(box=bstyle)
+        tbl_4o.add_column("Stage", width=12, overflow="fold")
+        tbl_4o.add_column("Header", width=19, overflow="fold")
+        tbl_4o.add_column("Value", width=14, overflow="fold")
+        tbl_4o.add_row(
+            "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta_eta_theta",
+            "Authorization",
+            'OAuth oauth_consumer_key="ck1234", oauth_token="ot_secret_999", oauth_signature="sig_secret_888"',
+        )
+        tbl_4o.add_row("eval", "", "val_loss=0.1234")
+        buf_4o = io.StringIO()
+        Console(file=buf_4o, width=90, force_terminal=False).print(tbl_4o)
+        _assert_variants(
+            f"P1-4 {bname} OAuth sw=12 vw=14 all-blank space-wrap",
+            buf_4o.getvalue(),
+            forbidden=("ck12", "ot_s", "999", "sig_", "888"),
+            required=("eval", "val_loss", "[REDACTED]"),
+        )
+        # Status-word tail (`ok`) wrapped mid-token while Stage continues wrapping
+        tbl_4k = Table(box=bstyle)
+        tbl_4k.add_column("Stage", width=8, overflow="fold")
+        tbl_4k.add_column("Header", width=19, overflow="fold")
+        tbl_4k.add_column("Value", width=21, overflow="fold")
+        tbl_4k.add_row(
+            "train_stage_long_name_alpha_beta_gamma_delta_epsilon_zeta",
+            "X-Goog-Colab-Token",
+            "tok_secret_key_abcdefok",
+        )
+        tbl_4k.add_row("eval", "", "val_loss=0.1234")
+        buf_4k = io.StringIO()
+        Console(file=buf_4k, width=80, force_terminal=False).print(tbl_4k)
+        raw_4k = buf_4k.getvalue()
+        out_4k = _redact_colab_secrets(raw_4k)
+        for ln_4k in out_4k.splitlines():
+            if "eval" not in ln_4k and "Stage" not in ln_4k and "[REDACTED]" not in ln_4k:
+                assert "ok" not in ln_4k.lower(), (bname, ln_4k)
+        _assert_variants(
+            f"P1-4 {bname} ColabOk vw=21",
+            raw_4k,
+            forbidden=("tok_", "secr", "abcdef"),
+            required=("eval", "val_loss", "[REDACTED]"),
+        )
 
     # Negative controls: ("eval", "", "val_loss=0.1234"), ("eval", "", "0.1234"), ("eval", "", "ok")
     # including exact-width alignment where Stage and Value end on the exact same full-width row.
