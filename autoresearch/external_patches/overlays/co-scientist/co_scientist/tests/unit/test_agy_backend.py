@@ -6929,6 +6929,111 @@ def test_round20_remediation_and_scaling_gates(tmp_path: Path) -> None:
             1,
         )
 
+    # Round 20 deep audit hardening: enclosing array/indented outer containers (A3),
+    # message-only truncated error/detail dicts (A4/A5/A12), A7 error-result retention on
+    # stderr & stdout-before-OK, and bracket/quoted/braced non-JSON lines after unclosed `{` (A10).
+    for bad_a3_extra in (
+        '{"msg":"cut\n[\n' + ok_ev + "\n]",
+        '{"msg":"cut\n[{"event":"assistant","parts":[\n' + ok_ev + "\n]}]",
+        '["cut\n {"event":"assistant","parts":[\n' + ok_ev + "\n]}",
+    ):
+        with pytest.raises(CliBackendError):
+            _parse(bad_a3_extra, "", 0)
+    assert _parse('{"msg":"cut\n{\n' + ok_ev, "", 0).text == "ok"
+    assert _parse('{"msg":"cut\n[\n' + ok_ev, "", 0).text == "ok"
+
+    with pytest.raises(CliRetryableError):
+        _parse(
+            '{"event":"error","error":{"message":"rate limit',
+            "",
+            1,
+            cap=cap_stream,
+        )
+    with pytest.raises(CliRetryableError):
+        _parse("", 'AGY_ERROR: {"event":"error","error":{"message":"rate limit', 1)
+    with pytest.raises(CliRetryableError):
+        _parse(
+            ok_ev + '\n{"event":"result","result":{"error":{"message":"HTTP 429 rate limit',
+            "",
+            0,
+        )
+    with pytest.raises(CliRetryableError):
+        _parse(
+            ok_ev
+            + '\n{"event":"result","result":{"details":[{"message":"HTTP 429 rate limit',
+            "",
+            0,
+        )
+    for se_a5_nested in (
+        'AGY_ERROR: {"retryable":false,"details":{"message":"rate limit',
+        'AGY_ERROR: {"retryable":false,"error":{"message":"rate limit',
+    ):
+        with pytest.raises(CliBackendError) as exc_a5_n:
+            _parse("", se_a5_nested, 1)
+        assert not isinstance(exc_a5_n.value, CliRetryableError), se_a5_nested
+    assert (
+        _parse(
+            ok_ev
+            + '\n{"event":"result","result":{"status":"SUCCESS","response":"ok","details":{"message":"info',
+            "",
+            0,
+        ).text
+        == "ok"
+    )
+    with pytest.raises(CliRetryableError):
+        _parse(
+            "", 'AGY_ERROR: {"response":"ok","error":{"message":"HTTP 429 rate limit', 1
+        )
+    with pytest.raises(CliRetryableError):
+        _parse(
+            ok_ev,
+            'AGY_ERROR: {"response":"ok","error":{"message":"HTTP 429 rate limit',
+            0,
+        )
+    for se_a12_resp in (
+        'AGY_ERROR: {"response":"ok","message":"print_timeout',
+        'AGY_ERROR: {"response":"ok","message":"print_timeout","extra":"cut',
+    ):
+        with pytest.raises(CliBackendError) as exc_a12_r:
+            _parse(err429, se_a12_resp, 1)
+        assert not isinstance(exc_a12_r.value, CliRetryableError), se_a12_resp
+
+    # A7 regression guards: error result after warning/info stays active on stderr and before OK_EV.
+    with pytest.raises(CliBackendError) as exc_a7_se:
+        _parse(
+            ok_ev,
+            'AGY_ERROR: {"level":"info"} {"event":"result","result":{"status":"ERROR","code":401}}',
+            0,
+        )
+    assert not isinstance(exc_a7_se.value, CliRetryableError)
+    with pytest.raises(CliBackendError) as exc_a7_so:
+        _parse(
+            'AGY_ERROR: {"level":"info"} {"event":"result","result":{"status":"ERROR","code":401}}\n'
+            + ok_ev,
+            "",
+            0,
+        )
+    assert not isinstance(exc_a7_so.value, CliRetryableError)
+    assert (
+        _parse(
+            'AGY_ERROR: {"level":"info"} {"event":"result","result":{"status":"SUCCESS","retryable":false,"response":"done"}}',
+            "",
+            0,
+        ).text
+        == "done"
+    )
+
+    # A10 regression guards: bracket-tagged, quoted, and braced non-JSON lines terminate unclosed `{`.
+    for se_a10_extra in (
+        '{"request":1,\n[worker=1] transport: print_timeout',
+        '{"request":1,\n[2026-04-01] transport: print_timeout',
+        '{"request":1,\n"worker" transport: print_timeout',
+        '{"request":1,\n{worker} transport: print_timeout',
+    ):
+        with pytest.raises(CliBackendError) as exc_a10_e:
+            _parse(err429, se_a10_extra, 1)
+        assert not isinstance(exc_a10_e.value, CliRetryableError), se_a10_extra
+
     # N-vs-4N scaling gates for R19-P1-A2 (all 3 scanners) and R19-P1-A9 (single-line + nested dirty braces).
     def _min_ms_r20(fn: Any, n: int) -> float:
         def _once() -> float:

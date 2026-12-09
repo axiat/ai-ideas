@@ -3742,7 +3742,9 @@ _SCALAR_NUM_PART = (
     r"(?:[eE][+-]?[0-9]+)?%?"
 )
 _PURE_NUMERIC_SCALAR_CELL_RE = re.compile(
-    rf"^{_SCALAR_NUM_PART}(?:[ \t]*(?:±|\+/-)[ \t]*{_SCALAR_NUM_PART})?$"
+    rf"^(?:{_SCALAR_NUM_PART}(?:[ \t]*(?:±|\+/-)[ \t]*{_SCALAR_NUM_PART})?"
+    rf"(?:[ \t]+\([A-Za-z_][A-Za-z0-9_.-]*=[^()\s][^()]{{0,20}}\))?"
+    rf"|[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?%?[ \t]+\([^()\s][^()]{{0,23}}\))$"
 )
 # Standalone plain English status/boolean words (none are pure hex) used to stop Rich table
 # continuation when another column on the same row is non-empty (e.g. `status | healthy`).
@@ -3855,6 +3857,15 @@ def _unescape_rich_json_layer(s: str) -> str:
         if nxt in _RICH_JSON_SIMPLE_ESC:
             out.append(_RICH_JSON_SIMPLE_ESC[nxt])
             i += 2
+        elif nxt == "x" and i + 4 <= n:
+            try:
+                cp = int(s[i + 2 : i + 4], 16)
+            except ValueError:
+                out.append(ch)
+                i += 1
+                continue
+            out.append(chr(cp))
+            i += 4
         elif nxt == "u" and i + 6 <= n:
             try:
                 cp = int(s[i + 2 : i + 6], 16)
@@ -4329,11 +4340,18 @@ def _is_rich_header_continuation_stop(
             return True
     prev_frag = ""
     if allow_param and mid_token_wrap and line_idx > 0:
-        prev_ln = lines[line_idx - 1]
-        p_k = len(prev_ln)
-        while p_k > 0 and (prev_ln[p_k - 1].isalnum() or prev_ln[p_k - 1] in "_.-"):
-            p_k -= 1
-        prev_frag = prev_ln[p_k:]
+        frag_parts: list[str] = []
+        prev_li = line_idx - 1
+        while prev_li >= 0 and line_idx - prev_li <= 4:
+            prev_ln = lines[prev_li]
+            p_k = len(prev_ln)
+            while p_k > 0 and (prev_ln[p_k - 1].isalnum() or prev_ln[p_k - 1] in "_.-"):
+                p_k -= 1
+            frag_parts.append(prev_ln[p_k:])
+            if p_k > 0 or not prev_ln:
+                break
+            prev_li -= 1
+        prev_frag = "".join(reversed(frag_parts))
     if (
         ln.startswith(_WRAPPED_QUERY_NON_CONT_PREFIXES)
         or ln.startswith("[REDACTED]")
@@ -5339,9 +5357,14 @@ def _redact_rich_column_run(
     # Detector D: `Port could not be cast`, `InvalidHeader`, and `urllib3` `Failed to parse:`
     # ------------------------------------------------------------------
     if "port" in nl_compact and "cast" in nl_compact:
+        det_d_pc_q_state: list[int] = [-1, 0, 0, 0, -2]
         for m_pc in _RICH_COL_PORT_CAST_RE.finditer(nl_text):
             q_info = _find_quoted_interior(
-                nl_text, m_pc.end(), escape_level=escape_level, need_repl_delim=False
+                nl_text,
+                m_pc.end(),
+                escape_level=escape_level,
+                need_repl_delim=False,
+                quote_parity_state=det_d_pc_q_state,
             )
             if q_info is not None:
                 vs, ve, _ce, _rd = q_info
@@ -5350,6 +5373,7 @@ def _redact_rich_column_run(
                         nl_map, vs, ve, edits, repl_mode="first", line_ends=line_ends
                     )
     if "invalid" in nl_compact and "header" in nl_compact:
+        det_d_ih_q_state: list[int] = [-1, 0, 0, 0, -2]
         for m_ih in _RICH_COL_INVALID_HEADER_RE.finditer(nl_text):
             q_info = _find_quoted_interior(
                 nl_text,
@@ -5357,6 +5381,7 @@ def _redact_rich_column_run(
                 escape_level=escape_level,
                 allow_bytes_prefix=True,
                 need_repl_delim=False,
+                quote_parity_state=det_d_ih_q_state,
             )
             if q_info is not None:
                 vs, ve, _ce, _rd = q_info
@@ -5366,10 +5391,15 @@ def _redact_rich_column_run(
                     )
     if "failed" in nl_compact and "parse:" in nl_compact:
         has_ellipsis_hint = ("\u2026" in nl_compact) or ("2026" in nl_compact)
+        det_d_fp_q_state: list[int] = [-1, 0, 0, 0, -2]
         for m_fp in _RICH_COL_FAILED_PARSE_PREFIX_RE.finditer(nl_text):
             matched_quoted_fp = False
             q_info = _find_quoted_interior(
-                nl_text, m_fp.end(), escape_level=escape_level, need_repl_delim=False
+                nl_text,
+                m_fp.end(),
+                escape_level=escape_level,
+                need_repl_delim=False,
+                quote_parity_state=det_d_fp_q_state,
             )
             if q_info is not None:
                 vs, ve, ce, _rd = q_info
@@ -5867,11 +5897,60 @@ def _build_escaped_rich_ranges(
                 nk = next_q + 1
                 while nk < reg_end and text[nk] in " \t":
                     nk += 1
-                open_ok = (prev_trim <= reg_start) or (
-                    pk >= reg_start and text[pk] in ":,["
-                )
-                close_ok = (nk >= reg_end) or text[nk] in ",}]:"
-                if open_ok and close_ok:
+                is_json_pair = False
+                if pk < reg_start and nk >= reg_end:
+                    is_json_pair = True
+                elif pk >= reg_start:
+                    pch = text[pk]
+                    nch = text[nk] if nk < reg_end else ""
+                    if pch == ":":
+                        pk2 = pk - 1
+                        while pk2 >= reg_start and text[pk2] in " \t":
+                            pk2 -= 1
+                        if pk2 >= reg_start and text[pk2] == '"':
+                            if nk >= reg_end or nch == "}":
+                                is_json_pair = True
+                            elif nch == ",":
+                                nk2 = nk + 1
+                                while nk2 < reg_end and text[nk2] in " \t":
+                                    nk2 += 1
+                                if nk2 >= reg_end or text[nk2] in ('"', "\\", "}"):
+                                    is_json_pair = True
+                    elif pch in "{,":
+                        if nch == ":":
+                            nk2 = nk + 1
+                            while nk2 < reg_end and text[nk2] in " \t":
+                                nk2 += 1
+                            if (
+                                nk2 >= reg_end
+                                or text[nk2] in '"{[-0123456789tfn\\'
+                            ):
+                                is_json_pair = True
+                        elif pch == "," and (nk >= reg_end or nch in ",]"):
+                            if nk >= reg_end or nch == "]":
+                                is_json_pair = True
+                            else:
+                                nk2 = nk + 1
+                                while nk2 < reg_end and text[nk2] in " \t":
+                                    nk2 += 1
+                                if (
+                                    nk2 >= reg_end
+                                    or text[nk2] in '"{[-0123456789tfn\\]'
+                                ):
+                                    is_json_pair = True
+                    elif pch == "[":
+                        if nk >= reg_end or nch == "]":
+                            is_json_pair = True
+                        elif nch == ",":
+                            nk2 = nk + 1
+                            while nk2 < reg_end and text[nk2] in " \t":
+                                nk2 += 1
+                            if (
+                                nk2 >= reg_end
+                                or text[nk2] in '"{[-0123456789tfn\\]'
+                            ):
+                                is_json_pair = True
+                if is_json_pair:
                     lim = next_q
             sq_limit_cache[di] = lim
             return lim
@@ -6448,6 +6527,7 @@ def _redact_prefix_quoted_secret(
     pieces: list[str] = []
     pos = 0
     n = len(text)
+    q_parity_state: list[int] = [-1, 0, 0, 0, -2]
     for m in prefix_re.finditer(text):
         if m.start() < pos:
             continue
@@ -6462,9 +6542,19 @@ def _redact_prefix_quoted_secret(
             and text[q_start + 1] in ("'", '"', "\\")
         ):
             bytes_pfx = text[q_start]
-            q_info = _find_quoted_interior(text, q_start + 1, escape_level=0)
+            q_info = _find_quoted_interior(
+                text,
+                q_start + 1,
+                escape_level=0,
+                quote_parity_state=q_parity_state,
+            )
         else:
-            q_info = _find_quoted_interior(text, q_start, escape_level=0)
+            q_info = _find_quoted_interior(
+                text,
+                q_start,
+                escape_level=0,
+                quote_parity_state=q_parity_state,
+            )
         if q_info is None:
             continue
         val_start, val_end, close_end, repl_delim = q_info
@@ -6849,6 +6939,33 @@ def _state_file_has_session(state_file: Path | None, sess_name: str) -> bool:
         return True
     sessions = data.get("sessions")
     return isinstance(sessions, dict) and sess_name in sessions
+
+
+def _state_file_confirmed_absent(
+    state_file: Path | None, sess_name: str
+) -> bool:
+    """Return True iff *state_file* parses as a valid JSON dict and does NOT bind *sess_name* to an endpoint."""
+    if not sess_name:
+        return False
+    target = _effective_state_file_path(state_file)
+    try:
+        if not target.is_file():
+            return False
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    entry = data.get(sess_name)
+    if not isinstance(entry, dict):
+        sessions = data.get("sessions")
+        if isinstance(sessions, dict):
+            entry = sessions.get(sess_name)
+    if isinstance(entry, dict):
+        ep = entry.get("endpoint")
+        if isinstance(ep, str) and ep.strip():
+            return False
+    return True
 
 
 def _read_session_endpoint_from_state_file(
@@ -7262,8 +7379,7 @@ def _stop_session_for_state(
             or (
                 not is_ephem
                 and _effective_state_file_path(eff_state_path).is_file()
-                and _read_session_endpoint_from_state_file(eff_state_path, sess)
-                is not None
+                and not _state_file_confirmed_absent(eff_state_path, sess)
             )
         ),
     )
@@ -8004,12 +8120,14 @@ class ColabCliSandbox:
             else state_file_override
         )
         eff_state_path = eff_state if isinstance(eff_state, Path) else None
-        ep = _read_session_endpoint_from_state_file(eff_state_path, sess_name)
-        if not ep and entries:
+        ep: str | None = None
+        if entries:
             ep = next(
                 (e for n, e, _hw in entries if n == sess_name and e and e != "?"),
                 None,
             )
+        if not ep:
+            ep = _read_session_endpoint_from_state_file(eff_state_path, sess_name)
         if not ep and query_cli_fallback:
             queried = self._list_session_entries(state_file_override=state_file_override)
             if queried:
@@ -8061,8 +8179,7 @@ class ColabCliSandbox:
                 or (
                     not is_ephem
                     and _effective_state_file_path(eff_state_path).is_file()
-                    and _read_session_endpoint_from_state_file(eff_state_path, sess)
-                    is not None
+                    and not _state_file_confirmed_absent(eff_state_path, sess)
                 )
             ),
         )
@@ -8749,7 +8866,18 @@ class ColabCliSandbox:
                             self.config.session_name,
                             query_cli_fallback=True,
                         )
+                    attached_in_file = bool(
+                        not self._ephemeral_state_file
+                        and _read_session_endpoint_from_state_file(
+                            self._state_file, attached_sess
+                        )
+                        is not None
+                    )
+                    self._record_bootstrap_ep_in_file(attached_sess, attached_in_file)
                     try:
+                        self._verify_bootstrap_session_binding(
+                            attached_sess, expected_in_file=attached_in_file
+                        )
                         self._run_session_bootstrap_once(attached_sess)
                         return attached_sess
                     except _SessionLostDuringBootstrapError as exc:
@@ -8810,7 +8938,20 @@ class ColabCliSandbox:
                             state_file_override=None,
                             query_cli_fallback=True,
                         )
+                    attached_def_in_file = bool(
+                        not self._ephemeral_state_file
+                        and _read_session_endpoint_from_state_file(
+                            self._state_file, attached_sess
+                        )
+                        is not None
+                    )
+                    self._record_bootstrap_ep_in_file(
+                        attached_sess, attached_def_in_file
+                    )
                     try:
+                        self._verify_bootstrap_session_binding(
+                            attached_sess, expected_in_file=attached_def_in_file
+                        )
                         self._run_session_bootstrap_once(attached_sess)
                         return attached_sess
                     except _SessionLostDuringBootstrapError as exc:
@@ -9063,6 +9204,7 @@ class ColabCliSandbox:
                             self._format_manual_stop_cmd(sess_name),
                         )
                     prov_gen = self._session_generation
+                    self._record_bootstrap_ep_in_file(sess_name, in_lock_ep_in_file)
                     try:
                         self._verify_bootstrap_session_binding(
                             sess_name, expected_in_file=in_lock_ep_in_file
@@ -9485,6 +9627,15 @@ class ColabCliSandbox:
                 sess_name, expected_generation=expected_generation
             )
 
+    def _record_bootstrap_ep_in_file(self, sess_name: str, in_file: bool) -> None:
+        ep_map: dict[str, bool] | None = getattr(
+            self, "_bootstrap_ep_in_file_map", None
+        )
+        if ep_map is None:
+            ep_map = {}
+            self._bootstrap_ep_in_file_map = ep_map
+        ep_map[sess_name] = in_file
+
     def _verify_bootstrap_session_binding(
         self, sess_name: str, *, expected_in_file: bool = False
     ) -> None:
@@ -9506,6 +9657,9 @@ class ColabCliSandbox:
     def _run_session_bootstrap_once(self, sess_name: str) -> None:
         if self._session_setup_done:
             return
+        expected_in_file = bool(
+            getattr(self, "_bootstrap_ep_in_file_map", {}).get(sess_name, False)
+        )
         boot_gen = self._session_generation
         markers_map = dict(getattr(self.config, "bootstrap_upload_markers", ()) or ())
         for entry in getattr(self.config, "bootstrap_uploads", ()) or ():
@@ -9523,6 +9677,9 @@ class ColabCliSandbox:
                 if optional:
                     continue
                 raise FileNotFoundError(f"Colab bootstrap_uploads source missing: {src_path}")
+            self._verify_bootstrap_session_binding(
+                sess_name, expected_in_file=expected_in_file
+            )
             cp_boot = self._upload_file(
                 sess_name,
                 src_path,
@@ -9553,6 +9710,9 @@ class ColabCliSandbox:
                     f"[sys.executable, '-m', 'pip', 'install', '-q', *{pkg_list!r}]",
                     exit_marker="__RC_PKG_EXIT__",
                     remote_timeout_sec=max(60, int(pkg_timeout) - 30),
+                )
+                self._verify_bootstrap_session_binding(
+                    sess_name, expected_in_file=expected_in_file
                 )
                 try:
                     cp_pkg = self._exec_inline_python(
@@ -9599,6 +9759,9 @@ class ColabCliSandbox:
                 f"['bash', '-lc', {self.config.setup_script!r}]",
                 exit_marker="__RC_SETUP_EXIT__",
                 remote_timeout_sec=max(60, int(setup_timeout) - 30),
+            )
+            self._verify_bootstrap_session_binding(
+                sess_name, expected_in_file=expected_in_file
             )
             try:
                 cp_set = self._exec_inline_python(

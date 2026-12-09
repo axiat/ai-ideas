@@ -13805,6 +13805,152 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
     )
     assert "val_lo" in rb13 and 'ss": 0.42' in rb13, rb13
 
+    # Round 20 deep audit hardening:
+    # (1) P0-B1 corrupted shared JSON fails closed on auto-stop.
+    sf_corrupt = tmp_path / "r20_corrupt_shared.json"
+    sf_corrupt.write_text("{corrupt", encoding="utf-8")
+    sb_corrupt = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_corrupt),
+            session_name="",
+            keep_alive=False,
+            auto_proxy=False,
+        ),
+        tmp_path / "wd_r20_corrupt",
+    )
+    corrupt_calls: list[list[str]] = []
+    sb_corrupt._run_colab = (  # type: ignore[method-assign]
+        lambda args, **_kw: (
+            corrupt_calls.append(list(args)),
+            subprocess.CompletedProcess(args, 0, "", ""),
+        )[1]
+    )
+    assert sb_corrupt._stop_session_checked("rc-12345678") is False
+    assert not corrupt_calls, corrupt_calls
+
+    # (2) B12 mid-bootstrap rebind (between packages and setup_script) and attached-session rebind
+    #     immediately after `sessions` probe both block bootstrap execution on `other-ep`.
+    sf_b12_mid = tmp_path / "r20_b12_mid.json"
+    sf_b12_mid.write_text(json.dumps({"trial": {"endpoint": "own-ep"}}), encoding="utf-8")
+    sb_b12_mid = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b12_mid),
+            session_name="trial",
+            keep_alive=True,
+            reuse_session=True,
+            auto_proxy=False,
+            packages=("pytest",),
+            setup_script="echo hi",
+        ),
+        tmp_path / "wd_r20_b12_mid",
+    )
+    mid_execs: list[list[str]] = []
+
+    def _run_b12_mid(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "sessions":
+            return subprocess.CompletedProcess(
+                args, 0, "[trial] own-ep | Hardware: A100 | Shape: STANDARD | Variant: GPU\n", ""
+            )
+        if args[0] == "exec":
+            mid_execs.append(list(args))
+            if len(mid_execs) == 1:
+                sf_b12_mid.write_text(
+                    json.dumps({"trial": {"endpoint": "other-ep"}}), encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(args, 0, "__RC_PKG_EXIT__:0\n", "")
+            return subprocess.CompletedProcess(args, 0, "__RC_SETUP_EXIT__:0\n", "")
+        if args[0] == "new":
+            return subprocess.CompletedProcess(args, 1, "", "stop test")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    sb_b12_mid._run_colab = _run_b12_mid  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        sb_b12_mid._ensure_session()
+    assert len(mid_execs) == 1, mid_execs
+
+    sf_b12_att = tmp_path / "r20_b12_att.json"
+    sf_b12_att.write_text(json.dumps({"trial": {"endpoint": "own-ep"}}), encoding="utf-8")
+    sb_b12_att = ColabCliSandbox(
+        ColabCliConfig(
+            colab_binary=str(fake_bin),
+            state_file=str(sf_b12_att),
+            session_name="trial",
+            keep_alive=True,
+            reuse_session=True,
+            auto_proxy=False,
+            setup_script="echo hi",
+        ),
+        tmp_path / "wd_r20_b12_att",
+    )
+    att_execs: list[list[str]] = []
+
+    def _run_b12_att(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "sessions":
+            res = subprocess.CompletedProcess(
+                args, 0, "[trial] own-ep | Hardware: A100 | Shape: STANDARD | Variant: GPU\n", ""
+            )
+            sf_b12_att.write_text(
+                json.dumps({"trial": {"endpoint": "other-ep"}}), encoding="utf-8"
+            )
+            return res
+        if args[0] == "exec":
+            att_execs.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "__RC_SETUP_EXIT__:0\n", "")
+        if args[0] == "new":
+            return subprocess.CompletedProcess(args, 1, "", "stop test")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    sb_b12_att._run_colab = _run_b12_att  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        sb_b12_att._ensure_session()
+    assert len(att_execs) == 0, att_execs
+
+    # (3) B7 3-line wrapped OAuth timestamp in narrow Rich Table.
+    for w_oauth in (10, 12, 14):
+        t_oa = Table(box=rich_box.SQUARE)
+        t_oa.add_column("v", max_width=w_oauth, overflow="fold")
+        t_oa.add_row(
+            'Authorization: OAuth oauth_consumer_key="a", oauth_timestamp=123, oauth_signature="DEMO_OAUTH_999"'
+        )
+        r_oa = _redact_colab_secrets(_render(t_oa, width=w_oauth + 6))
+        assert "DEMO" not in r_oa and "OAUTH_999" not in r_oa, (w_oauth, r_oa)
+
+    # (4) B8 hybrid centered padding=(0,2) table with empty peer row & left-justified padding=(0,2) table.
+    for lbl_b8e, tbl_b8e in (
+        (
+            "hybrid_centered",
+            "│ key   │  wrap_col_line_1  │\n"
+            "│       │    wrap_line_2    │\n"
+            "│ auth  │  /abc?token=DEMO  │\n"
+            "│ score │   0.9437 (n=5)    │",
+        ),
+        (
+            "left_pad2",
+            "│  auth   │  /abc?token=DEMO  │\n│  score  │  0.9437 (n=5)     │",
+        ),
+    ):
+        rb8e = _redact_colab_secrets(tbl_b8e)
+        assert "DEMO" not in rb8e and "0.9437" in rb8e, (lbl_b8e, rb8e)
+
+    # (5) B9 repr() `\xad` (U+00AD) and `\xa0` (NBSP) display-width alignment.
+    for lbl_b9r, inp_b9r in (
+        ("repr_xad", repr("| \u00ad | Authorization: Bearer |\n|   | DEMO                  |")),
+        ("repr_xa0", repr("| \xa0 | Authorization: Bearer |\n|   | DEMO                  |")),
+    ):
+        rb9r = _redact_colab_secrets(inp_b9r)
+        assert "DEMO" not in rb9r, (lbl_b9r, rb9r)
+
+    # (6) B10 non-JSON colon/BOL double-quote with comma/colon inside single-quoted repr().
+    for lbl_b10e, inp_b10e in (
+        ("log_colon_comma", 'log: " msg=' + repr('│ abc",x │ X-Goog-Colab-Token: │\n│  │ DEMO │')),
+        ("bol_dq_comma", '" msg=' + repr('│ abc",x │ X-Goog-Colab-Token: │\n│  │ DEMO │')),
+        ("log_colon_colon", 'log: " msg=' + repr('│ abc":1 │ X-Goog-Colab-Token: │\n│  │ DEMO │')),
+    ):
+        rb10e = _redact_colab_secrets(inp_b10e)
+        assert "DEMO" not in rb10e, (lbl_b10e, rb10e)
+
     # R19-P1-B11 + R19-P1-B3 N-vs-4N linear scaling gates.
     def _min_ms_b(fn: Any, n: int) -> float:
         def _once() -> float:
@@ -13829,6 +13975,39 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
             2000,
             lambda n: _redact_colab_secrets(
                 "│ " + " ".join(["\"d\" Authorization: Digest k='x'"] * n) + " │\nend"
+            ),
+        ),
+        (
+            "R19-P1-B11_detD_port_cast",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ "
+                + " ".join(["\"d\" Port could not be cast to integer value as 'x'"] * n)
+                + " │\nend"
+            ),
+        ),
+        (
+            "R19-P1-B11_detD_invalid_hdr",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ "
+                + " ".join(
+                    [
+                        "\"d\" Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'x'"
+                    ]
+                    * n
+                )
+                + " │\nend"
+            ),
+        ),
+        (
+            "R19-P1-B11_detD_failed_parse",
+            500,
+            2000,
+            lambda n: _redact_colab_secrets(
+                "│ " + " ".join(["\"d\" Failed to parse: 'x'"] * n) + " │\nend"
             ),
         ),
         (
