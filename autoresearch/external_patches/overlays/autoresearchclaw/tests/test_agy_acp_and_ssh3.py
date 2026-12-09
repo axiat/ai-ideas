@@ -13535,8 +13535,15 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
     from researchclaw.experiment.colab_cli_sandbox import (
         ColabCliSandbox,
         _SessionLostDuringBootstrapError,
+        _URLLIB3_FAILED_PARSE_URL_RE,
+        _URLLIB3_INVALID_HOST_CHAR_RE,
+        _URLLIB3_INVALID_HOST_PORT_RE,
+        _URLLIB3_INVALID_IDNA_LABEL_RE,
+        _URLLIB3_INVALID_LABEL_RE,
         _find_quoted_interior,
+        _pick_urllib3_quote,
         _redact_colab_secrets,
+        _replace_urllib3_failed_parse_url,
         _stop_session_for_state,
     )
 
@@ -14148,4 +14155,253 @@ def test_r20_colab_rebind_safety_rich_redaction_and_scaling_gates(
         t4_dq = _min_ms_b(fn_dq, 2000)
         assert t4_dq / max(t1_dq, 0.5) < 5.5 and t4_dq < 300.0, (
             f"{lbl_dq} scaling gate failed: n=500 ({t1_dq:.2f}ms) vs n=2000 ({t4_dq:.2f}ms)"
+        )
+
+    # Iterative `_redact_urllib3_failed_parse_urls` / `_replace_urllib3_failed_parse_url`
+    # equivalence & regression checks: single/multi-occurrence escaped `\n`, quoted/unquoted,
+    # raw/CRLF multi-line isolation, 1x/2x JSON & repr quote-parity preservation.
+    for raw_fp, exp_fp in (
+        (
+            r"Failed to parse: http://u:p@h\nx" + "\n",
+            r"Failed to parse: http://[REDACTED]@h\nx" + "\n",
+        ),
+        (
+            r"Failed to parse: http://u1:p1@h1\nx Failed to parse: http://u2:p2@h2\ny"
+            + "\n",
+            r"Failed to parse: http://[REDACTED]@h1\nx Failed to parse: http://[REDACTED]@h2\ny"
+            + "\n",
+        ),
+        (
+            r"Failed to parse: http://u1:p1\npass1@h1 Failed to parse: http://u2:p2\npass2@h2"
+            + "\n",
+            "Failed to parse: http://[REDACTED]@h1 Failed to parse: http://[REDACTED]@h2\n",
+        ),
+        (
+            r"Failed to parse: http://u1:p1@h1\nFailed to parse: http://u2:p2@h2\n",
+            r"Failed to parse: http://[REDACTED]@h1\nFailed to parse: http://[REDACTED]@h2\n",
+        ),
+        (
+            "Failed to parse: 'http://u1:p1@h1' Failed to parse: \"http://u2:p2@h2\"",
+            "Failed to parse: 'http://[REDACTED]@h1' Failed to parse: \"http://[REDACTED]@h2\"",
+        ),
+        (
+            "Failed to parse: http://u1:my pass@h1 Failed to parse: http://u2:other pass@h2",
+            "Failed to parse: http://[REDACTED]@h1 Failed to parse: http://[REDACTED]@h2",
+        ),
+        (
+            "Failed to parse: \nhttp://u1:p1@h1\r\nnext\r\nFailed to parse: http://u2:p2@h2",
+            "Failed to parse: \nhttp://[REDACTED]@h1\r\nnext\r\nFailed to parse: http://[REDACTED]@h2",
+        ),
+        (
+            "Failed to parse: http://u1:p1\nFailed to parse: http://u2:p2@h2\n@h",
+            "Failed to parse: http://u1:p1\nFailed to parse: http://[REDACTED]@h2\n@h",
+        ),
+        (
+            "Failed to parse: Failed to parse: http://u:p@h",
+            "Failed to parse: Failed to parse: http://[REDACTED]@h",
+        ),
+    ):
+        red_fp = _redact_colab_secrets(raw_fp)
+        assert red_fp == exp_fp, (raw_fp, red_fp, exp_fp)
+        assert _redact_colab_secrets(red_fp) == red_fp
+        sub_fp = _URLLIB3_FAILED_PARSE_URL_RE.sub(
+            _replace_urllib3_failed_parse_url, raw_fp
+        )
+        assert sub_fp == exp_fp, (raw_fp, sub_fp, exp_fp)
+
+    fp_json_1x_single = json.dumps(
+        {
+            "stderr": "Failed to parse: http://user:p@ss/word@\nproxy.example:8080",
+            "email": "ops@alert.internal:8080",
+        }
+    )
+    red_fp_j1s = _redact_colab_secrets(fp_json_1x_single)
+    assert json.loads(red_fp_j1s) == {
+        "stderr": "Failed to parse: http://[REDACTED]@proxy.example:8080",
+        "email": "ops@alert.internal:8080",
+    }, red_fp_j1s
+    assert _redact_colab_secrets(red_fp_j1s) == red_fp_j1s
+
+    fp_json_1x_multi = json.dumps(
+        {
+            "a": "Failed to parse: http://u1:p1@h1\nx",
+            "b": "Failed to parse: http://u2:p2/w@\nh2",
+            "email": "ops@alert.internal:8080",
+        }
+    )
+    red_fp_j1m = _redact_colab_secrets(fp_json_1x_multi)
+    assert json.loads(red_fp_j1m) == {
+        "a": "Failed to parse: http://[REDACTED]@h1\nx",
+        "b": "Failed to parse: http://[REDACTED]@h2",
+        "email": "ops@alert.internal:8080",
+    }, red_fp_j1m
+    assert _redact_colab_secrets(red_fp_j1m) == red_fp_j1m
+
+    fp_repr_multi = repr(
+        {
+            "a": "Failed to parse: http://u1:p1@h1\nx",
+            "b": "Failed to parse: http://u2:p2/w@\nh2",
+            "email": "ops@alert.internal:8080",
+        }
+    )
+    red_fp_rm = _redact_colab_secrets(fp_repr_multi)
+    assert "p1" not in red_fp_rm and "p2" not in red_fp_rm, red_fp_rm
+    assert "ops@alert.internal:8080" in red_fp_rm, red_fp_rm
+    compile(red_fp_rm, "<repr>", "eval")
+    assert _redact_colab_secrets(red_fp_rm) == red_fp_rm
+
+    fp_json_2x = json.dumps(
+        json.dumps(
+            "Failed to parse: http://u1:p1\npass@h1 "
+            "Failed to parse: http://u2:p2\npass@h2"
+        )
+    )
+    red_fp_j2 = _redact_colab_secrets(fp_json_2x)
+    assert (
+        json.loads(json.loads(red_fp_j2))
+        == "Failed to parse: http://[REDACTED]@h1 Failed to parse: http://[REDACTED]@h2"
+    ), red_fp_j2
+    assert _redact_colab_secrets(red_fp_j2) == red_fp_j2
+
+    # Non-crash checks at N=1000 and N=2000 (previously raised RecursionError at N=1000).
+    for n_fp_check in (1000, 2000):
+        fp_many_in = " ".join([r"Failed to parse: http://u:p@h\nx"] * n_fp_check) + "\n"
+        fp_many_out = _redact_colab_secrets(fp_many_in)
+        assert "u:p" not in fp_many_out
+        assert fp_many_out.count(r"http://[REDACTED]@h\nx") == n_fp_check
+        assert _redact_colab_secrets(fp_many_out) == fp_many_out
+    fp_sub_1000 = _URLLIB3_FAILED_PARSE_URL_RE.sub(
+        _replace_urllib3_failed_parse_url,
+        " ".join([r"Failed to parse: http://u:p@h\nx"] * 1000) + "\n",
+    )
+    assert "u:p" not in fp_sub_1000 and fp_sub_1000.count(r"http://[REDACTED]@h\nx") == 1000
+
+    # Incremental `_pick_urllib3_quote` equivalence vs stateless across all 4 `_URLLIB3_INVALID_*_RE`
+    # passes (odd/even `'`, `\'` vs `\\'`, newline resets, mixed `'`/`"`, embedded `'`, escaped `\"`).
+    u3_inv_equiv_cases = (
+        (
+            _URLLIB3_INVALID_HOST_PORT_RE,
+            'Failed to parse: "a" is not a valid host '
+            "'odd Failed to parse: \"b\" is not a valid host or port "
+            "\\'still_odd Failed to parse: \"c\" is not a valid host "
+            "\\\\'now_even Failed to parse: \"d\" is not a valid host "
+            "Failed to parse: 'e' is not a valid host "
+            'Failed to parse: "f\'g" is not a valid host '
+            'Failed to parse: "h" is not a valid host\n'
+            'Failed to parse: "i" is not a valid host '
+            "'odd2 Failed to parse: \"j\" is not a valid host "
+            'Failed to parse: \\"k\\" is not a valid host',
+            "Failed to parse: '[REDACTED]' is not a valid host "
+            "'odd Failed to parse: \"[REDACTED]\" is not a valid host or port "
+            "\\'still_odd Failed to parse: \"[REDACTED]\" is not a valid host "
+            "\\\\'now_even Failed to parse: '[REDACTED]' is not a valid host "
+            "Failed to parse: '[REDACTED]' is not a valid host "
+            "Failed to parse: '[REDACTED]' is not a valid host "
+            'Failed to parse: "[REDACTED]" is not a valid host\n'
+            "Failed to parse: '[REDACTED]' is not a valid host "
+            "'odd2 Failed to parse: \"[REDACTED]\" is not a valid host "
+            'Failed to parse: \\"[REDACTED]\\" is not a valid host',
+        ),
+        (
+            _URLLIB3_INVALID_HOST_CHAR_RE,
+            'Failed to parse: Host "a" contains invalid character '
+            "'odd Failed to parse: Host \"b\" contains invalid percent-encoded control character "
+            "\\'esc Failed to parse: Host \"c\" contains invalid character "
+            "\\\\'even Failed to parse: Host \"d\" contains invalid character\n"
+            'Failed to parse: Host "e" contains invalid character',
+            "Failed to parse: Host '[REDACTED]' contains invalid character "
+            "'odd Failed to parse: Host \"[REDACTED]\" contains invalid percent-encoded control character "
+            "\\'esc Failed to parse: Host \"[REDACTED]\" contains invalid character "
+            "\\\\'even Failed to parse: Host '[REDACTED]' contains invalid character\n"
+            "Failed to parse: Host '[REDACTED]' contains invalid character",
+        ),
+        (
+            _URLLIB3_INVALID_IDNA_LABEL_RE,
+            'Failed to parse: Name "a" is not a valid IDNA label '
+            "'odd Failed to parse: Name \"b\" is not a valid IDNA label "
+            "\\\\'even Failed to parse: Name \"c\" is not a valid IDNA label\n"
+            "'odd2 Failed to parse: Name \"d\" is not a valid IDNA label",
+            "Failed to parse: Name '[REDACTED]' is not a valid IDNA label "
+            "'odd Failed to parse: Name \"[REDACTED]\" is not a valid IDNA label "
+            "\\\\'even Failed to parse: Name '[REDACTED]' is not a valid IDNA label\n"
+            "'odd2 Failed to parse: Name \"[REDACTED]\" is not a valid IDNA label",
+        ),
+        (
+            _URLLIB3_INVALID_LABEL_RE,
+            'Failed to parse: "a", label empty or too long '
+            "'odd Failed to parse: \"b\", label empty or too long "
+            "\\'esc Failed to parse: \"c\", label empty or too long "
+            "\\\\'even Failed to parse: \"d\", label empty or too long\n"
+            'Failed to parse: "e", label empty or too long',
+            "Failed to parse: '[REDACTED]', label empty or too long "
+            "'odd Failed to parse: \"[REDACTED]\", label empty or too long "
+            "\\'esc Failed to parse: \"[REDACTED]\", label empty or too long "
+            "\\\\'even Failed to parse: '[REDACTED]', label empty or too long\n"
+            "Failed to parse: '[REDACTED]', label empty or too long",
+        ),
+    )
+    for pat_u3, sample_u3, exp_u3 in u3_inv_equiv_cases:
+        sq_st_u3: list[int] = [-1, 0, 0]
+        for m_u3 in pat_u3.finditer(sample_u3):
+            ref_q = _pick_urllib3_quote(m_u3, None)
+            got_q = _pick_urllib3_quote(m_u3, sq_st_u3)
+            assert got_q == ref_q, (m_u3.start(), got_q, ref_q)
+        red_u3_eq = _redact_colab_secrets(sample_u3)
+        assert red_u3_eq == exp_u3, (sample_u3, red_u3_eq, exp_u3)
+        assert _redact_colab_secrets(red_u3_eq) == red_u3_eq
+
+    # Scaling gates (N=500 -> N=2000, < 5.5x) for `_redact_urllib3_failed_parse_urls`
+    # and all 4 `_URLLIB3_INVALID_*_RE` passes (plain and with `'s'`).
+    u3_inv_pats = (
+        ("urllib3_invalid_host_port", 'Failed to parse: "x" is not a valid host'),
+        ("urllib3_invalid_host_char", 'Failed to parse: Host "x" contains invalid character'),
+        ("urllib3_invalid_idna_label", 'Failed to parse: Name "x" is not a valid IDNA label'),
+        ("urllib3_invalid_label", 'Failed to parse: "x", label empty or too long'),
+    )
+    u3_scaling_cases = [
+        (
+            "urllib3_failed_parse_escaped_nl",
+            lambda n: _redact_colab_secrets(
+                " ".join([r"Failed to parse: http://u:p@h\nx"] * n) + "\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_plain",
+            lambda n: _redact_colab_secrets(
+                " ".join(["Failed to parse: http://u:p@h"] * n) + "\n"
+            ),
+        ),
+        (
+            "urllib3_failed_parse_json",
+            lambda n: _redact_colab_secrets(
+                json.dumps({"items": ["Failed to parse: http://u:p@h\nx"] * n})
+            ),
+        ),
+        (
+            "urllib3_failed_parse_emails_tail",
+            lambda n: _redact_colab_secrets(
+                "Failed to parse: http://u:p@h" + " a@b" * n + "\n"
+            ),
+        ),
+    ]
+    for lbl_u3_base, pat_u3_s in u3_inv_pats:
+        u3_scaling_cases.append(
+            (
+                f"{lbl_u3_base}_plain",
+                lambda n, p=pat_u3_s: _redact_colab_secrets(" ".join([p] * n) + "\n"),
+            )
+        )
+        u3_scaling_cases.append(
+            (
+                f"{lbl_u3_base}_with_sq",
+                lambda n, p=pat_u3_s: _redact_colab_secrets(
+                    " ".join([f"'s' {p}"] * n) + "\n"
+                ),
+            )
+        )
+    for lbl_u3, fn_u3 in u3_scaling_cases:
+        t1_u3 = _min_ms_b(fn_u3, 500)
+        t4_u3 = _min_ms_b(fn_u3, 2000)
+        assert t4_u3 / max(t1_u3, 0.5) < 5.5 and t4_u3 < 300.0, (
+            f"{lbl_u3} scaling gate failed: n=500 ({t1_u3:.2f}ms) vs n=2000 ({t4_u3:.2f}ms)"
         )

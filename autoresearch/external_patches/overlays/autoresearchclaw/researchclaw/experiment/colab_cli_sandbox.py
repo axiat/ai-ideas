@@ -448,6 +448,18 @@ _URLLIB3_FAILED_PARSE_URL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_FAILED_PARSE_PREFIX_RE = re.compile(
+    r"Failed\s+to\s+parse:[ \t]*(?:\r?\n)?", re.IGNORECASE
+)
+_FAILED_PARSE_BRANCH1_HEAD_RE = re.compile(
+    rf"(?:\\?['\"])?(?:{_SPLIT_PROXY_SCHEME_PREFIX_PAT})", re.IGNORECASE
+)
+_FAILED_PARSE_LINE_STOP_PREFIX_RE = re.compile(
+    r"[ \t]*(?:[\r\n]|$|[╭│╰─]|Traceback\b)", re.IGNORECASE
+)
+_FAILED_PARSE_ESC_SPLIT_RE = re.compile(rf"([ \t]*{_ESC_NL_PAT}[ \t]*|[ \t]+)")
+_FAILED_PARSE_RAW_SPLIT_RE = re.compile(r"([ \t]*\r?\n[ \t]*|[ \t]+)")
+_FAILED_PARSE_NON_WS_RE = re.compile(r"\S+")
 _PROXY_SCHEME_PREFIX_RE = re.compile(
     r"^(?:(?:http|https|socks4|socks4a|socks5|socks5h)://|//)",
     re.IGNORECASE,
@@ -3412,31 +3424,127 @@ def _try_redact_failed_parse_candidate(joined: str) -> str | None:
     return quote_l + redacted_core + trail + quote_r
 
 
-def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
-    """Rejoin and redact `urllib3` `Failed to parse: <url>` bodies (including Rich-wrapped & space passwords)."""
-    prefix = match.group(1)
-    raw_body = match.group(2)
+def _extract_failed_parse_body_end(
+    text: str, body_start: int, next_pfx_start: int, text_end: int
+) -> int:
+    """Return exclusive end offset of one `Failed to parse:` body (before *next_pfx_start*), or -1."""
+    if body_start >= text_end or body_start >= next_pfx_start:
+        return -1
+    m_b1 = _FAILED_PARSE_BRANCH1_HEAD_RE.match(text, body_start, next_pfx_start)
+    if m_b1 is not None:
+        cur = m_b1.end()
+        nl_pos = text.find("\n", cur, next_pfx_start)
+        cr_pos = text.find("\r", cur, nl_pos if nl_pos != -1 else next_pfx_start)
+        if cr_pos != -1:
+            body_end = cr_pos
+        elif nl_pos != -1:
+            body_end = nl_pos
+        else:
+            return next_pfx_start
+        for _ in range(64):
+            if body_end >= next_pfx_start:
+                break
+            if text[body_end] == "\n":
+                line_s = body_end + 1
+            elif (
+                text[body_end] == "\r"
+                and body_end + 1 < next_pfx_start
+                and text[body_end + 1] == "\n"
+            ):
+                line_s = body_end + 2
+            else:
+                break
+            if line_s >= next_pfx_start:
+                break
+            if (
+                _FAILED_PARSE_LINE_STOP_PREFIX_RE.match(text, line_s, text_end)
+                is not None
+            ):
+                break
+            c_nl = text.find("\n", line_s, next_pfx_start)
+            c_cr = text.find("\r", line_s, c_nl if c_nl != -1 else next_pfx_start)
+            if c_cr != -1:
+                line_e = c_cr
+            elif c_nl != -1:
+                line_e = c_nl
+            else:
+                if next_pfx_start < text_end:
+                    break
+                line_e = next_pfx_start
+            if line_e <= line_s:
+                break
+            body_end = line_e
+        return body_end
+
+    m_tok = _FAILED_PARSE_NON_WS_RE.match(text, body_start, next_pfx_start)
+    if m_tok is None:
+        return -1
+    body_end = m_tok.end()
+    for _ in range(64):
+        if body_end >= next_pfx_start:
+            break
+        if text[body_end] == "\n":
+            line_s = body_end + 1
+        elif (
+            text[body_end] == "\r"
+            and body_end + 1 < next_pfx_start
+            and text[body_end + 1] == "\n"
+        ):
+            line_s = body_end + 2
+        else:
+            break
+        if line_s >= next_pfx_start:
+            break
+        if _FAILED_PARSE_LINE_STOP_PREFIX_RE.match(text, line_s, text_end) is not None:
+            break
+        if next_pfx_start < text_end:
+            c_nl = text.find("\n", line_s, next_pfx_start)
+            c_cr = text.find("\r", line_s, c_nl if c_nl != -1 else next_pfx_start)
+            if c_nl == -1 and c_cr == -1:
+                break
+        m_ctok = _FAILED_PARSE_NON_WS_RE.match(text, line_s, next_pfx_start)
+        if m_ctok is None:
+            break
+        body_end = m_ctok.end()
+    return body_end
+
+
+def _redact_failed_parse_body(
+    raw_body: str,
+    *,
+    full_text: str,
+    match_start: int,
+    dq_state: list[int],
+    sq_state: list[int],
+) -> tuple[str, int] | None:
+    """Rejoin and redact one `Failed to parse:` body; returns `(redacted, consumed_len)` or `None`."""
     if "@" not in raw_body:
-        return match.group(0)
+        return None
     is_escaped_nl = "\n" not in raw_body and "\\n" in raw_body
     outer_ser_q = ""
     if is_escaped_nl:
-        full_text = match.string
-        line_start = full_text.rfind("\n", 0, match.start()) + 1
-        odd_dq = (_count_unescaped_quote(full_text, line_start, match.start(), '"') % 2) == 1
-        odd_sq = (_count_unescaped_quote(full_text, line_start, match.start(), "'") % 2) == 1
+        odd_dq = (
+            _advance_line_quote_count(full_text, match_start, '"', dq_state) % 2
+        ) == 1
+        odd_sq = (
+            _advance_line_quote_count(full_text, match_start, "'", sq_state) % 2
+        ) == 1
         if odd_dq and not odd_sq:
             outer_ser_q = '"'
         elif odd_sq and not odd_dq:
             outer_ser_q = "'"
-        parts = re.split(rf"([ \t]*{_ESC_NL_PAT}[ \t]*|[ \t]+)", raw_body)
+        parts = _FAILED_PARSE_ESC_SPLIT_RE.split(raw_body)
     else:
-        parts = re.split(r"([ \t]*\r?\n[ \t]*|[ \t]+)", raw_body)
+        parts = _FAILED_PARSE_RAW_SPLIT_RE.split(raw_body)
     segs = parts[0::2]
     seps = parts[1::2]
     max_segs = len(segs)
-    seen_scheme = bool(_PROXY_SCHEME_PREFIX_RE.match(_strip_leading_url_quotes(segs[0])))
+    prefix_acc = segs[0]
+    stripped_0 = _strip_leading_url_quotes(prefix_acc)
+    seen_scheme = bool(_PROXY_SCHEME_PREFIX_RE.match(stripped_0))
     scheme_end = 0 if seen_scheme else -1
+    if not seen_scheme and len(stripped_0) >= 10:
+        return None
     for i in range(1, max_segs):
         s_i = segs[i]
         if (
@@ -3449,6 +3557,9 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
             if "\n" in seps[i - 1] or "\\n" in seps[i - 1]:
                 max_segs = i
                 break
+            if not seen_scheme:
+                sep_prev = seps[i - 1]
+                prefix_acc += " " if (" " in sep_prev or "\t" in sep_prev) else ""
             continue
         if s_i.startswith(("╭", "│", "╰", "─")) or s_i == "Traceback":
             max_segs = i
@@ -3456,14 +3567,24 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
         if seen_scheme and _SCHEME_PREFIX_RE.match(s_i):
             max_segs = i
             break
-        if not seen_scheme and _PROXY_SCHEME_PREFIX_RE.match(
-            _strip_leading_url_quotes(_join_url_parts(segs, seps, i + 1))
-        ):
-            seen_scheme = True
-            scheme_end = i
+        if not seen_scheme:
+            sep_prev = seps[i - 1]
+            prefix_acc += (" " if (" " in sep_prev or "\t" in sep_prev) else "") + s_i
+            stripped_pfx = _strip_leading_url_quotes(prefix_acc)
+            if _PROXY_SCHEME_PREFIX_RE.match(stripped_pfx):
+                seen_scheme = True
+                scheme_end = i
+            elif len(stripped_pfx) >= 10:
+                return None
+    if not seen_scheme:
+        return None
     segs = segs[:max_segs]
-    if not segs or not any("@" in s for s in segs):
-        return match.group(0)
+    first_at_idx = next((k for k, s in enumerate(segs) if "@" in s), -1)
+    if first_at_idx == -1:
+        return None
+    last_cont_idx = max(
+        k for k, s in enumerate(segs) if ("@" in s or s.startswith(":"))
+    )
     first_url_seg = (
         _join_url_parts(segs, seps, scheme_end + 1) if scheme_end >= 0 else segs[0]
     )
@@ -3472,17 +3593,20 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
         first_url_seg, allow_quotes=True
     )
     best: tuple[int, str, str] | None = None
-    for end_idx in range(len(segs)):
+    joined = _join_url_parts(segs, seps, first_at_idx + 1)
+    for end_idx in range(first_at_idx, len(segs)):
+        if end_idx > first_at_idx:
+            sep_prev = seps[end_idx - 1]
+            joined += (
+                " " if (" " in sep_prev or "\t" in sep_prev) else ""
+            ) + segs[end_idx]
         if not segs[end_idx]:
             continue
-        joined = _join_url_parts(segs, seps, end_idx + 1)
         _ql, core, _tr, _qr = _strip_url_candidate_affixes(joined)
         if not core or "@" not in core:
             continue
         port_tail_segs, port_tail_seps = _midword_port_tail(segs, seps, end_idx)
-        has_later_cont = bool(port_tail_segs) or any(
-            "@" in s or s.startswith(":") for s in segs[end_idx + 1 :]
-        )
+        has_later_cont = bool(port_tail_segs) or (end_idx < last_cont_idx)
         if end_idx > first_guard_start:
             next_from_0 = segs[first_guard_start + 1 : end_idx + 1]
             next_seps_0 = seps[first_guard_start + 1 : end_idx]
@@ -3509,6 +3633,8 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
                     else break_check_0(next_from_0, next_seps_0, allow_quotes=True)
                 )
                 if best is not None and (not has_later_cont or forbidden_break_0):
+                    break
+                if end_idx - (best[0] if best is not None else first_at_idx) >= 64:
                     break
                 continue
         if best is not None:
@@ -3540,19 +3666,74 @@ def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
                 )
                 if not has_later_cont or forbidden_break_b:
                     break
+                if end_idx - best[0] >= 64:
+                    break
                 continue
         redacted = _try_redact_failed_parse_candidate(joined)
         if redacted is not None:
             best = (end_idx, joined, redacted)
-    if best is not None:
-        end_idx, _joined, redacted = best
-        tail_after = "".join(parts[2 * end_idx + 1 :])
-        if tail_after and "@" in tail_after and "failed" in tail_after.lower():
-            tail_after = _URLLIB3_FAILED_PARSE_URL_RE.sub(
-                _replace_urllib3_failed_parse_url, tail_after
+        elif best is None and end_idx - first_at_idx >= 64:
+            break
+    if best is None:
+        return None
+    end_idx, _joined, redacted = best
+    consumed_len = sum(len(p) for p in parts[: 2 * end_idx + 1])
+    return redacted, consumed_len
+
+
+def _redact_urllib3_failed_parse_urls(
+    text: str, *, start: int = 0, end: int | None = None
+) -> str:
+    """Iteratively rejoin and redact `urllib3` `Failed to parse: <url>` bodies in O(N) time and O(1) stack."""
+    if start == 0 and end is None:
+        if not text or "@" not in text or "failed" not in text.lower():
+            return text
+        n = len(text)
+    else:
+        n = len(text) if end is None else end
+        if start >= n:
+            return ""
+        sub = text[start:n]
+        if "@" not in sub or "failed" not in sub.lower():
+            return sub
+    cur_pfx = _FAILED_PARSE_PREFIX_RE.search(text, start, n)
+    if cur_pfx is None:
+        return text if (start == 0 and end is None) else text[start:n]
+    pieces: list[str] = []
+    out_cursor = start
+    dq_state: list[int] = [-1, 0, 0]
+    sq_state: list[int] = [-1, 0, 0]
+    while cur_pfx is not None:
+        pfx_start = cur_pfx.start()
+        body_start = cur_pfx.end()
+        next_pfx = _FAILED_PARSE_PREFIX_RE.search(text, body_start, n)
+        next_pfx_start = next_pfx.start() if next_pfx is not None else n
+        body_end = _extract_failed_parse_body_end(text, body_start, next_pfx_start, n)
+        if body_end != -1:
+            res = _redact_failed_parse_body(
+                text[body_start:body_end],
+                full_text=text,
+                match_start=pfx_start,
+                dq_state=dq_state,
+                sq_state=sq_state,
             )
-        return prefix + redacted + tail_after
-    return match.group(0)
+            if res is not None:
+                redacted, consumed_len = res
+                pieces.append(text[out_cursor:body_start])
+                pieces.append(redacted)
+                out_cursor = body_start + consumed_len
+        cur_pfx = next_pfx
+    if not pieces:
+        return text if (start == 0 and end is None) else text[start:n]
+    pieces.append(text[out_cursor:n])
+    return "".join(pieces)
+
+
+def _replace_urllib3_failed_parse_url(match: re.Match[str]) -> str:
+    """Rejoin and redact `urllib3` `Failed to parse: <url>` bodies (including Rich-wrapped & space passwords)."""
+    return _redact_urllib3_failed_parse_urls(
+        match.string, start=match.start(), end=match.end()
+    )
 
 
 _PROXY_SCHEME_START_RE = re.compile(
@@ -6506,7 +6687,33 @@ def _find_next_unescaped_dquote(text: str, start: int, end: int) -> int:
     return -1
 
 
-def _pick_urllib3_quote(match: re.Match[str]) -> str:
+def _advance_line_quote_count(
+    text: str, pos: int, q_char: str, state: list[int]
+) -> int:
+    """Incrementally count unescaped *q_char* on the raw line before *pos* in amortized O(1)."""
+    prev_ls, prev_to, prev_cnt = state
+    if prev_ls == -1 or pos < prev_to:
+        line_start = text.rfind("\n", 0, pos) + 1
+        cnt = _count_unescaped_quote(text, line_start, pos, q_char)
+    else:
+        nl_last = text.rfind("\n", prev_to, pos)
+        if nl_last != -1:
+            line_start = nl_last + 1
+            cnt = _count_unescaped_quote(text, line_start, pos, q_char)
+        else:
+            line_start = prev_ls
+            cnt = prev_cnt + _count_unescaped_quote(
+                text, prev_to, pos, q_char, bs_floor=line_start
+            )
+    state[0] = line_start
+    state[1] = pos
+    state[2] = cnt
+    return cnt
+
+
+def _pick_urllib3_quote(
+    match: re.Match[str], sq_parity_state: list[int] | None = None
+) -> str:
     esc_q = (
         match.group("q7")
         or match.group("q8")
@@ -6519,34 +6726,53 @@ def _pick_urllib3_quote(match: re.Match[str]) -> str:
         return esc_q
     if match.group("q2"):
         text = match.string
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        return (
-            '"'
-            if (_count_unescaped_quote(text, line_start, match.start(), "'") % 2) == 1
-            else "'"
-        )
+        if sq_parity_state is not None:
+            sq_cnt = _advance_line_quote_count(
+                text, match.start(), "'", sq_parity_state
+            )
+        else:
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            sq_cnt = _count_unescaped_quote(text, line_start, match.start(), "'")
+        return '"' if (sq_cnt % 2) == 1 else "'"
     return "'"
 
 
-def _replace_urllib3_invalid_host_port(match: re.Match[str]) -> str:
-    q = _pick_urllib3_quote(match)
+def _replace_urllib3_invalid_host_port(
+    match: re.Match[str], sq_parity_state: list[int] | None = None
+) -> str:
+    q = _pick_urllib3_quote(match, sq_parity_state)
     suffix = " or port" if match.group("or_port") else ""
     return f"Failed to parse: {q}[REDACTED]{q} is not a valid host{suffix}"
 
 
-def _replace_urllib3_invalid_host_char(match: re.Match[str]) -> str:
-    q = _pick_urllib3_quote(match)
+def _replace_urllib3_invalid_host_char(
+    match: re.Match[str], sq_parity_state: list[int] | None = None
+) -> str:
+    q = _pick_urllib3_quote(match, sq_parity_state)
     return f"Failed to parse: Host {q}[REDACTED]{q}{match.group('tail')}"
 
 
-def _replace_urllib3_invalid_idna_label(match: re.Match[str]) -> str:
-    q = _pick_urllib3_quote(match)
+def _replace_urllib3_invalid_idna_label(
+    match: re.Match[str], sq_parity_state: list[int] | None = None
+) -> str:
+    q = _pick_urllib3_quote(match, sq_parity_state)
     return f"Failed to parse: Name {q}[REDACTED]{q} is not a valid IDNA label"
 
 
-def _replace_urllib3_invalid_label(match: re.Match[str]) -> str:
-    q = _pick_urllib3_quote(match)
+def _replace_urllib3_invalid_label(
+    match: re.Match[str], sq_parity_state: list[int] | None = None
+) -> str:
+    q = _pick_urllib3_quote(match, sq_parity_state)
     return f"Failed to parse: {q}[REDACTED]{q}, label empty or too long"
+
+
+def _sub_urllib3_invalid(
+    pat: re.Pattern[str],
+    repl: Callable[[re.Match[str], list[int] | None], str],
+    text: str,
+) -> str:
+    sq_state: list[int] = [-1, 0, 0]
+    return pat.sub(lambda m: repl(m, sq_state), text)
 
 
 def _redact_prefix_quoted_secret(
@@ -6644,24 +6870,31 @@ def _redact_colab_secrets(text: str | None) -> str:
         redacted
     ):
         redacted = _redact_rich_boxes(redacted)
-    redacted = _URLLIB3_INVALID_HOST_PORT_RE.sub(
-        _replace_urllib3_invalid_host_port, redacted
-    )
-    redacted = _URLLIB3_INVALID_HOST_CHAR_RE.sub(
-        _replace_urllib3_invalid_host_char, redacted
-    )
-    redacted = _URLLIB3_INVALID_IDNA_LABEL_RE.sub(
-        _replace_urllib3_invalid_idna_label, redacted
-    )
-    redacted = _URLLIB3_INVALID_LABEL_RE.sub(
-        _replace_urllib3_invalid_label, redacted
-    )
+    if "failed" in redacted.lower():
+        redacted = _sub_urllib3_invalid(
+            _URLLIB3_INVALID_HOST_PORT_RE,
+            _replace_urllib3_invalid_host_port,
+            redacted,
+        )
+        redacted = _sub_urllib3_invalid(
+            _URLLIB3_INVALID_HOST_CHAR_RE,
+            _replace_urllib3_invalid_host_char,
+            redacted,
+        )
+        redacted = _sub_urllib3_invalid(
+            _URLLIB3_INVALID_IDNA_LABEL_RE,
+            _replace_urllib3_invalid_idna_label,
+            redacted,
+        )
+        redacted = _sub_urllib3_invalid(
+            _URLLIB3_INVALID_LABEL_RE,
+            _replace_urllib3_invalid_label,
+            redacted,
+        )
     redacted = _redact_port_cast_errors(redacted)
     redacted = _redact_invalid_header_errors(redacted)
     if "@" in redacted and "failed" in redacted.lower():
-        redacted = _URLLIB3_FAILED_PARSE_URL_RE.sub(
-            _replace_urllib3_failed_parse_url, redacted
-        )
+        redacted = _redact_urllib3_failed_parse_urls(redacted)
     if "://" in redacted and "@" in redacted:
         if "\n" in redacted:
             redacted = _WRAPPED_PROXY_URL_RE.sub(_replace_wrapped_proxy_url, redacted)
