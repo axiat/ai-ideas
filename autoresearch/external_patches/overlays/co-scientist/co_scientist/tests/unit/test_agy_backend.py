@@ -7937,6 +7937,10 @@ def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) 
         'AGY_ERROR: {"status":"INTERNAL","short_error":"HTTP 401 Unauthorized"}',
         'AGY_ERROR: {"status":"INTERNAL","error_code":401,"code_kind":"http","short_error":"unauthorized"}',
         'AGY_ERROR: {"status":"INTERNAL","error_code":16,"code_kind":"grpc","short_error":"unauthenticated"}',
+        'AGY_ERROR: {"code":500,"status":"INTERNAL","short_error":"rpc error: code = PermissionDenied desc = denied"}',
+        'AGY_ERROR: {"code":500,"status":"INTERNAL","short_error":"HTTP 401 Unauthorized"}',
+        'AGY_ERROR: {"status":"INTERNAL","error_code":500,"code_kind":"http","short_error":"rpc error: code = PermissionDenied desc = denied"}',
+        'AGY_ERROR: {"code":500,"status":"INTERNAL","error_code":401,"code_kind":"http"}',
     ):
         with pytest.raises(CliBackendError) as exc_p2_term:
             _p("", se_term, 1)
@@ -7949,6 +7953,8 @@ def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) 
         'AGY_ERROR: {"status":"INTERNAL","error_code":8,"code_kind":"grpc","short_error":"rpc error: code = ResourceExhausted desc = quota"}',
         'AGY_ERROR: {"status":"INTERNAL","error_code":8,"code_kind":"grpc","short_error":"rpc error: code = ResourceExhausted desc = quota',
         'AGY_ERROR: {"status":"INTERNAL","short_error":"rpc error: code = ResourceExhausted desc = quota"}',
+        'AGY_ERROR: {"code":500,"status":"INTERNAL","short_error":"rpc error: code = ResourceExhausted desc = quota"}',
+        'AGY_ERROR: {"code":500,"status":"INTERNAL","error_code":429,"code_kind":"http"}',
     ):
         with pytest.raises(CliRetryableError) as exc_p2_rl:
             _p("", se_rl, 3)
@@ -8005,6 +8011,30 @@ def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) 
             1,
             False,
         ),
+        (
+            '{"status":"SUCCESS","response":"partial"}',
+            '{"ts":"2026-01-01","source":"docs"} [agy] print timeout after 1m0s is documented\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            0,
+            False,
+        ),
+        (
+            "",
+            '{"ts":"2026-01-01","source":"docs"} [agy] print timeout after 1m0s is documented\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            3,
+            False,
+        ),
+        (
+            '{"status":"SUCCESS","response":"partial"}',
+            '{"level":"info","msg":"hi"} [agy] print timeout after 1m0s\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            0,
+            False,
+        ),
+        (
+            "",
+            '{"level":"info","msg":"hi"} [agy] print timeout after 1m0s\nAGY_ERROR: {"code":503,"status":"UNAVAILABLE"}',
+            3,
+            False,
+        ),
     ):
         with pytest.raises(CliRetryableError):
             _p(so_p3, se_p3, rc_p3, stream=stream_p3)
@@ -8014,13 +8044,13 @@ def test_r23_p1_internal_promotion_print_timeout_and_nested_rpc(tmp_path: Path) 
         '{"status":"SUCCESS","response":""}',
         '{"status":"SUCCESS","response":"partial"}',
     ):
-        with pytest.raises(CliBackendError) as exc_pt_anch:
-            _p(
-                so_pt_ok,
-                "[agy] print timeout after 1m0s with turn in progress; returning partial output\n",
-                0,
-            )
-        assert not isinstance(exc_pt_anch.value, CliRetryableError), so_pt_ok
+        for se_pt_anch in (
+            "[agy] print timeout after 1m0s with turn in progress; returning partial output\n",
+            '{"level":"info","msg":"hi"}\n[agy] print timeout after 1m0s with turn in progress\n',
+        ):
+            with pytest.raises(CliBackendError) as exc_pt_anch:
+                _p(so_pt_ok, se_pt_anch, 0)
+            assert not isinstance(exc_pt_anch.value, CliRetryableError), (so_pt_ok, se_pt_anch)
 
     for se_pt_struct in (
         'AGY_ERROR: {"short_error":"print timeout after 1ms with the turn still in progress; the response is partial"}',

@@ -15889,14 +15889,74 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
                 ("ya29.ExampleCredential",),
                 ("val2",),
             ),
+            (
+                [
+                    ("X-Goog-Colab-Token:", "tok_SECRET_MIXED_123"),
+                    ("HTTP2", "enabled"),
+                ],
+                ("tok_SECRET_MIXED_123",),
+                ("HTTP2", "enabled"),
+            ),
+            (
+                [
+                    ("X-Goog-Colab-Token:", "tok_SECRET_MIXED_123"),
+                    ("X-Api-V2", "public_v2"),
+                ],
+                ("tok_SECRET_MIXED_123",),
+                ("X-Api-V2", "public_v2"),
+            ),
+            (
+                [
+                    ("X-Goog-Colab-Token:", "tok_SECRET_MIXED_123"),
+                    ("step_1", "val_loss 0.42"),
+                ],
+                ("tok_SECRET_MIXED_123",),
+                ("step_1", "val_loss 0.42"),
+            ),
+            (
+                [
+                    ("X-Goog-Colab-Token:", "tok_SECRET_MIXED_123"),
+                    ("v2.0", "release"),
+                ],
+                ("tok_SECRET_MIXED_123",),
+                ("v2.0", "release"),
+            ),
         ):
             raw_ctrl = _render_tbl(["Header", "Value"], ctrl_rows, bstyle, 72)
             _assert_variants(
-                f"P1-1 ctrl {sname} {ctrl_rows[0][0]}",
+                f"P1-1 ctrl {sname} {ctrl_rows[0][0]} {ctrl_rows[1][0]}",
                 raw_ctrl,
                 forbidden=ctrl_forb,
                 required=ctrl_req,
             )
+        # 2-col wrapped short all-alpha token & 3-col paired trailing-colon (`step1`/`step2`)
+        raw_2c_alpha = _render_tbl(
+            ["Auth", "Loss"],
+            [("X-Goog-Colab-Token: mysecrettoken", "validation loss summary 0.9437")],
+            bstyle,
+            52,
+        )
+        _assert_variants(
+            f"P1-1 2-col alpha {sname}",
+            raw_2c_alpha,
+            forbidden=("mysecrettoken",),
+            required=("validation loss summary", "0.9437"),
+        )
+        raw_3c_paired = _render_tbl(
+            ["Stage", "Header", "Value"],
+            [
+                ("step1", "X-Goog-Colab-Token:", "tok_SECRET_PAIRED_3COL"),
+                ("step2", "X-Other-Header", "val_KEEP_ME_3COL"),
+            ],
+            bstyle,
+            72,
+        )
+        _assert_variants(
+            f"P1-1 3-col paired {sname}",
+            raw_3c_paired,
+            forbidden=("tok_SECRET_PAIRED_3COL",),
+            required=("X-Other-Header", "val_KEEP_ME_3COL"),
+        )
 
     raw_bearer_3c = _render_tbl(
         ["Stage", "Auth", "Loss"],
@@ -15942,6 +16002,13 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
             _assert_variants(
                 f"P1-4a {mname} {ov}",
                 raw_4a,
+                forbidden=("tok_1111122222", "TAIL_", "ECRET"),
+                required=("0.9437", "best_epoch_value"),
+            )
+            raw_4a_rstrip = "\n".join(ln.rstrip() for ln in raw_4a.splitlines()) + "\n"
+            _assert_variants(
+                f"P1-4a {mname} {ov} rstrip",
+                raw_4a_rstrip,
                 forbidden=("tok_1111122222", "TAIL_", "ECRET"),
                 required=("0.9437", "best_epoch_value"),
             )
@@ -15998,6 +16065,13 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
             forbidden=("tok_ROW2_SECRET_999",),
             required=("Other", "ok"),
         )
+        raw_sl2_rstrip = "\n".join(ln.rstrip() for ln in raw_sl2.splitlines()) + "\n"
+        _assert_variants(
+            f"P1-4b show_lines r2 rstrip {sname4b}",
+            raw_sl2_rstrip + "\n  Done.\nTraining finished with validation loss 0.42\n",
+            forbidden=("tok_ROW2_SECRET_999",),
+            required=("Other", "ok", "Done.", "Training finished with validation loss 0.42"),
+        )
         # Post-table prose immediately after 1-row table MUST remain intact and not break redaction.
         _assert_variants(
             f"P1-4b 1-row+prose {sname4b}",
@@ -16043,6 +16117,37 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
                 forbidden=("YWxp", "c3Vw", "ZXQx", "MjM="),
                 required=("Basic", "[REDACTED]"),
             )
+        # Double-equals padding (`==`) wrapped across line boundary (`w=27`)
+        raw_p6_eq2 = _render_console_line(
+            f"Request failed with {hdr_name}: Basic YWxpY2U6c3VwZXJzZWNyZXQxMg==",
+            27,
+        )
+        _assert_variants(
+            f"P1-6 {hdr_name} eq2 split w=27",
+            raw_p6_eq2,
+            forbidden=("YWxp", "c3Vw", "ZXQxMg", "="),
+            required=("Basic", "[REDACTED]"),
+        )
+
+    # Hard-wrapped inside Base64 token, split `=\n=`, escaped tab, and next-line prose preservation
+    _assert_variants(
+        "P1-6 hard-wrap mid-token",
+        "Authorization: Basic YWxpY2U6c3Vw\nZXJzZWNyZXQxMg==",
+        forbidden=("YWxp", "ZXJz", "Mg=="),
+        required=("Basic", "[REDACTED]"),
+    )
+    _assert_variants(
+        "P1-6 escaped tab",
+        "Authorization:\t\nBasic\tYWxpY2U6c3VwZXJzZWNyZXQxMjM=",
+        forbidden=("YWxp", "c3Vw", "MjM="),
+        required=("Basic", "[REDACTED]"),
+    )
+    _assert_variants(
+        "P1-6 single-line Basic preserves next-line word",
+        "Authorization: Basic YWxpY2U6c3VwZXJzZWNyZXQx\nStep",
+        forbidden=("YWxp", "c3Vw"),
+        required=("Basic", "[REDACTED]", "Step"),
+    )
 
     # Negative controls: benign `Basic` phrases and non-token line after `Authorization: Basic\n`
     for neg_b6 in (
@@ -16050,6 +16155,8 @@ def test_r23_p1_rich_wrapped_col_minimal_single_row_and_wrapped_basic() -> None:
         "Basic auth failed",
         "Authorization: Basic\nval_loss=0.1234",
         "Proxy-Authorization: Basic\nval_loss=0.1234",
+        "Authorization:\nBasic ResNet50",
+        "Authorization:\nBasic auth failed",
     ):
         for payload_neg in (
             neg_b6,

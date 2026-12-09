@@ -805,8 +805,9 @@ _COLAB_TOKEN_CONTAINER_RE = re.compile(
 _COLAB_SCOPED_TOKEN_RE = _build_keyed_secret_re(
     r"token", include_bearer_and_query=False
 )
+_WRAP_HS_PAT = r"(?:[ \t]|\\\\t|\\t)"
 _STANDALONE_BASIC_TOKEN_RE = re.compile(
-    rf"({_ESC_WS_OR_NON_WORD_LB}Basic[ \t]+)"
+    rf"({_ESC_WS_OR_NON_WORD_LB}Basic{_WRAP_HS_PAT}+)"
     r"(?!\[REDACTED\])"
     r"(?=[A-Za-z0-9+/=]{8,})"
     r"([A-Za-z0-9+/]{6,}={0,2})"
@@ -814,10 +815,11 @@ _STANDALONE_BASIC_TOKEN_RE = re.compile(
 )
 _WRAP_NL_PAT = r"(?:\\\\r\\\\n|\\\\n|\\r\\n|\\n|\r?\n)"
 _WRAPPED_AUTH_BASIC_START_RE = re.compile(
-    rf"{_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization[ \t]*[:=]"
+    rf"{_ESC_WS_OR_NON_WORD_LB}(?:Proxy-)?Authorization{_WRAP_HS_PAT}*[:=]"
     rf"(?:"
-    rf"[ \t]*(?P<nl1>{_WRAP_NL_PAT})[ \t]*Basic(?:[ \t]*(?P<nl2>{_WRAP_NL_PAT})[ \t]*|[ \t]+)"
-    rf"|[ \t]*Basic[ \t]*(?P<nl3>{_WRAP_NL_PAT})[ \t]*"
+    rf"{_WRAP_HS_PAT}*(?P<nl1>{_WRAP_NL_PAT}){_WRAP_HS_PAT}*Basic(?:{_WRAP_HS_PAT}*(?P<nl2>{_WRAP_NL_PAT}){_WRAP_HS_PAT}*|{_WRAP_HS_PAT}+)"
+    rf"|{_WRAP_HS_PAT}*Basic{_WRAP_HS_PAT}*(?P<nl3>{_WRAP_NL_PAT}){_WRAP_HS_PAT}*"
+    rf"|{_WRAP_HS_PAT}*Basic{_WRAP_HS_PAT}+"
     rf")",
     re.IGNORECASE,
 )
@@ -825,6 +827,7 @@ _B64_CONT_LINE_RE = re.compile(r"([A-Za-z0-9+/]{1,}={0,2})(?![A-Za-z0-9+/=_-])")
 _B64_CONT_TAIL_RE = re.compile(
     r"([A-Za-z0-9+/]{1,}={0,2}|={1,2})(?![A-Za-z0-9+/=_-])"
 )
+_B64_SINGLE_EQ_RE = re.compile(r"(=)(?![A-Za-z0-9+/=_-])")
 
 
 def _redact_wrapped_auth_basic(text: str) -> str:
@@ -854,20 +857,52 @@ def _redact_wrapped_auth_basic(text: str) -> str:
             pos = tok_start
             continue
         nl_sep = m.group("nl2") or m.group("nl3") or m.group("nl1") or ""
+        has_prior_nl = bool(nl_sep)
         if nl_sep.startswith("\\\\"):
             esc_depth = 2
         elif nl_sep.startswith("\\"):
             esc_depth = 1
-        else:
+        elif nl_sep:
             esc_depth = 0
+        else:
+            esc_depth = -1
         cur_str = m1.group(1)
         cur_end = m1.end()
         candidates: list[tuple[str, int]] = [(cur_str, cur_end)]
-        while len(candidates) < 16 and not cur_str.endswith("="):
+        while len(candidates) < 16 and not cur_str.endswith("=="):
             j = cur_end
-            while j < n and text[j] in (" ", "\t"):
-                j += 1
-            if esc_depth == 2:
+            while j < n:
+                ch = text[j]
+                if ch in (" ", "\t"):
+                    j += 1
+                elif (esc_depth in (-1, 2)) and text.startswith("\\\\t", j):
+                    j += 3
+                elif (esc_depth in (-1, 1)) and text.startswith("\\t", j):
+                    j += 2
+                else:
+                    break
+            if esc_depth == -1:
+                if text.startswith("\\\\r\\\\n", j):
+                    esc_depth = 2
+                    j += 6
+                elif text.startswith("\\\\n", j):
+                    esc_depth = 2
+                    j += 3
+                elif text.startswith("\\r\\n", j):
+                    esc_depth = 1
+                    j += 4
+                elif text.startswith("\\n", j):
+                    esc_depth = 1
+                    j += 2
+                elif text.startswith("\r\n", j):
+                    esc_depth = 0
+                    j += 2
+                elif j < n and text[j] == "\n":
+                    esc_depth = 0
+                    j += 1
+                else:
+                    break
+            elif esc_depth == 2:
                 if text.startswith("\\\\r\\\\n", j):
                     j += 6
                 elif text.startswith("\\\\n", j):
@@ -888,17 +923,44 @@ def _redact_wrapped_auth_basic(text: str) -> str:
                     j += 1
                 else:
                     break
-            while j < n and text[j] in (" ", "\t"):
-                j += 1
-            m_nxt = _B64_CONT_TAIL_RE.match(text, j)
+            while j < n:
+                ch = text[j]
+                if ch in (" ", "\t"):
+                    j += 1
+                elif esc_depth == 2 and text.startswith("\\\\t", j):
+                    j += 3
+                elif esc_depth == 1 and text.startswith("\\t", j):
+                    j += 2
+                else:
+                    break
+            if cur_str.endswith("="):
+                m_nxt = _B64_SINGLE_EQ_RE.match(text, j)
+            else:
+                m_nxt = _B64_CONT_TAIL_RE.match(text, j)
             if m_nxt is None:
                 break
             nxt_chunk = m_nxt.group(1)
+            if (
+                not has_prior_nl
+                and len(cur_str) % 4 == 0
+                and _is_likely_basic_credential_token(cur_str)
+                and nxt_chunk.isalpha()
+                and (
+                    nxt_chunk.islower()
+                    or nxt_chunk.isupper()
+                    or (nxt_chunk[0].isupper() and nxt_chunk[1:].islower())
+                )
+            ):
+                break
             cur_str = cur_str + nxt_chunk
             cur_end = m_nxt.end()
             candidates.append((cur_str, cur_end))
-            if nxt_chunk.endswith("="):
+            if cur_str.endswith("=="):
                 break
+        if not has_prior_nl and len(candidates) == 1:
+            out.append(text[pos:tok_start])
+            pos = tok_start
+            continue
         best_end = -1
         for cand_str, cand_end in reversed(candidates):
             if _is_likely_basic_credential_token(cand_str):
@@ -6452,6 +6514,10 @@ _RICH_PAIRED_AUTH_SCHEME_RE = re.compile(
     rf"^({_KNOWN_AUTH_SCHEMES})(?:[ \t]+|$)",
     re.IGNORECASE,
 )
+_RICH_HTTP_HEADER_LABEL_RE = re.compile(
+    r"^(?:X-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|[A-Z][a-z]+(?:-[A-Z][a-z0-9]+)+)$"
+)
+_RICH_VERSION_LABEL_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
 
 
 def _rich_line_first_char(s: str) -> str:
@@ -6736,6 +6802,7 @@ def _process_rich_row_sequence(
                     next_same_col_is_hdr_label = bool(
                         next_same_col_s.endswith(":")
                         or next_same_col_norm in _RICH_PAIRED_SECRET_HEADERS
+                        or _RICH_HTTP_HEADER_LABEL_RE.match(next_same_col_s) is not None
                         or (
                             next_same_col_s.endswith("-")
                             and len(next_same_col_norm) >= 2
@@ -6756,57 +6823,79 @@ def _process_rich_row_sequence(
                             next_adj_nonempty = bool(
                                 block_rows[key_end_r + 1][c_idx + 1][2]
                             )
-                            prev_cols_same_row = (
-                                not any(
-                                    block_rows[key_end_r + 1][p][2]
-                                    for p in range(c_idx)
-                                )
-                                or (
-                                    first_empty_to_nonempty[key_end_r + 1] >= c_idx
-                                    and first_unfilled_wrap_col[key_end_r + 1] >= c_idx
-                                )
+                            prev_cols_empty = not any(
+                                block_rows[key_end_r + 1][p][2]
+                                for p in range(c_idx)
                             )
                             adj_cur_txt = block_rows[key_end_r][c_idx + 1][2]
+                            adj_is_auth_val = bool(
+                                k_norm in ("authorization", "proxy-authorization")
+                                and _RICH_PAIRED_AUTH_SCHEME_RE.match(adj_cur_txt)
+                                is not None
+                            )
+                            adj_is_multiword = (
+                                (" " in adj_cur_txt or "\t" in adj_cur_txt)
+                                and not adj_is_auth_val
+                            )
+                            nxt_single_tok = (
+                                " " not in next_same_col_s
+                                and "\t" not in next_same_col_s
+                            )
+                            nxt_has_upper = any(ch.isupper() for ch in next_same_col_s)
+                            nxt_has_lower = any(ch.islower() for ch in next_same_col_s)
+                            nxt_digit_cnt = sum(
+                                1 for ch in next_same_col_s if ch.isdigit()
+                            )
                             looks_like_cont_val = bool(
                                 "[REDACTED]" in next_same_col_s
                                 or (
                                     k_norm in ("authorization", "proxy-authorization")
+                                    and not adj_is_auth_val
                                     and _RICH_PAIRED_AUTH_SCHEME_RE.match(
                                         next_same_col_s
                                     )
                                     is not None
                                 )
-                                or any(ch.isdigit() for ch in next_same_col_s)
-                                or any(
-                                    ch in next_same_col_s
-                                    for ch in (".", "+", "/", "=", "\u2026")
-                                )
                                 or (
-                                    " " not in next_same_col_s
-                                    and "\t" not in next_same_col_s
-                                    and len(next_same_col_s) >= 16
-                                    and "-" not in next_same_col_s
-                                    and "_" not in next_same_col_s
-                                )
-                                or (
-                                    k_norm
-                                    not in ("authorization", "proxy-authorization")
-                                    and (" " in adj_cur_txt or "\t" in adj_cur_txt)
-                                    and " " not in next_same_col_s
-                                    and "\t" not in next_same_col_s
+                                    adj_is_multiword
+                                    and nxt_single_tok
                                     and len(next_same_col_s) >= 8
+                                )
+                                or (
+                                    nxt_single_tok
+                                    and len(next_same_col_s) >= 10
                                     and (
-                                        "_" in next_same_col_s
+                                        (
+                                            nxt_has_upper
+                                            and nxt_has_lower
+                                            and nxt_digit_cnt >= 1
+                                        )
+                                        or (
+                                            nxt_digit_cnt >= 3
+                                            and (nxt_has_lower or nxt_has_upper)
+                                            and "-" not in next_same_col_s
+                                        )
                                         or any(
-                                            ch.isupper()
-                                            for ch in next_same_col_s[1:]
+                                            ch in next_same_col_s
+                                            for ch in ("+", "/", "=", "\u2026")
+                                        )
+                                        or (
+                                            "." in next_same_col_s
+                                            and _RICH_VERSION_LABEL_RE.match(
+                                                next_same_col_s
+                                            )
+                                            is None
+                                        )
+                                        or (
+                                            "_" in next_same_col_s
+                                            and nxt_digit_cnt >= 2
                                         )
                                     )
                                 )
                             )
                             if c_idx > 0:
                                 is_self_cont_row = (
-                                    prev_cols_same_row or looks_like_cont_val
+                                    prev_cols_empty or looks_like_cont_val
                                 )
                             else:
                                 is_self_cont_row = (
@@ -6999,9 +7088,6 @@ def _process_rich_row_sequence(
                         _rich_col_width_aligned(min_cont[ci], block_rows[-1][ci])
                         for ci in range(block_cols - 1)
                     )
-                    and _rich_col_width_aligned(
-                        min_cont[-1], block_rows[-1][-1], allow_shorter=True
-                    )
                 ):
                     parsed = (4, min_cont)
             if parsed is None:
@@ -7048,12 +7134,6 @@ def _process_rich_row_sequence(
                         family == 3
                         and not _rich_col_width_aligned(
                             cells[-1], block_rows[-1][-1]
-                        )
-                    )
-                    or (
-                        family == 4
-                        and not _rich_col_width_aligned(
-                            cells[-1], block_rows[-1][-1], allow_shorter=True
                         )
                     )
                 )
@@ -7146,18 +7226,23 @@ def _process_rich_row_sequence(
                 break
             if not b_slice.strip():
                 # In Rich `SIMPLE`/`SIMPLE_HEAD`/`SIMPLE_HEAVY` with `show_lines=True`,
-                # rows are separated by space-padded blank lines matching `rule_w`.
+                # rows are separated by space-padded blank lines matching `rule_w` (or
+                # empty lines when trailing whitespace was stripped by a logger).
+                is_padded_blank = max(8, rule_w - 2) <= len(b_slice) <= rule_w + 2
+                is_stripped_blank = len(b_slice) == 0
                 if (
                     cur_group
-                    and len(b_slice) >= max(8, rule_w - 2)
-                    and len(b_slice) <= rule_w + 2
+                    and (is_padded_blank or is_stripped_blank)
                     and body_end_i + 1 < n_seq
                 ):
                     ns, ne = rows[body_end_i + 1]
                     n_slice = text[ns:ne].rstrip("\r")
                     if (
                         n_slice.strip()
-                        and n_slice[0] == " "
+                        and (
+                            (is_padded_blank and n_slice[0] == " ")
+                            or (is_stripped_blank and n_slice.startswith("  "))
+                        )
                         and not _is_rich_hrule_line(
                             text, ns, ne, escape_level=escape_level
                         )
@@ -7169,18 +7254,31 @@ def _process_rich_row_sequence(
                         n_w, n_toks = _map_rich_line_display_cols(
                             text, ns, ne, escape_level=escape_level
                         )
-                        if max(8, rule_w - 2) <= n_w <= rule_w + 2:
-                            probe_occ = list(occ_so_far)
-                            for c0, c1, _ts, _te, is_ws in n_toks:
-                                if not is_ws:
-                                    lim = c1 if c1 < occ_lim else occ_lim
-                                    for c_idx in range(c0, lim):
-                                        probe_occ[c_idx] = True
-                            if _has_two_borderless_cols(probe_occ, max(rule_w, n_w)):
-                                body_groups.append(cur_group)
-                                cur_group = []
-                                body_end_i += 1
-                                continue
+                        if (
+                            (is_padded_blank and max(8, rule_w - 2) <= n_w <= rule_w + 2)
+                            or (is_stripped_blank and 0 < n_w <= rule_w + 2)
+                        ):
+                            n_ok = True
+                            if is_stripped_blank:
+                                n_only_occ = [False] * max(occ_lim, n_w)
+                                for c0, c1, _ts, _te, is_ws in n_toks:
+                                    if not is_ws:
+                                        lim_n = c1 if c1 < len(n_only_occ) else len(n_only_occ)
+                                        for c_idx in range(c0, lim_n):
+                                            n_only_occ[c_idx] = True
+                                n_ok = _has_two_borderless_cols(n_only_occ, n_w)
+                            if n_ok:
+                                probe_occ = list(occ_so_far)
+                                for c0, c1, _ts, _te, is_ws in n_toks:
+                                    if not is_ws:
+                                        lim = c1 if c1 < occ_lim else occ_lim
+                                        for c_idx in range(c0, lim):
+                                            probe_occ[c_idx] = True
+                                if _has_two_borderless_cols(probe_occ, max(rule_w, n_w)):
+                                    body_groups.append(cur_group)
+                                    cur_group = []
+                                    body_end_i += 1
+                                    continue
                 break
             b_w, b_toks = _map_rich_line_display_cols(
                 text, bs, be, escape_level=escape_level

@@ -222,8 +222,14 @@ def _apply_native_error_code_fields(target: dict[str, Any]) -> None:
     elif (
         (ck == "http" and ec_int != 0 and not (200 <= ec_int < 300))
         or (not ck and 400 <= ec_int <= 599)
-    ) and not _norm_err_code(target.get("code")):
-        target["code"] = ec_int
+    ):
+        cur_code = _norm_err_code(target.get("code"))
+        ec_str = str(ec_int)
+        if not cur_code or (
+            cur_code == "500"
+            and (ec_str in _TERMINAL_CLIENT_ERR_CODES or ec_str in ("429", "529"))
+        ):
+            target["code"] = ec_int
 _HTTP_CODES_ALT = r"400|401|403|404|422|429|500|502|503|504|529"
 _HTTP_CODE_WITH_REASON_ALT = (
     r"400(?=(?:\s*:\s*|\s+)(?:bad\s+request|client\s+error)(?![a-z0-9_]))"
@@ -3879,7 +3885,7 @@ def _normalize_err_meta(
             _norm_err_identity(target_base.get("status")) == "internal"
             and not _is_terminal_client_err_identity(target_base)
             and not _is_print_timeout_meta(target_base)
-            and not _norm_err_code(target_base.get("code"))
+            and _norm_err_code(target_base.get("code")) in ("", "500")
             and not _norm_err_identity(target_base.get("reason"))
         ):
             sub_status_norm = _norm_err_identity(sub.get("status"))
@@ -3900,7 +3906,7 @@ def _normalize_err_meta(
                 if (
                     sub_code_norm in _TERMINAL_CLIENT_ERR_CODES
                     or (sub_is_rl and sub_code_norm in ("429", "529"))
-                ) and not _norm_err_code(target.get("code")):
+                ) and _norm_err_code(target.get("code")) in ("", "500"):
                     target["code"] = sub["code"]
                 if (
                     sub_reason_norm in _TERMINAL_CLIENT_ERR_REASONS
@@ -6262,6 +6268,7 @@ def _text_has_actionable_signal(
     *,
     depth: int = 0,
     allow_unanchored_pt: bool = False,
+    anchor_source: str | None = None,
 ) -> bool:
     """Return True iff *text* contains *signal* (`print_timeout`/`deadline_exceeded`) outside warnings, response, and non-diagnostic JSON."""
     if depth > _MAX_DIAG_DEPTH or not text:
@@ -6366,16 +6373,29 @@ def _text_has_actionable_signal(
                 cur = c_end
             rem.append(cleaned[cur:])
             cleaned = "".join(rem)
+    rem_low = cleaned.lower()
+    if signal == "print_timeout" and not allow_unanchored_pt:
+        if signal in rem_low:
+            return True
+        anchor_text = text if anchor_source is None else anchor_source
+        return bool(
+            _AGY_STDERR_PRINT_TIMEOUT_RE.search(cleaned)
+            and _AGY_STDERR_PRINT_TIMEOUT_RE.search(anchor_text)
+        )
     return _has_actionable_signal_text(
         cleaned,
-        cleaned.lower(),
+        rem_low,
         signal,
         allow_unanchored_pt=allow_unanchored_pt,
     )
 
 
 def _text_has_actionable_print_timeout(
-    text: str, *, depth: int = 0, allow_unanchored_pt: bool = False
+    text: str,
+    *,
+    depth: int = 0,
+    allow_unanchored_pt: bool = False,
+    anchor_source: str | None = None,
 ) -> bool:
     """Return True iff *text* contains `print_timeout` outside warnings and non-diagnostic/response JSON."""
     return _text_has_actionable_signal(
@@ -6383,6 +6403,7 @@ def _text_has_actionable_print_timeout(
         "print_timeout",
         depth=depth,
         allow_unanchored_pt=allow_unanchored_pt,
+        anchor_source=anchor_source,
     )
 
 
@@ -6419,6 +6440,7 @@ def _has_print_timeout_signal(
     agy_err_meta: Any = None,
     extra_err_meta: Any = None,
     stderr: str = "",
+    raw_stderr: str | None = None,
     stdout: str = "",
 ) -> bool:
     """Detect non-retryable `print_timeout` from structured/error fields only (never response prose)."""
@@ -6429,7 +6451,7 @@ def _has_print_timeout_signal(
     for err_obj in (agy_err_meta, extra_err_meta):
         if err_obj and _val_has_print_timeout(err_obj):
             return True
-    if _text_has_actionable_print_timeout(stderr):
+    if _text_has_actionable_print_timeout(stderr, anchor_source=raw_stderr):
         return True
     return _text_has_actionable_print_timeout(stdout)
 
@@ -6805,12 +6827,14 @@ class AgyCliProvider(AgentCliProvider):
             kind = "stream-json result event" if stream_json else "parseable JSON"
             err_msg = f"agy did not emit {kind} (exit {returncode}): {detail}"
             is_print_timeout = bool(
-                _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+                _AGY_STDERR_PRINT_TIMEOUT_RE.search(raw_stderr)
+                and _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
             ) or _has_print_timeout_signal(
                 agy_err_reason=agy_err_reason,
                 raw_error=agy_err_meta,
                 agy_err_meta=agy_err_meta,
                 stderr=stderr_diag,
+                raw_stderr=raw_stderr,
                 stdout=stdout_diag,
             )
             classify_text = (
@@ -6932,7 +6956,8 @@ class AgyCliProvider(AgentCliProvider):
             _text_has_actionable_deadline_exceeded(stderr_diag) and empty_output
         )
         stderr_print_timeout = bool(
-            _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+            _AGY_STDERR_PRINT_TIMEOUT_RE.search(raw_stderr)
+            and _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
         )
         agy_err_timeout = (
             agy_err_status == "DEADLINE_EXCEEDED"
@@ -7010,7 +7035,8 @@ class AgyCliProvider(AgentCliProvider):
                 _text_has_actionable_deadline_exceeded(stderr_diag) and empty_output
             )
             stderr_print_timeout = bool(
-                _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
+                _AGY_STDERR_PRINT_TIMEOUT_RE.search(raw_stderr)
+                and _AGY_STDERR_PRINT_TIMEOUT_RE.search(stderr_diag)
             )
             agy_err_timeout = (
                 agy_err_status == "DEADLINE_EXCEEDED"
@@ -7046,6 +7072,7 @@ class AgyCliProvider(AgentCliProvider):
                 agy_err_meta=agy_err_meta,
                 extra_err_meta=[stdout_agy_err_text, stderr_agy_err_text],
                 stderr=stderr_diag,
+                raw_stderr=raw_stderr,
             )
             if (
                 is_timeout_reason
