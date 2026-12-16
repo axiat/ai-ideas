@@ -38,13 +38,26 @@ openclaw_bridge:
   use_web_fetch: false
   use_browser: false
 
+# llm:
+#   provider: "acp"
+#   primary_model: "gemini-4-neon-high"
+#   acp:
+#     agent: "agy"
+#     transport: "stdio"
+#     model: "gemini-4-neon-high"
+#     cwd: "tmp/rc_acp_cwd"
+#     session_name: "autoresearch-colab"
+#     timeout_sec: 900
+#     max_turns: 1
+
 llm:
   provider: "acp"
-  primary_model: "gemini-4-neon-high"
+  primary_model: ""
   acp:
-    agent: "agy"
+    agent: "kimi"
     transport: "stdio"
-    model: "gemini-4-neon-high"
+    args: ["acp"]        # kimi acp 不接受默认附加的 --stdio 参数
+    model: ""            # 留空则使用 kimi 的默认模型
     cwd: "tmp/rc_acp_cwd"
     session_name: "autoresearch-colab"
     timeout_sec: 900
