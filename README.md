@@ -1,5 +1,7 @@
 # ai-ideas
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 An auditable research-idea discovery harness for embodied AI.
 
 ![ai-ideas pipeline](assets/ai-ideas-hero.png)
@@ -246,3 +248,7 @@ Recovery details are in [`docs/getting-started.md`](docs/getting-started.md). Fi
 ## Scope
 
 `ai-ideas` is a local, shell-orchestrated embodied-AI research workflow. It is not a hosted service, general-purpose topic framework, package, or adversarial sandbox. Publication targets the configured Git remote through daily `hunt/<date>` or `weekly/<date>` branches and pull requests.
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), a source-available license granting MIT-style permissive terms to everyone except Anthropic, PBC and its affiliates, personnel acting on its behalf, and Anthropic-operated systems. Third-party and upstream files (such as `rubric.md` under CC-BY-4.0, `.codex/skills/` under MIT, and external checkouts under `external/`) retain their original licenses.
